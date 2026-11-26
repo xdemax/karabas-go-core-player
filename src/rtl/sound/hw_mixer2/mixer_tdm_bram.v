@@ -1,36 +1,32 @@
 `timescale 1ns / 1ps
 `default_nettype none
 /*
- mixer_tdm_bram.v - spike model of the TDM voice mixer with the voice state in BRAM.
+ mixer_tdm_bram.v - TDM voice mixer, voice state in BRAM, one lane.
 
- One lane, one voice per slot. The point of this model is the AREA: the stage-1 voice
- bank kept the state in registers and did not scale past 8 voices; here 4 words per
- voice live in a 256x32 BRAM and the engine reads/writes them through a single port.
+ M2a: pipelined state reads (one word per clock), sample reads, end/done,
+ out_ready/backpressure and a frame counter. Still 16-bit samples only; the 8-bit
+ path, the SDRAM line cache and the MMIO/commit live in the next steps.
 
- Word layout per voice (word index = {voice, word[1:0]}):
-   0: pos   (16.16, unsigned 24.8 usable)
+ State word per voice (word index = {voice, word[2:0]}):
+   0: pos   (16.16)
    1: step  (16.16, signed)
-   2: { gain_r[15:0], gain_l[15:0] }   Q8.8
-   3: { flags[1:0], loop_end[11:0], loop_start[11:0] }  flags[0] = active
-
- The sample memory is a small BRAM for the spike; the real design reads SDRAM through
- the line cache with the same read contract (req/addr -> rdata).
+   2: { gain_r[15:0], gain_l[15:0] }         unsigned Q8.8, 0x8000 = centre
+   3: { 8'b0, loop_end[11:0], loop_start[11:0] }
+   4: { len[15:0], 12'b0, flags[3:0] }       flags: 0 active, 1 8-bit, 2 loop, 3 done
 */
 module mixer_tdm_bram #(
 	parameter VOICES    = 64,
 	parameter SAMPLE_AW = 10,
-	parameter STATE_AW  = 8
+	parameter STATE_AW  = 9
 ) (
 	input  wire clk,
 	input  wire reset,
-	input  wire tick,                  // one clock per 48 kHz frame
+	input  wire tick,
 
-	// CPU: write one state word
 	input  wire cfg_we,
 	input  wire [STATE_AW-1:0] cfg_addr,
 	input  wire [31:0] cfg_data,
 
-	// sample memory write (test bench / loader)
 	input  wire smp_we,
 	input  wire [SAMPLE_AW-1:0] smp_addr,
 	input  wire [15:0] smp_data,
@@ -38,14 +34,16 @@ module mixer_tdm_bram #(
 	output reg signed [15:0] out_l,
 	output reg signed [15:0] out_r,
 	output reg out_valid,
+	input  wire out_ready,
+	output reg [31:0] frames,
 	output wire busy
 );
-	localparam [3:0] S_IDLE = 4'd0, S_RD = 4'd1, S_RDW = 4'd2, S_RD1 = 4'd3,
-	                 S_FETCH = 4'd4, S_FW = 4'd5, S_F1 = 4'd6, S_FW2 = 4'd7,
-	                 S_F2 = 4'd8, S_CALC = 4'd9, S_MAC = 4'd10, S_WR = 4'd11,
-	                 S_NEXT = 4'd12;
+	localparam [3:0] S_IDLE = 4'd0, S_RD = 4'd1, S_RDW = 4'd2, S_DEC = 4'd3,
+	                 S_DEC2 = 4'd4, S_FETCH = 4'd5, S_FW = 4'd6, S_F1 = 4'd7,
+	                 S_FW2 = 4'd8, S_F2 = 4'd9, S_CALC = 4'd10, S_MAC = 4'd11,
+	                 S_WR = 4'd12, S_WR2 = 4'd13, S_NEXT = 4'd14, S_OUT = 4'd15;
 
-	// ---- voice state BRAM (single read port, single write port) --------------
+	// ---- voice state BRAM ---------------------------------------------------
 	reg [31:0] state_ram [0:(1 << STATE_AW) - 1];
 	reg [31:0] state_rdata;
 	reg [STATE_AW-1:0] state_raddr;
@@ -58,12 +56,17 @@ module mixer_tdm_bram #(
 	wire [STATE_AW-1:0] st_waddr = eng_we ? eng_waddr : cfg_addr;
 	wire [31:0] st_wdata = eng_we ? eng_wdata : cfg_data;
 
+	integer ii;
+	initial begin
+		for (ii = 0; ii < (1 << STATE_AW); ii = ii + 1) state_ram[ii] = 32'd0;
+	end
+
 	always @(posedge clk) begin
 		if (st_we) state_ram[st_waddr] <= st_wdata;
 		state_rdata <= state_ram[state_raddr];
 	end
 
-	// ---- sample memory -------------------------------------------------------
+	// ---- sample RAM ---------------------------------------------------------
 	reg [15:0] smp_ram [0:(1 << SAMPLE_AW) - 1];
 	reg [15:0] smp_rdata;
 	reg [SAMPLE_AW-1:0] smp_raddr;
@@ -73,28 +76,35 @@ module mixer_tdm_bram #(
 		smp_rdata <= smp_ram[smp_raddr];
 	end
 
-	// ---- engine --------------------------------------------------------------
+	// ---- engine -------------------------------------------------------------
 	reg [3:0] st;
-	reg [5:0] v;                       // voice under work (up to 64)
-	reg [1:0] rd;                      // state word
-
+	reg [6:0] v;
+	reg [2:0] rd;
 	reg tick_latch;
+
 	reg [31:0] pos, step;
-	reg signed [15:0] gl, gr;
+	reg [15:0] gl, gr;
 	reg [11:0] loop_s, loop_e;
-	reg [1:0] flags;
+	reg [15:0] len;
+	reg [3:0] flags;
+	reg end_pending;
 
 	reg [SAMPLE_AW-1:0] idx, idx1;
 	reg signed [15:0] s0, s1;
+	reg signed [17:0] s;
 	reg signed [16:0] diff;
-	reg signed [15:0] s;
 	reg [15:0] frac;
 	reg signed [31:0] acc_l, acc_r;
 	reg signed [31:0] prod_l, prod_r;
 
 	assign busy = (st != S_IDLE);
 
-	wire [STATE_AW-1:0] base = {v, 2'b00};
+	wire [STATE_AW-1:0] base = {v, 3'b000};
+	wire [31:0] pos_next = pos + step;
+	wire [31:0] loop_end_pos = {4'd0, loop_e, 16'd0};
+	wire [31:0] len_pos      = {len, 16'd0};
+	wire [31:0] loop_len_pos = {4'd0, (loop_e - loop_s), 16'd0};
+
 
 	always @(posedge clk) begin
 		if (reset) begin
@@ -102,49 +112,52 @@ module mixer_tdm_bram #(
 			tick_latch <= 1'b0;
 			eng_we <= 1'b0;
 			out_valid <= 1'b0;
-			out_l <= 0;
-			out_r <= 0;
-			v <= 0; rd <= 0;
-			acc_l <= 0; acc_r <= 0;
-			state_raddr <= 0;
-			smp_raddr <= 0;
+			out_l <= 0; out_r <= 0; frames <= 0;
+			v <= 0; rd <= 0; acc_l <= 0; acc_r <= 0;
+			state_raddr <= 0; smp_raddr <= 0;
 		end else begin
 			eng_we <= 1'b0;
-			out_valid <= 1'b0;
 			if (tick) tick_latch <= 1'b1;
 
 			case (st)
-				S_IDLE: begin
-					if (tick_latch) begin
-						v <= 0;
-						rd <= 0;
-						acc_l <= 0;
-						acc_r <= 0;
-						tick_latch <= 1'b0;
-						st <= S_RD;
-					end
+				S_IDLE: if (tick_latch) begin
+					v <= 0; rd <= 0;
+					acc_l <= 0; acc_r <= 0;
+					tick_latch <= 1'b0;
+					st <= S_RD;
 				end
 
 				S_RD: begin
-					state_raddr <= base + {2'b00, rd};
+					state_raddr <= base;      // word 0
 					st <= S_RDW;
 				end
 
-				S_RDW: st <= S_RD1;
+				S_RDW: begin
+					rd <= 3'd0;
+					st <= S_DEC;
+				end
 
-				S_RD1: begin
+				S_DEC: begin
 					case (rd)
-						2'd0: pos <= state_rdata;
-						2'd1: step <= state_rdata;
-						2'd2: {gr, gl} <= state_rdata;
+						3'd0: pos <= state_rdata;
+						3'd1: step <= state_rdata;
+						3'd2: {gr, gl} <= state_rdata;
+						3'd3: begin loop_s <= state_rdata[11:0]; loop_e <= state_rdata[23:12]; end
 						default: begin
-							loop_s <= state_rdata[11:0];
-							loop_e <= state_rdata[23:12];
-							flags <= state_rdata[25:24];
+							len <= state_rdata[31:16];
+							flags <= state_rdata[3:0];
 						end
 					endcase
-					if (rd == 2'd3) st <= S_FETCH;
-					else begin rd <= rd + 1'b1; st <= S_RD; end
+					if (rd == 3'd4) st <= S_FETCH;
+					else begin
+						state_raddr <= base + rd + 1'b1;
+						st <= S_DEC2;
+					end
+				end
+
+				S_DEC2: begin
+					rd <= rd + 1'b1;
+					st <= S_DEC;
 				end
 
 				S_FETCH: begin
@@ -157,8 +170,8 @@ module mixer_tdm_bram #(
 
 				S_F1: begin
 					s0 <= smp_rdata;
-					idx1 <= idx + 1'b1;
-					smp_raddr <= idx + 1'b1;
+					idx1 <= (flags[2] && loop_e > loop_s && (idx + 1'b1) >= loop_e) ? loop_s : idx + 1'b1;
+					smp_raddr <= (flags[2] && loop_e > loop_s && (idx + 1'b1) >= loop_e) ? loop_s : idx + 1'b1;
 					st <= S_FW2;
 				end
 
@@ -171,20 +184,23 @@ module mixer_tdm_bram #(
 				end
 
 				S_CALC: begin
-					diff = $signed(s1) - $signed(s0);
-					s = s0 + (($signed(diff) * $signed({1'b0, frac})) >>> 16);
-					prod_l <= s * (gl >>> 8);
-					prod_r <= s * (gr >>> 8);
-					if (!step[31]) begin
-						pos <= pos + step;
-						if (loop_e != 12'd0 && (pos + step) >= ({4'd0, loop_e, 16'd0}))
-							pos <= (pos + step) - ({4'd0, (loop_e - loop_s), 16'd0});
+					diff = s1 - s0;
+					s = s0 + (($signed(diff) * $signed({1'b0, (frac >> 1)})) >>> 15);
+					prod_l <= s * $signed({1'b0, gl[15:8]});
+					prod_r <= s * $signed({1'b0, gr[15:8]});
+
+					end_pending <= (!flags[2] && pos_next >= len_pos);
+					if (!flags[2] && pos_next >= len_pos) begin
+						/* the current sample still plays; the voice goes idle after it */
+						pos <= len_pos;
+						st <= S_MAC;
 					end else begin
-						pos <= pos + step;
-						if (loop_e != 12'd0 && step != 32'd0 && (pos + step) < ({4'd0, loop_s, 16'd0}))
-							pos <= (pos + step) + ({4'd0, (loop_e - loop_s), 16'd0});
+						if (flags[2] && loop_e > loop_s && pos_next >= loop_end_pos)
+							pos <= pos_next - loop_len_pos;
+						else
+							pos <= pos_next;
+						st <= S_MAC;
 					end
-					st <= S_MAC;
 				end
 
 				S_MAC: begin
@@ -192,6 +208,7 @@ module mixer_tdm_bram #(
 						acc_l <= acc_l + prod_l;
 						acc_r <= acc_r + prod_r;
 					end
+					if (end_pending) begin flags[0] <= 1'b0; flags[3] <= 1'b1; end
 					st <= S_WR;
 				end
 
@@ -199,6 +216,13 @@ module mixer_tdm_bram #(
 					eng_we <= 1'b1;
 					eng_waddr <= base;
 					eng_wdata <= pos;
+					st <= end_pending ? S_WR2 : S_NEXT;
+				end
+
+				S_WR2: begin
+					eng_we <= 1'b1;
+					eng_waddr <= base + 3'd4;
+					eng_wdata <= {len, 12'd0, flags};
 					st <= S_NEXT;
 				end
 
@@ -209,11 +233,19 @@ module mixer_tdm_bram #(
 						out_r <= acc_r > 32'sd8388352 ? 16'sd32767 :
 						         acc_r < -32'sd8388608 ? -16'sd32768 : acc_r[23:8];
 						out_valid <= 1'b1;
-						st <= S_IDLE;
+						st <= S_OUT;
 					end else begin
 						v <= v + 1'b1;
-						rd <= 2'd0;
+						rd <= 3'd0;
 						st <= S_RD;
+					end
+				end
+
+				S_OUT: begin
+					if (out_ready) begin
+						out_valid <= 1'b0;
+						frames <= frames + 1'b1;
+						st <= S_IDLE;
 					end
 				end
 
