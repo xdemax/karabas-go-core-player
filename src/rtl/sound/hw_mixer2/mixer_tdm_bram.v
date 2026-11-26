@@ -42,8 +42,8 @@ module mixer_tdm_bram #(
 	localparam [4:0] S_IDLE = 4'd0, S_RD = 4'd1, S_RDW = 4'd2, S_DEC = 4'd3,
 	                 S_DEC2 = 4'd4, S_FETCH = 4'd5, S_FW = 4'd6, S_F1 = 4'd7,
 	                 S_FW2 = 4'd8, S_F2 = 4'd9, S_CALC = 5'd10, S_NORM = 5'd11,
-	                 S_MAC = 5'd12, S_WR = 5'd13, S_WR2 = 5'd14, S_NEXT = 5'd15,
-	                 S_OUT = 5'd16;
+	                 S_MUL = 5'd12, S_MAC = 5'd13, S_WR = 5'd14, S_WR2 = 5'd15,
+	                 S_NEXT = 5'd16, S_OUT = 5'd17;
 
 	// ---- voice state BRAM ---------------------------------------------------
 	reg [31:0] state_ram [0:(1 << STATE_AW) - 1];
@@ -73,6 +73,11 @@ module mixer_tdm_bram #(
 	reg [15:0] smp_rdata;
 	reg [SAMPLE_AW-1:0] smp_raddr;
 
+	integer jj;
+	initial begin
+		for (jj = 0; jj < (1 << SAMPLE_AW); jj = jj + 1) smp_ram[jj] = 16'd0;
+	end
+
 	always @(posedge clk) begin
 		if (smp_we) smp_ram[smp_addr] <= smp_data;
 		smp_rdata <= smp_ram[smp_raddr];
@@ -90,8 +95,9 @@ module mixer_tdm_bram #(
 	reg [15:0] len;
 	reg [3:0] flags;
 	reg end_pending;
-	reg [31:0] pos_t;
+	reg signed [32:0] pos_t;
 	reg [1:0] norm_i;
+	reg tick_d;
 
 	reg [SAMPLE_AW-1:0] idx, idx1;
 	reg signed [15:0] s0, s1;
@@ -104,10 +110,15 @@ module mixer_tdm_bram #(
 	assign busy = (st != S_IDLE);
 
 	wire [STATE_AW-1:0] base = {v, 3'b000};
-	wire [31:0] pos_next = pos + step;
-	wire [31:0] loop_end_pos = {4'd0, loop_e, 16'd0};
-	wire [31:0] len_pos      = {len, 16'd0};
-	wire [31:0] loop_len_pos = {4'd0, (loop_e - loop_s), 16'd0};
+	wire signed [32:0] pos_next = $signed({1'b0, pos}) + $signed(step);
+	wire signed [32:0] loop_end_pos = $signed({1'b0, loop_e, 16'd0});
+	wire signed [32:0] loop_start_pos = $signed({1'b0, loop_s, 16'd0});
+	wire signed [32:0] loop_len_pos = $signed({1'b0, (loop_e - loop_s), 16'd0});
+	wire signed [32:0] len_pos = $signed({1'b0, len, 16'd0});
+	wire lp_ok = flags[2] && (loop_e > loop_s);
+	wire signed [16:0] diff_w = s1 - s0;
+	wire signed [33:0] lerp_p = diff_w * $signed({1'b0, (frac >> 1)});
+
 
 
 	always @(posedge clk) begin
@@ -117,11 +128,13 @@ module mixer_tdm_bram #(
 			eng_we <= 1'b0;
 			out_valid <= 1'b0;
 			out_l <= 0; out_r <= 0; frames <= 0; dropped <= 0;
+			tick_d <= 1'b0;
 			v <= 0; rd <= 0; acc_l <= 0; acc_r <= 0;
 			state_raddr <= 0; smp_raddr <= 0;
 		end else begin
 			eng_we <= 1'b0;
-			if (tick) begin
+			tick_d <= tick;
+			if (tick & ~tick_d) begin
 				if (tick_latch) dropped <= dropped + 1'b1;
 				tick_latch <= 1'b1;
 			end
@@ -151,9 +164,14 @@ module mixer_tdm_bram #(
 						3'd2: {gr, gl} <= state_rdata;
 						3'd3: begin loop_s <= state_rdata[11:0]; loop_e <= state_rdata[23:12]; end
 						default: begin
-							len <= state_rdata[31:16];
+							begin : clamp_len
+								reg [15:0] l;
+								l = state_rdata[31:16];
+								if (l > (1 << SAMPLE_AW)) l = (1 << SAMPLE_AW);
+								len <= l;
+								if (loop_e > l[11:0]) loop_e <= l[11:0];
+							end
 							flags <= state_rdata[3:0];
-							if (loop_e > state_rdata[31:16]) loop_e <= state_rdata[31:16];
 						end
 					endcase
 					if (rd == 3'd4) begin
@@ -180,16 +198,12 @@ module mixer_tdm_bram #(
 
 				S_F1: begin
 					s0 <= smp_rdata;
-					if (flags[2] && loop_e > loop_s && (idx + 1'b1) >= loop_e) begin
-						idx1 <= loop_s;
+					if (lp_ok && (idx + 1'b1) >= loop_e)
 						smp_raddr <= loop_s;
-					end else if (!flags[2] && (idx + 1'b1) >= len) begin
-						idx1 <= idx;                       /* last sample: s1 = s0, no wrap noise */
-						smp_raddr <= idx;
-					end else begin
-						idx1 <= idx + 1'b1;
+					else if (!lp_ok && (idx + 1'b1) >= len)
+						smp_raddr <= idx;                  /* last sample: s1 = s0 */
+					else
 						smp_raddr <= idx + 1'b1;
-					end
 					st <= S_FW2;
 				end
 
@@ -202,33 +216,34 @@ module mixer_tdm_bram #(
 				end
 
 				S_CALC: begin
-					diff = s1 - s0;
-					s = s0 + (($signed(diff) * $signed({1'b0, (frac >> 1)})) >>> 15);
-					prod_l <= s * $signed({1'b0, gl[15:8]});
-					prod_r <= s * $signed({1'b0, gr[15:8]});
+					s <= s0 + (lerp_p >>> 15);
 
-					end_pending <= (!flags[2] && pos_next >= len_pos);
+					end_pending <= (!lp_ok && (pos_next >= len_pos || pos_next < 0));
 					pos_t <= pos_next;
 					norm_i <= 2'd0;
-					if (!flags[2] && pos_next >= len_pos) begin
-						/* the current sample still plays; the voice goes idle after it */
-						pos_t <= len_pos;
-					end
+					if (!lp_ok && pos_next >= len_pos) pos_t <= len_pos;
+					if (!lp_ok && pos_next < 0) pos_t <= 33'sd0;
+					st <= S_MUL;
+				end
+
+				S_MUL: begin
+					prod_l <= s * $signed({1'b0, gl[15:8]});
+					prod_r <= s * $signed({1'b0, gr[15:8]});
 					st <= S_NORM;
 				end
 
 				S_NORM: begin
 					/* several subtracts, so |step| > loop length stays inside the loop */
-					if (flags[2] && loop_e > loop_s && pos_t >= loop_end_pos && norm_i != 2'd3) begin
+					if (lp_ok && pos_t >= loop_end_pos && norm_i != 2'd3) begin
 						pos_t <= pos_t - loop_len_pos;
 						norm_i <= norm_i + 1'b1;
 						st <= S_NORM;
-					end else if (flags[2] && loop_e > loop_s && step[31] && pos_t < ({4'd0, loop_s, 16'd0}) && norm_i != 2'd3) begin
+					end else if (lp_ok && step[31] && pos_t < loop_start_pos && norm_i != 2'd3) begin
 						pos_t <= pos_t + loop_len_pos;
 						norm_i <= norm_i + 1'b1;
 						st <= S_NORM;
 					end else begin
-						pos <= pos_t;
+						pos <= pos_t[31:0];
 						st <= S_MAC;
 					end
 				end
