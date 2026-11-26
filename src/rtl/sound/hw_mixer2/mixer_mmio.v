@@ -46,6 +46,8 @@ module mixer_mmio #(
 	reg [STATE_AW-1:0] idx;
 	reg [31:0] shadow;
 	reg pending;
+	reg [STATE_AW-1:0] idx_pend;
+	reg [31:0] shadow_pend;
 	reg ctrl_en;
 
 	reg cfg_we;
@@ -74,12 +76,15 @@ module mixer_mmio #(
 	assign out_r = ctrl_en ? core_r : 16'sd0;
 	assign out_valid = core_valid;
 
+
 	always @(posedge clk) begin
 		cfg_we <= 1'b0;
 		if (reset) begin
 			idx <= 0;
 			shadow <= 0;
 			pending <= 0;
+			idx_pend <= 0;
+			shadow_pend <= 0;
 			ctrl_en <= 1;
 		end else begin
 			if (sel && we) begin
@@ -90,7 +95,11 @@ module mixer_mmio #(
 						cfg_we <= 1'b1;
 						cfg_addr <= idx;
 						cfg_data <= shadow;
-					end else pending <= 1'b1;
+					end else begin
+						pending <= 1'b1;
+						idx_pend <= idx;
+						shadow_pend <= shadow;
+					end
 					3'd4: ctrl_en <= wdat[0];
 					3'd5: ;
 					default: ;
@@ -100,8 +109,8 @@ module mixer_mmio #(
 			/* one pending commit is applied as soon as the engine goes idle */
 			if (pending && !core_busy) begin
 				cfg_we <= 1'b1;
-				cfg_addr <= idx;
-				cfg_data <= shadow;
+				cfg_addr <= idx_pend;      /* the values captured at the commit, not the live ones */
+				cfg_data <= shadow_pend;
 				pending <= 1'b0;
 			end
 		end

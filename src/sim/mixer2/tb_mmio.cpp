@@ -15,9 +15,15 @@ int main(int argc,char**argv){
   wr(0,1); wr(1,0x10000); wr(3,1);
   wr(0,2); wr(1,0x8000|(0x8000<<16)); wr(3,1);
   wr(0,3); wr(1,0); wr(3,1);
-  wr(0,4); wr(1,(8u<<16)|1u); wr(3,1);
+  wr(0,4); wr(1,(16u<<16)|1u); wr(3,1);
   d->tick=1; tick(); d->tick=0;
-  for(int i=0;i<2000;i++){ tick(); if(d->out_valid){ printf("frame %u l=%d r=%d\n",(unsigned)d->frames,(int)(short)d->out_l,(int)(short)d->out_r); break; } }
+  /* while the engine is busy, commit pos=8, then overwrite the shadow with pos=12.
+     The pending commit must apply the captured pos=8, not 12. */
+  wr(0,0); wr(1,8); wr(3,1);
+  wr(0,0); wr(1,12);
+  for(int i=0;i<2000;i++){ tick(); if(d->out_valid){ printf("frame %u l=%d r=%d\n",(unsigned)d->frames,(int)(short)d->out_l,(int)(short)d->out_r); d->out_ready=1; tick(); d->out_ready=0; break; } }
+  d->tick=1; tick(); d->tick=0;
+  for(int i=0;i<2000;i++){ tick(); if(d->out_valid){ int l=(int)(short)d->out_l; printf("next l=%d (expect 40)\n",l); d->out_ready=1; tick(); d->out_ready=0; break; } }
   printf("status=%08x frames=%u\n", rd(2), rd(7));
   d->final(); return 0;
 }
