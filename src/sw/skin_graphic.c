@@ -148,7 +148,7 @@ static void reset_marquee(void) {
   marq_t = R_US;
 }
 
-int ui_list_rows(void) { return (FB_H - LIST_Y - FOOT_H) / list_row_h(); }
+static int graphic_rows(void) { return (FB_H - LIST_Y - FOOT_H) / list_row_h(); }
 
 /* Fit a name into a pixel width (not a character count): with the larger list font a fixed
  * character limit still ran past the panel edge. */
@@ -161,7 +161,7 @@ static void fit_px(char *dst, int n, const char *src, const font_t *f, int maxw)
 }
 
 static void draw_row(const player_view_t *v, int k) {
-  if (k < v->top || k >= v->top + ui_list_rows()) return;
+  if (k < v->top || k >= v->top + graphic_rows()) return;
   int r = k - v->top;
   const int rh = list_row_h();
   const font_t *lf = list_font();
@@ -219,7 +219,7 @@ static void draw_list_area(const player_view_t *v) {
     gfx_text_center(&f20, LEFT_W / 2, 300, "no mod / xm / s3m / it files here", r_dim);
     return;
   }
-  const int rows = ui_list_rows();
+  const int rows = graphic_rows();
   for (int i = 0; i < rows; i++) {
     int k = v->top + i;
     if (k >= v->nent) break;
@@ -873,4 +873,4 @@ static void update(const player_view_t *v) { update_direct(v, 1); }
 static void progress(const player_view_t *v) { update_direct(v, 0); }
 static int init(void) { return 0; }
 
-const ui_skin_t skin_graphic = { "graphic", init, draw_full, update, progress, update_list, NULL, NULL };
+const ui_skin_t skin_graphic = { "graphic", init, draw_full, update, progress, update_list, graphic_rows, NULL, NULL };

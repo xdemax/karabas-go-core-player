@@ -81,11 +81,13 @@ typedef struct {
   void (*update)(const player_view_t *v);
   void (*progress)(const player_view_t *v);
   void (*list)(const player_view_t *v);   // the file list only (a key scroll)
+  int  (*rows)(void);                     // how many list rows the skin shows
   void (*event)(const skin_event_t *e);
   void (*unload)(void);
 } ui_skin_t;
 
 extern const ui_skin_t skin_graphic;
+extern const ui_skin_t skin_text;
 
 const ui_skin_t *skin_current(void);
 int ui_list_rows(void);   // rows the file list shows (owned by the skin)
