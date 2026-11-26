@@ -36,12 +36,14 @@ module mixer_tdm_bram #(
 	output reg out_valid,
 	input  wire out_ready,
 	output reg [31:0] frames,
-	output wire busy
+	output wire busy,
+	output reg [15:0] dropped
 );
-	localparam [3:0] S_IDLE = 4'd0, S_RD = 4'd1, S_RDW = 4'd2, S_DEC = 4'd3,
+	localparam [4:0] S_IDLE = 4'd0, S_RD = 4'd1, S_RDW = 4'd2, S_DEC = 4'd3,
 	                 S_DEC2 = 4'd4, S_FETCH = 4'd5, S_FW = 4'd6, S_F1 = 4'd7,
-	                 S_FW2 = 4'd8, S_F2 = 4'd9, S_CALC = 4'd10, S_MAC = 4'd11,
-	                 S_WR = 4'd12, S_WR2 = 4'd13, S_NEXT = 4'd14, S_OUT = 4'd15;
+	                 S_FW2 = 4'd8, S_F2 = 4'd9, S_CALC = 5'd10, S_NORM = 5'd11,
+	                 S_MAC = 5'd12, S_WR = 5'd13, S_WR2 = 5'd14, S_NEXT = 5'd15,
+	                 S_OUT = 5'd16;
 
 	// ---- voice state BRAM ---------------------------------------------------
 	reg [31:0] state_ram [0:(1 << STATE_AW) - 1];
@@ -77,7 +79,7 @@ module mixer_tdm_bram #(
 	end
 
 	// ---- engine -------------------------------------------------------------
-	reg [3:0] st;
+	reg [4:0] st;
 	reg [6:0] v;
 	reg [2:0] rd;
 	reg tick_latch;
@@ -88,6 +90,8 @@ module mixer_tdm_bram #(
 	reg [15:0] len;
 	reg [3:0] flags;
 	reg end_pending;
+	reg [31:0] pos_t;
+	reg [1:0] norm_i;
 
 	reg [SAMPLE_AW-1:0] idx, idx1;
 	reg signed [15:0] s0, s1;
@@ -112,12 +116,15 @@ module mixer_tdm_bram #(
 			tick_latch <= 1'b0;
 			eng_we <= 1'b0;
 			out_valid <= 1'b0;
-			out_l <= 0; out_r <= 0; frames <= 0;
+			out_l <= 0; out_r <= 0; frames <= 0; dropped <= 0;
 			v <= 0; rd <= 0; acc_l <= 0; acc_r <= 0;
 			state_raddr <= 0; smp_raddr <= 0;
 		end else begin
 			eng_we <= 1'b0;
-			if (tick) tick_latch <= 1'b1;
+			if (tick) begin
+				if (tick_latch) dropped <= dropped + 1'b1;
+				tick_latch <= 1'b1;
+			end
 
 			case (st)
 				S_IDLE: if (tick_latch) begin
@@ -146,10 +153,13 @@ module mixer_tdm_bram #(
 						default: begin
 							len <= state_rdata[31:16];
 							flags <= state_rdata[3:0];
+							if (loop_e > state_rdata[31:16]) loop_e <= state_rdata[31:16];
 						end
 					endcase
-					if (rd == 3'd4) st <= S_FETCH;
-					else begin
+					if (rd == 3'd4) begin
+						if (!state_rdata[0]) st <= S_NEXT;   /* done/inactive: skip the voice */
+						else st <= S_FETCH;
+					end else begin
 						state_raddr <= base + rd + 1'b1;
 						st <= S_DEC2;
 					end
@@ -170,8 +180,16 @@ module mixer_tdm_bram #(
 
 				S_F1: begin
 					s0 <= smp_rdata;
-					idx1 <= (flags[2] && loop_e > loop_s && (idx + 1'b1) >= loop_e) ? loop_s : idx + 1'b1;
-					smp_raddr <= (flags[2] && loop_e > loop_s && (idx + 1'b1) >= loop_e) ? loop_s : idx + 1'b1;
+					if (flags[2] && loop_e > loop_s && (idx + 1'b1) >= loop_e) begin
+						idx1 <= loop_s;
+						smp_raddr <= loop_s;
+					end else if (!flags[2] && (idx + 1'b1) >= len) begin
+						idx1 <= idx;                       /* last sample: s1 = s0, no wrap noise */
+						smp_raddr <= idx;
+					end else begin
+						idx1 <= idx + 1'b1;
+						smp_raddr <= idx + 1'b1;
+					end
 					st <= S_FW2;
 				end
 
@@ -190,15 +208,27 @@ module mixer_tdm_bram #(
 					prod_r <= s * $signed({1'b0, gr[15:8]});
 
 					end_pending <= (!flags[2] && pos_next >= len_pos);
+					pos_t <= pos_next;
+					norm_i <= 2'd0;
 					if (!flags[2] && pos_next >= len_pos) begin
 						/* the current sample still plays; the voice goes idle after it */
-						pos <= len_pos;
-						st <= S_MAC;
+						pos_t <= len_pos;
+					end
+					st <= S_NORM;
+				end
+
+				S_NORM: begin
+					/* several subtracts, so |step| > loop length stays inside the loop */
+					if (flags[2] && loop_e > loop_s && pos_t >= loop_end_pos && norm_i != 2'd3) begin
+						pos_t <= pos_t - loop_len_pos;
+						norm_i <= norm_i + 1'b1;
+						st <= S_NORM;
+					end else if (flags[2] && loop_e > loop_s && step[31] && pos_t < ({4'd0, loop_s, 16'd0}) && norm_i != 2'd3) begin
+						pos_t <= pos_t + loop_len_pos;
+						norm_i <= norm_i + 1'b1;
+						st <= S_NORM;
 					end else begin
-						if (flags[2] && loop_e > loop_s && pos_next >= loop_end_pos)
-							pos <= pos_next - loop_len_pos;
-						else
-							pos <= pos_next;
+						pos <= pos_t;
 						st <= S_MAC;
 					end
 				end
