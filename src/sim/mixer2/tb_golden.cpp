@@ -1,10 +1,12 @@
 // Bit-exact check of the TDM mixer against a C model (16-bit samples, 2-4 voices,
-// stereo, loop wrap with |step| = 1..4x the loop length, random out_ready stalls).
+// stereo, loop wrap with |step| = 1..4x the loop length, random out_ready stalls,
+// per-frame gain ramps with snap to the target, full-scale gain and step=0).
 //   src/sim/mixer2/run.sh
 //
 // State words (see mixer_tdm_bram.v): 0 pos, 1 step, 2 gains, 3 loop, 4 len/flags,
-// 5 ramp. The host stores gain >> 1 (Q7.8); the MAC uses gain[15:7], so the golden
-// model must use the same stored value.
+// 5 ramp {len, delta_r, delta_l}, 6 targets {target_l, target_r}. The host stores
+// gain >> 1 (Q7.8); the MAC uses gain[15:7], so the golden model must use the same
+// stored value.
 #include "Vmixer_tdm_bram.h"
 #include "verilated.h"
 #include <cstdio>
@@ -28,11 +30,22 @@ static int frame(int *l, int *r, int stall){
   return 0;
 }
 
-struct G { uint32_t pos; int32_t step; uint16_t gl, gr; uint16_t len, ls, le; int loop, active; };
+struct G {
+  uint32_t pos;
+  int32_t step;
+  uint16_t gl, gr;                 /* stored Q7.8, gain >> 1 */
+  uint16_t len, ls, le;
+  int loop, active;
+  uint16_t tl, tr;                 /* ramp target, stored Q7.8 */
+  int16_t dl, dr;                  /* per-frame delta, stored Q7.8 */
+  uint8_t rlen;                    /* frames left in the ramp */
+};
 
 static int16_t smp_at(int idx){ return smp[idx & 1023]; }
 
-/* the C model of the RTL: read the sample at pos, then advance pos */
+/* the C model of the RTL: read the sample at pos, then advance pos. The ramp is
+   applied as in fastmix.c: gain += delta before the MAC, and the gain snaps to the
+   target for the next frame once the last ramp frame has been mixed. */
 static void golden_frame(G *g, int n, int *ol, int *or_){
   int64_t acc_l=0, acc_r=0;
   for(int i=0;i<n;i++){
@@ -46,8 +59,16 @@ static void golden_frame(G *g, int n, int *ol, int *or_){
     else if(nx >= v.len) nx = idx;
     int s = smp_at(idx) + (int)(((int64_t)(smp_at(nx) - smp_at(idx)) * (frac >> 1)) >> 15);
 
-    acc_l += (int64_t)s * (int64_t)(v.gl >> 7);     /* gain[15:7] */
-    acc_r += (int64_t)s * (int64_t)(v.gr >> 7);
+    int gl8 = v.gl, gr8 = v.gr;
+    if(v.rlen){
+      v.gl = (uint16_t)(v.gl + v.dl);
+      v.gr = (uint16_t)(v.gr + v.dr);
+      v.rlen--;
+      gl8 = v.gl; gr8 = v.gr;
+      if(v.rlen == 0){ v.gl = v.tl; v.gr = v.tr; }   /* snap for the next frame */
+    }
+    acc_l += (int64_t)s * (int64_t)(gl8 >> 7);       /* gain[15:7] */
+    acc_r += (int64_t)s * (int64_t)(gr8 >> 7);
 
     int64_t p = (int64_t)v.pos + v.step;
     if(lp){
@@ -74,7 +95,16 @@ static G mk(uint32_t pos, int32_t step, int gl_eff, int gr_eff,
   g.pos=pos; g.step=step;
   g.gl=(uint16_t)(gl_eff>>1); g.gr=(uint16_t)(gr_eff>>1);   /* Q7.8 storage */
   g.len=len; g.ls=ls; g.le=le; g.loop=loop; g.active=1;
+  g.tl=g.gl; g.tr=g.gr; g.dl=0; g.dr=0; g.rlen=0;
   return g;
+}
+
+/* start a gain ramp: delta = (target - gain) / len, integer like fastmix */
+static void ramp(G &g, int tl_eff, int tr_eff, int len){
+  g.tl=(uint16_t)(tl_eff>>1); g.tr=(uint16_t)(tr_eff>>1);
+  g.rlen=(uint8_t)len;
+  g.dl=(int16_t)(((int)g.tl-(int)g.gl)/len);
+  g.dr=(int16_t)(((int)g.tr-(int)g.gr)/len);
 }
 
 static void program(int voice, const G &g){
@@ -83,7 +113,10 @@ static void program(int voice, const G &g){
   cfg(voice*8+2, (uint32_t)g.gl | ((uint32_t)g.gr<<16));
   cfg(voice*8+3, (uint32_t)g.ls | ((uint32_t)g.le<<16));
   cfg(voice*8+4, ((uint32_t)g.len<<16) | (uint32_t)((g.active?1u:0u) | (g.loop?4u:0u)));
-  cfg(voice*8+5, 0);                                /* ramp word: latched, not applied */
+  cfg(voice*8+5, ((uint32_t)(g.rlen&0x3f)<<26) |
+                 ((uint32_t)((uint16_t)g.dr&0x1fff)<<13) |
+                 (uint32_t)((uint16_t)g.dl&0x1fff));
+  cfg(voice*8+6, (uint32_t)g.tl | ((uint32_t)g.tr<<16));
 }
 
 static int run_case(const char *name, G *v, int nv, int nframes){
@@ -137,7 +170,25 @@ int main(int argc,char**argv){
     v[3]=mk(0, 1<<16, 0x4000, 0x10000, 40, 0, 0, 0);   /* 0x10000 = full scale */
     fails += run_case("four", v, 4, 80);
   }
-  {   /* random mix: 2-4 voices, loops with step 1..4x loop length */
+  {   /* gain ramps with snap: uneven deltas, fade to silence, full scale, step=0 */
+    G v[3];
+    v[0]=mk(0, 3<<16, 0x2000, 0x6000, 80, 0, 0, 0);
+    ramp(v[0], 0x6000, 0xA000, 12);      /* delta does not divide the distance */
+    v[1]=mk((5u<<16)+0x4000, (1<<16)/2, 0x8000, 0x8000, 60, 0, 0, 0);
+    ramp(v[1], 0x8000, 0x0000, 20);      /* right channel fades to zero */
+    v[2]=mk(2u<<16, 0, 0x4000, 0x4000, 40, 0, 0, 0);
+    ramp(v[2], 0x10000, 0x10000, 9);     /* full-scale target, step=0 */
+    fails += run_case("ramp_snap", v, 3, 80);
+  }
+  {   /* ramp across loop wrap and reverse, snap with zero and negative deltas */
+    G v[2];
+    v[0]=mk((10u<<16)+0x2000, -2*(4<<16), 0x3000, 0x1000, 24, 4, 20, 1);
+    ramp(v[0], 0x7000, 0x5000, 7);
+    v[1]=mk(0, 1<<16, 0xFFFF, 0x10000, 32, 0, 0, 0);
+    ramp(v[1], 0x10000, 0x2000, 15);
+    fails += run_case("ramp_loop", v, 2, 60);
+  }
+  {   /* random mix: 2-4 voices, loops with step 1..4x loop length, random ramps */
     for(int c=0;c<6;c++){
       G v[4];
       int nv = 2 + (rand()%3);
@@ -161,6 +212,7 @@ int main(int argc,char**argv){
         uint16_t gl = (uint16_t)(0x1000 + rand()%0xE000);
         uint16_t gr = (uint16_t)(0x1000 + rand()%0xE000);
         v[i]=mk(pos, step, gl, gr, (uint16_t)len, (uint16_t)ls, (uint16_t)le, loop);
+        if(rand()&1) ramp(v[i], rand()%0x10001, rand()%0x10001, 9+rand()%24);
       }
       char name[32]; snprintf(name,sizeof(name),"rand%d",c);
       fails += run_case(name, v, nv, 70);
