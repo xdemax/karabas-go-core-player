@@ -7,12 +7,18 @@
  out_ready/backpressure and a frame counter. Still 16-bit samples only; the 8-bit
  path, the SDRAM line cache and the MMIO/commit live in the next steps.
 
+ M2c: six state words, 16-bit loop bounds, gain Q7.8 (the host stores gain >> 1)
+ and the ramp word. The ramp word is latched but not applied yet (see M2d).
+
  State word per voice (word index = {voice, word[2:0]}):
    0: pos   (16.16)
    1: step  (16.16, signed)
-   2: { gain_r[15:0], gain_l[15:0] }         unsigned Q8.8, 0x8000 = centre
-   3: { 8'b0, loop_end[11:0], loop_start[11:0] }
-   4: { len[15:0], 12'b0, flags[3:0] }       flags: 0 active, 1 8-bit, 2 loop, 3 done
+   2: { gain_r[15:0], gain_l[15:0] }   unsigned Q7.8 (host stores gain>>1);
+                                       MAC = s * {1'b0, gain[15:7]}, so 0x8000
+                                       means the full 0x10000 scale
+   3: { loop_end[15:0], loop_start[15:0] }
+   4: { len[15:0], 12'b0, flags[3:0] } flags: 0 active, 1 8-bit, 2 loop, 3 done
+   5: { ramp_len[5:0], delta_r[12:0], delta_l[12:0] }   (latched only, M2d)
 */
 module mixer_tdm_bram #(
 	parameter VOICES    = 64,
@@ -91,12 +97,16 @@ module mixer_tdm_bram #(
 
 	reg [31:0] pos, step;
 	reg [15:0] gl, gr;
-	reg [11:0] loop_s, loop_e;
+	reg [15:0] loop_s, loop_e;
 	reg [15:0] len;
 	reg [3:0] flags;
+	/* verilator lint_off UNUSEDSIGNAL */
+	reg signed [12:0] ramp_dl, ramp_dr;
+	reg [5:0] ramp_len;
+	/* verilator lint_on UNUSEDSIGNAL */
 	reg end_pending;
 	reg signed [32:0] pos_t;
-	reg [1:0] norm_i;
+	reg [2:0] norm_i;
 	reg tick_d;
 
 	reg [SAMPLE_AW-1:0] idx, idx1;
@@ -116,6 +126,7 @@ module mixer_tdm_bram #(
 	wire signed [32:0] loop_len_pos = $signed({1'b0, (loop_e - loop_s), 16'd0});
 	wire signed [32:0] len_pos = $signed({1'b0, len, 16'd0});
 	wire lp_ok = flags[2] && (loop_e > loop_s);
+	wire [SAMPLE_AW:0] idx_p1 = {1'b0, idx} + 1'b1;
 	wire signed [16:0] diff_w = s1 - s0;
 	wire signed [33:0] lerp_p = diff_w * $signed({1'b0, (frac >> 1)});
 
@@ -162,21 +173,31 @@ module mixer_tdm_bram #(
 						3'd0: pos <= state_rdata;
 						3'd1: step <= state_rdata;
 						3'd2: {gr, gl} <= state_rdata;
-						3'd3: begin loop_s <= state_rdata[11:0]; loop_e <= state_rdata[23:12]; end
-						default: begin
+						3'd3: {loop_e, loop_s} <= state_rdata;
+						3'd4: begin
 							begin : clamp_len
 								reg [15:0] l;
 								l = state_rdata[31:16];
 								if (l > (1 << SAMPLE_AW)) l = (1 << SAMPLE_AW);
 								len <= l;
-								if (loop_e > l[11:0]) loop_e <= l[11:0];
+								if (loop_e > l) loop_e <= l;
 							end
 							flags <= state_rdata[3:0];
+						end
+						default: begin
+							ramp_dl <= state_rdata[12:0];
+							ramp_dr <= state_rdata[25:13];
+							ramp_len <= state_rdata[31:26];
 						end
 					endcase
 					if (rd == 3'd4) begin
 						if (!state_rdata[0]) st <= S_NEXT;   /* done/inactive: skip the voice */
-						else st <= S_FETCH;
+						else begin
+							state_raddr <= base + 3'd5;      /* ramp word, then start */
+							st <= S_DEC2;
+						end
+					end else if (rd == 3'd5) begin
+						st <= S_FETCH;
 					end else begin
 						state_raddr <= base + rd + 1'b1;
 						st <= S_DEC2;
@@ -198,9 +219,9 @@ module mixer_tdm_bram #(
 
 				S_F1: begin
 					s0 <= smp_rdata;
-					if (lp_ok && (idx + 1'b1) >= loop_e)
+					if (lp_ok && idx_p1 >= loop_e)
 						smp_raddr <= loop_s;
-					else if (!lp_ok && (idx + 1'b1) >= len)
+					else if (!lp_ok && idx_p1 >= len)
 						smp_raddr <= idx;                  /* last sample: s1 = s0 */
 					else
 						smp_raddr <= idx + 1'b1;
@@ -220,25 +241,26 @@ module mixer_tdm_bram #(
 
 					end_pending <= (!lp_ok && (pos_next >= len_pos || pos_next < 0));
 					pos_t <= pos_next;
-					norm_i <= 2'd0;
+					norm_i <= 3'd0;
 					if (!lp_ok && pos_next >= len_pos) pos_t <= len_pos;
 					if (!lp_ok && pos_next < 0) pos_t <= 33'sd0;
 					st <= S_MUL;
 				end
 
 				S_MUL: begin
-					prod_l <= s * $signed({1'b0, gl[15:8]});
-					prod_r <= s * $signed({1'b0, gr[15:8]});
+					prod_l <= s * $signed({1'b0, gl[15:7]});
+					prod_r <= s * $signed({1'b0, gr[15:7]});
 					st <= S_NORM;
 				end
 
 				S_NORM: begin
-					/* several subtracts, so |step| > loop length stays inside the loop */
-					if (lp_ok && pos_t >= loop_end_pos && norm_i != 2'd3) begin
+					/* several subtracts, so |step| > loop length stays inside the loop
+					   (up to 7x the loop length, the golden model mirrors this limit) */
+					if (lp_ok && pos_t >= loop_end_pos && norm_i != 3'd7) begin
 						pos_t <= pos_t - loop_len_pos;
 						norm_i <= norm_i + 1'b1;
 						st <= S_NORM;
-					end else if (lp_ok && step[31] && pos_t < loop_start_pos && norm_i != 2'd3) begin
+					end else if (lp_ok && step[31] && pos_t < loop_start_pos && norm_i != 3'd7) begin
 						pos_t <= pos_t + loop_len_pos;
 						norm_i <= norm_i + 1'b1;
 						st <= S_NORM;

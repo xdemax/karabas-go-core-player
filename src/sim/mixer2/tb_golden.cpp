@@ -1,5 +1,10 @@
-// Bit-exact check of the TDM mixer against a C model of fastmix (16-bit samples).
+// Bit-exact check of the TDM mixer against a C model (16-bit samples, 2-4 voices,
+// stereo, loop wrap with |step| = 1..4x the loop length, random out_ready stalls).
 //   src/sim/mixer2/run.sh
+//
+// State words (see mixer_tdm_bram.v): 0 pos, 1 step, 2 gains, 3 loop, 4 len/flags,
+// 5 ramp. The host stores gain >> 1 (Q7.8); the MAC uses gain[15:7], so the golden
+// model must use the same stored value.
 #include "Vmixer_tdm_bram.h"
 #include "verilated.h"
 #include <cstdio>
@@ -11,40 +16,95 @@ static Vmixer_tdm_bram *d;
 static int16_t smp[1024];
 static void tick(){ d->clk=1; d->eval(); d->clk=0; d->eval(); }
 static void cfg(int a, uint32_t v){ d->cfg_we=1; d->cfg_addr=a; d->cfg_data=v; tick(); d->cfg_we=0; }
-static int frame(int *r){
-  d->tick=1; tick(); d->tick=0;
-  for(int i=0;i<4000;i++){ tick(); if(d->out_valid){ *r=(int)(short)d->out_r; d->out_ready=1; tick(); d->out_ready=0; return 0; } }
-  return -1;
-}
-struct G { uint32_t pos; int32_t step; uint16_t gl, gr, len, ls, le; int loop, active; };
-static int golden(G *g, int *out){
-  int idx = g->pos >> 16;
-  int frac = g->pos & 0xffff;
-  if (!g->active) { *out = 0; return 0; }
-  if (idx >= g->len && !g->loop) { g->active = 0; *out = 0; return 0; }
-  int s0 = smp[idx & 1023];
-  int nx = idx + 1;
-  if (g->loop && g->le > g->ls) { if (nx >= g->le) nx = g->ls; }
-  else if (nx >= g->len) nx = idx;
-  int s1 = smp[nx & 1023];
-  int s = s0 + (((s1 - s0) * (frac >> 1)) >> 15);
-  int32_t acc = (int32_t)(s * (int)(g->gl >> 8));
-  int32_t x = acc >> 8;
-  if (x > 32767) x = 32767; else if (x < -32768) x = -32768;
-  *out = x;
 
-  int64_t p = (int64_t) g->pos + g->step;
-  if (g->loop && g->le > g->ls) {
-    int64_t E = (int64_t) g->le << 16, S = (int64_t) g->ls << 16, L = E - S;
-    for (int k = 0; k < 8 && p >= E; k++) p -= L;
-    for (int k = 0; k < 8 && p < S; k++) p += L;
-    if (p < 0) p = 0;
-  } else if (p >= ((int64_t) g->len << 16)) {
-    p = (int64_t) g->len << 16;
-  } else if (p < 0) p = 0;
-  g->pos = (uint32_t) p;
+/* one mixer frame: pulse tick, wait for out_valid, optionally hold out_ready low */
+static int frame(int *l, int *r, int stall){
+  d->tick=1; tick(); d->tick=0;
+  for(int i=0;i<4000 && !d->out_valid;i++) tick();
+  if(!d->out_valid) return -1;
+  *l=(int)(short)d->out_l; *r=(int)(short)d->out_r;
+  for(int i=0;i<stall;i++) tick();          /* out_ready stays 0: the frame is held */
+  d->out_ready=1; tick(); d->out_ready=0;
   return 0;
 }
+
+struct G { uint32_t pos; int32_t step; uint16_t gl, gr; uint16_t len, ls, le; int loop, active; };
+
+static int16_t smp_at(int idx){ return smp[idx & 1023]; }
+
+/* the C model of the RTL: read the sample at pos, then advance pos */
+static void golden_frame(G *g, int n, int *ol, int *or_){
+  int64_t acc_l=0, acc_r=0;
+  for(int i=0;i<n;i++){
+    if(!g[i].active) continue;
+    G &v=g[i];
+    int idx  = (int)(v.pos >> 16);
+    int frac = (int)(v.pos & 0xffff);
+    int lp   = v.loop && (v.le > v.ls);
+    int nx   = idx + 1;
+    if(lp){ if(nx >= v.le) nx = v.ls; }
+    else if(nx >= v.len) nx = idx;
+    int s = smp_at(idx) + (int)(((int64_t)(smp_at(nx) - smp_at(idx)) * (frac >> 1)) >> 15);
+
+    acc_l += (int64_t)s * (int64_t)(v.gl >> 7);     /* gain[15:7] */
+    acc_r += (int64_t)s * (int64_t)(v.gr >> 7);
+
+    int64_t p = (int64_t)v.pos + v.step;
+    if(lp){
+      int64_t S=(int64_t)v.ls<<16, E=(int64_t)v.le<<16, L=E-S;
+      int k=0;
+      for(; k<7 && p>=E; k++) p -= L;               /* the RTL allows 7 folds */
+      for(; k<7 && p<S && v.step<0; k++) p += L;
+    } else if(p >= ((int64_t)v.len<<16) || p < 0){
+      v.active = 0;                                 /* this frame still contributes */
+      p = (p < 0) ? 0 : ((int64_t)v.len<<16);
+    }
+    v.pos = (uint32_t)p;
+  }
+  int64_t xl = acc_l >> 8, xr = acc_r >> 8;
+  *ol  = xl >  32767 ?  32767 : xl < -32768 ? -32768 : (int)xl;
+  *or_ = xr >  32767 ?  32767 : xr < -32768 ? -32768 : (int)xr;
+}
+
+static G mk(uint32_t pos, int32_t step, int gl_eff, int gr_eff,
+            uint16_t len, uint16_t ls, uint16_t le, int loop){
+  G g;
+  if(len > 1000) len = 1000;                        /* keep idx+1 inside the sample RAM */
+  if(le > len) le = len;
+  g.pos=pos; g.step=step;
+  g.gl=(uint16_t)(gl_eff>>1); g.gr=(uint16_t)(gr_eff>>1);   /* Q7.8 storage */
+  g.len=len; g.ls=ls; g.le=le; g.loop=loop; g.active=1;
+  return g;
+}
+
+static void program(int voice, const G &g){
+  cfg(voice*8+0, g.pos);
+  cfg(voice*8+1, (uint32_t)g.step);
+  cfg(voice*8+2, (uint32_t)g.gl | ((uint32_t)g.gr<<16));
+  cfg(voice*8+3, (uint32_t)g.ls | ((uint32_t)g.le<<16));
+  cfg(voice*8+4, ((uint32_t)g.len<<16) | (uint32_t)((g.active?1u:0u) | (g.loop?4u:0u)));
+  cfg(voice*8+5, 0);                                /* ramp word: latched, not applied */
+}
+
+static int run_case(const char *name, G *v, int nv, int nframes){
+  for(int i=0;i<4;i++){
+    if(i<nv) program(i, v[i]);
+    else { G off=mk(0,0,0,0,16,0,0,0); off.active=0; program(i, off); }
+  }
+  int fails=0, ol, orr;
+  for(int f=0; f<nframes; f++){
+    int stall = rand()&3;                           /* backpressure now and then */
+    if(frame(&ol,&orr,stall)){ printf("%s: no frame at f=%d\n", name, f); return 1; }
+    int gl, gr;
+    golden_frame(v, nv, &gl, &gr);
+    if(ol!=gl || orr!=gr){
+      printf("%s f=%d rtl=%d/%d gold=%d/%d\n", name, f, ol, orr, gl, gr);
+      if(++fails>5) return fails;
+    }
+  }
+  return fails;
+}
+
 int main(int argc,char**argv){
   VerilatedContext ctx; ctx.commandArgs(argc,argv);
   d=new Vmixer_tdm_bram(&ctx);
@@ -54,34 +114,59 @@ int main(int argc,char**argv){
   for(int i=0;i<1024;i++){ d->smp_we=1; d->smp_addr=i; d->smp_data=(uint16_t)smp[i]; tick(); }
   d->smp_we=0;
   srand(1234);
-  int fails=0, frames=0;
-  for(int t=0;t<40;t++){
-    G g; g.len=32+rand()%48; g.loop=rand()&1; g.ls=4+rand()%(g.len-8); g.le=g.ls+4+rand()%(g.len-g.ls-4);
-    if(g.le>g.len) g.le=g.len;
-    uint32_t llen = (uint32_t)(g.le-g.ls)<<16;
-    if(g.loop){
-      g.pos = ((uint32_t) g.ls << 16) + (((uint32_t) (rand() % (g.le - g.ls))) << 16) + (rand() & 0xffff);
-      if (g.pos >= (((uint32_t) g.le) << 16)) g.pos = (uint32_t) g.ls << 16;
-      if(rand()&1) g.step=(int32_t)(0x8000+rand()%(llen-0x8000));
-      else g.step=-(int32_t)(0x8000+rand()%(llen-0x8000));
-    } else {
-      g.pos=0;
-      g.step=(int32_t)(0x8000+rand()%0x28000);
-    }
-    g.gl=g.gr=(uint16_t)(0x4000+rand()%0x7000);
-    g.active=1;
-    cfg(0,g.pos); cfg(1,(uint32_t)g.step); cfg(2,(uint32_t)g.gl|((uint32_t)g.gr<<16));
-    cfg(3,(uint32_t)(g.ls|(g.le<<12)));
-    cfg(4,((uint32_t)g.len<<16)|(uint32_t)(1 | (g.loop?4:0)));
-    for(int f=0;f<64;f++){
+  int fails=0;
 
-      int r, gr; if(frame(&r)) { printf("no frame\n"); return 1; }
-      golden(&g,&gr); frames++;
-      if(r!=gr){ printf("t=%d f=%d rtl=%d gold=%d (pos=%08x step=%08x len=%d loop=%d %d..%d)\n",t,f,r,gr,g.pos,(uint32_t)g.step,g.len,g.loop,g.ls,g.le); if(++fails>5) return 1; }
-      if(!g.active && f>2) break;
+  {   /* two voices, forward, no loop, different gains and positions */
+    G v[2];
+    v[0]=mk(0u<<16, 2<<16, 0x4000, 0x2000, 64, 0, 0, 0);
+    v[1]=mk((10u<<16)+0x8000, (3<<16)/2, 0x3000, 0x5000, 48, 0, 0, 0);
+    fails += run_case("forward2", v, 2, 60);
+  }
+  {   /* three voices: |step| = 2x and 3x the loop length, plus a plain voice */
+    G v[3];
+    v[0]=mk((8u<<16)+0x4000,  2*(8<<16), 0x6000, 0x6000, 32, 8, 16, 1);
+    v[1]=mk((4u<<16)+0x1000,  3*(36<<16), 0x2800, 0x3800, 48, 4, 40, 1);
+    v[2]=mk(0, 1<<16, 0x2000, 0x2000, 40, 0, 0, 0);
+    fails += run_case("loopmul3", v, 3, 80);
+  }
+  {   /* four voices: reverse |step| = 3x, forward 4x, clipping gains */
+    G v[4];
+    v[0]=mk((16u<<16), -3*(8<<16), 0x8000, 0x4000, 32, 8, 16, 1);
+    v[1]=mk((4u<<16),   4*(16<<16), 0xFFFF, 0xFFFF, 24, 4, 20, 1);
+    v[2]=mk((30u<<16)+0x2000, -(1<<16), 0x3000, 0x7000, 32, 0, 0, 0);
+    v[3]=mk(0, 1<<16, 0x4000, 0x10000, 40, 0, 0, 0);   /* 0x10000 = full scale */
+    fails += run_case("four", v, 4, 80);
+  }
+  {   /* random mix: 2-4 voices, loops with step 1..4x loop length */
+    for(int c=0;c<6;c++){
+      G v[4];
+      int nv = 2 + (rand()%3);
+      for(int i=0;i<nv;i++){
+        int len = 48 + rand()%40;
+        int ls  = 2 + rand()%(len-8);
+        int le  = ls + 4 + rand()%(len-ls-2);
+        int loop= rand()&1;
+        uint32_t pos; int32_t step;
+        if(loop){
+          int L = le-ls, mult = 1 + rand()%4;
+          pos  = ((uint32_t)ls<<16) + ((uint32_t)(rand()%L)<<16) + (uint32_t)(rand()&0xffff);
+          step = (int32_t)((int64_t)mult * ((int64_t)L<<16));
+          if(rand()&1) step = -step;
+          if(step==0) step = 1<<16;
+        } else {
+          pos  = (uint32_t)(rand()%((len-4)<<16));
+          step = (int32_t)((1+rand()%3)<<16);
+          if(rand()&1) step = -step;
+        }
+        uint16_t gl = (uint16_t)(0x1000 + rand()%0xE000);
+        uint16_t gr = (uint16_t)(0x1000 + rand()%0xE000);
+        v[i]=mk(pos, step, gl, gr, (uint16_t)len, (uint16_t)ls, (uint16_t)le, loop);
+      }
+      char name[32]; snprintf(name,sizeof(name),"rand%d",c);
+      fails += run_case(name, v, nv, 70);
     }
   }
-  printf("frames=%d fails=%d\n",frames,fails);
+  printf("fails=%d frames=%u\n", fails, (unsigned)d->frames);
   d->final();
   return fails?1:0;
 }

@@ -13,8 +13,11 @@
    6 0xF8 R live position of the selected voice (word 0 of the state)
    7 0xFC R accepted frames
 
- A commit that arrives while the engine is busy is kept pending (one entry); the CPU
- polls bit1 of the status or bit0 of 0xEC before the next word.
+ Every commit goes through the one-entry pending slot and captures idx/shadow at the
+ commit, never the live registers. It is applied in the cycle after the engine goes
+ idle; the engine registers the state address one cycle later and samples the RAM on
+ the following edge, so the next frame always reads the committed word. The CPU polls
+ bit1 of the status (or bit0 of 0xEC) before reusing the shadow.
 */
 module mixer_mmio #(
 	parameter VOICES    = 32,
@@ -91,11 +94,8 @@ module mixer_mmio #(
 				case (addr)
 					3'd0: idx <= wdat[STATE_AW-1:0];
 					3'd1: shadow <= wdat;
-					3'd3: if (!core_busy) begin
-						cfg_we <= 1'b1;
-						cfg_addr <= idx;
-						cfg_data <= shadow;
-					end else begin
+					3'd3: begin
+						/* capture now; the engine state is written by the slot below */
 						pending <= 1'b1;
 						idx_pend <= idx;
 						shadow_pend <= shadow;
@@ -106,12 +106,15 @@ module mixer_mmio #(
 				endcase
 			end
 
-			/* one pending commit is applied as soon as the engine goes idle */
+			/* the pending word is applied as soon as the engine is idle; the engine
+			   registers the address one cycle later, so the RAM write lands before the
+			   first state read of the next frame */
 			if (pending && !core_busy) begin
 				cfg_we <= 1'b1;
 				cfg_addr <= idx_pend;      /* the values captured at the commit, not the live ones */
 				cfg_data <= shadow_pend;
-				pending <= 1'b0;
+				/* a commit in this very cycle refills the slot, it must not be lost */
+				pending <= (sel && we && (addr == 3'd3));
 			end
 		end
 	end
