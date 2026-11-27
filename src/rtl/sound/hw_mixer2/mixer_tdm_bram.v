@@ -26,11 +26,27 @@
 
  A second read port serves the MMIO window (live pos of the selected voice via the
  idle port A, live flags via port B), so the engine keeps its own port.
+
+ M3b-0: USE_EXT_SAMPLES=1 replaces the internal sample RAM with the line-cache
+ read port cs_req/cs_voice/cs_addr/cs_bwd and cs_len/loop_s/loop_e out, with
+ cs_data/cs_valid in. The request is combinational and is presented in S_FETCH
+ (s0) and S_F1 (s1); the cache returns data two clocks later, in S_F1 and S_F2,
+ exactly where the internal BRAM (one wait in S_FW/S_FW2) delivers it, so a
+ latency-2 cache costs no extra clocks. CACHE_LAT > 2 inserts wait states
+ S_FW1/S_FW2B and leaves the s0/s1 order untouched. cs_valid=0 (miss) is not
+ acted upon: the cache already returns the last sample of that voice (hold-last),
+ so a miss never breaks the frame. USE_EXT_SAMPLES=0 keeps the internal RAM and
+ the old timing for the golden/MMIO tests; in that mode the cs_* outputs stay
+ inactive and cs_data/cs_valid are ignored.
 */
 module mixer_tdm_bram #(
-	parameter VOICES    = 32,
-	parameter SAMPLE_AW = 10,
-	parameter STATE_AW  = 9
+	parameter VOICES          = 32,
+	parameter SAMPLE_AW       = 10,
+	parameter STATE_AW        = 9,
+	parameter VOICE_AW        = 5,      // VOICES = 1 << VOICE_AW
+	parameter USE_EXT_SAMPLES = 0,
+	parameter EXT_AW          = 24,     // sample address bits (cache port), >= 16
+	parameter CACHE_LAT       = 2       // cache read latency in clocks, >= 2
 ) (
 	input  wire clk,
 	input  wire reset,
@@ -43,6 +59,18 @@ module mixer_tdm_bram #(
 	input  wire smp_we,
 	input  wire [SAMPLE_AW-1:0] smp_addr,
 	input  wire [15:0] smp_data,
+
+	/* line-cache read port (USE_EXT_SAMPLES=1): req is combinational in
+	   S_FETCH/S_F1, data/valid arrive CACHE_LAT clocks after the request */
+	output wire cs_req,
+	output wire [VOICE_AW-1:0] cs_voice,
+	output wire [EXT_AW-1:0] cs_addr,
+	output wire cs_bwd,
+	output wire [EXT_AW-1:0] cs_len,
+	output wire [EXT_AW-1:0] cs_loop_s,
+	output wire [EXT_AW-1:0] cs_loop_e,
+	input  wire [15:0] cs_data,
+	input  wire cs_valid,
 
 	/* live read port for the MMIO window: word 0 of the selected voice on the idle
 	   port A, word 4 (flags) on the second port */
@@ -65,7 +93,7 @@ module mixer_tdm_bram #(
 	                 S_FW2 = 4'd8, S_F2 = 4'd9, S_CALC = 5'd10, S_NORM = 5'd11,
 	                 S_MUL = 5'd12, S_MAC = 5'd13, S_WR = 5'd14,
 	                 S_NEXT = 5'd16, S_OUT = 5'd17, S_WRG = 5'd18, S_WRR = 5'd19,
-	                 S_WRT = 5'd20, S_WRF = 5'd21;
+	                 S_WRT = 5'd20, S_WRF = 5'd21, S_FW1 = 5'd22, S_FW2B = 5'd23;
 
 	// ---- voice state BRAM ---------------------------------------------------
 	reg [31:0] state_ram [0:(1 << STATE_AW) - 1];
@@ -96,20 +124,31 @@ module mixer_tdm_bram #(
 
 	assign live_flags = flags_rdata[3:0];
 
-	// ---- sample RAM ---------------------------------------------------------
-	reg [15:0] smp_ram [0:(1 << SAMPLE_AW) - 1];
-	reg [15:0] smp_rdata;
-	reg [SAMPLE_AW-1:0] smp_raddr;
+	// ---- sample RAM (internal) or line-cache read port (external) ----------
+	wire [15:0] smp_rdata;
+	reg  [SAMPLE_AW-1:0] smp_raddr;
 
-	integer jj;
-	initial begin
-		for (jj = 0; jj < (1 << SAMPLE_AW); jj = jj + 1) smp_ram[jj] = 16'd0;
-	end
+	generate
+	if (!USE_EXT_SAMPLES) begin : g_smp_bram
+		reg [15:0] smp_ram [0:(1 << SAMPLE_AW) - 1];
+		reg [15:0] smp_rdata_r;
 
-	always @(posedge clk) begin
-		if (smp_we) smp_ram[smp_addr] <= smp_data;
-		smp_rdata <= smp_ram[smp_raddr];
+		integer jj;
+		initial begin
+			for (jj = 0; jj < (1 << SAMPLE_AW); jj = jj + 1) smp_ram[jj] = 16'd0;
+		end
+
+		always @(posedge clk) begin
+			if (smp_we) smp_ram[smp_addr] <= smp_data;
+			smp_rdata_r <= smp_ram[smp_raddr];
+		end
+
+		assign smp_rdata = smp_rdata_r;
+	end else begin : g_smp_ext
+		/* the cache returns the last sample of the voice on a miss */
+		assign smp_rdata = cs_data;
 	end
+	endgenerate
 
 	// ---- engine -------------------------------------------------------------
 	reg [4:0] st;
@@ -135,13 +174,14 @@ module mixer_tdm_bram #(
 	reg [2:0] norm_i;
 	reg tick_d;
 
-	reg [SAMPLE_AW-1:0] idx, idx1;
+	reg [15:0] idx;
 	reg signed [15:0] s0, s1;
 	reg signed [17:0] s;
 	reg signed [16:0] diff;
 	reg [15:0] frac;
 	reg signed [31:0] acc_l, acc_r;
 	reg signed [31:0] prod_l, prod_r;
+	reg [3:0] ext_wait;             /* extra clocks for CACHE_LAT > 2 */
 
 	/* gain used by the MAC this frame; on the last ramp frame the stored value
 	   snaps to the target for the next frame (fastmix snap) */
@@ -156,9 +196,31 @@ module mixer_tdm_bram #(
 	wire signed [32:0] loop_len_pos = $signed({1'b0, (loop_e - loop_s), 16'd0});
 	wire signed [32:0] len_pos = $signed({1'b0, len, 16'd0});
 	wire lp_ok = flags[2] && (loop_e > loop_s);
-	wire [SAMPLE_AW:0] idx_p1 = {1'b0, idx} + 1'b1;
+	wire [16:0] idx_p1 = {1'b0, idx} + 1'b1;
 	wire signed [16:0] diff_w = s1 - s0;
 	wire signed [33:0] lerp_p = diff_w * $signed({1'b0, (frac >> 1)});
+
+	/* ---- external sample (line cache) port -------------------------------- */
+	/* pos/idx are the state of the voice during the fetch states, so the request
+	   is combinational: S_FETCH asks for the sample at pos, S_F1 for its successor.
+	   Both are exactly one BRAM wait slot long, which is the cache's 2-clock
+	   latency (data is sampled in S_F1/S_F2). */
+	wire [EXT_AW-1:0] ext_len    = {{(EXT_AW-16){1'b0}}, len};
+	wire [EXT_AW-1:0] ext_loop_s = {{(EXT_AW-16){1'b0}}, loop_s};
+	wire [EXT_AW-1:0] ext_loop_e = {{(EXT_AW-16){1'b0}}, loop_e};
+	wire [EXT_AW-1:0] ext_idx    = {{(EXT_AW-16){1'b0}}, idx};
+	wire [EXT_AW-1:0] ext_fetch  = {{(EXT_AW-16){1'b0}}, pos[31:16]};
+	wire [EXT_AW-1:0] ext_next   = (lp_ok && idx_p1 >= loop_e) ? ext_loop_s :
+	                              (!lp_ok && idx_p1 >= len)    ? ext_idx :
+	                                                             ext_idx + 1'b1;
+
+	assign cs_req    = USE_EXT_SAMPLES && ((st == S_FETCH) || (st == S_F1));
+	assign cs_voice  = v[VOICE_AW-1:0];
+	assign cs_addr   = (st == S_FETCH) ? ext_fetch : ext_next;
+	assign cs_bwd    = step[31];
+	assign cs_len    = ext_len;
+	assign cs_loop_s = ext_loop_s;
+	assign cs_loop_e = ext_loop_e;
 
 
 
@@ -177,6 +239,7 @@ module mixer_tdm_bram #(
 			live_pos <= 0;
 			tl <= 0; tr <= 0;
 			ramp_dl <= 0; ramp_dr <= 0; ramp_len <= 0;
+			ext_wait <= 4'd0;
 		end else begin
 			eng_we <= 1'b0;
 			tick_d <= tick;
@@ -225,7 +288,10 @@ module mixer_tdm_bram #(
 							begin : clamp_len
 								reg [15:0] l;
 								l = state_rdata[31:16];
-								if (l > (1 << SAMPLE_AW)) l = (1 << SAMPLE_AW);
+								/* the internal RAM is 1<<SAMPLE_AW; the cache
+								   address space takes the full 16-bit length */
+								if (!USE_EXT_SAMPLES && l > (1 << SAMPLE_AW))
+									l = (1 << SAMPLE_AW);
 								len <= l;
 								if (loop_e > l) loop_e <= l;
 							end
@@ -259,25 +325,46 @@ module mixer_tdm_bram #(
 				end
 
 				S_FETCH: begin
-					idx <= pos[16 +: SAMPLE_AW];
-					smp_raddr <= pos[16 +: SAMPLE_AW];
+					idx <= pos[31:16];
+					if (!USE_EXT_SAMPLES) smp_raddr <= pos[16 +: SAMPLE_AW];
 					st <= S_FW;
 				end
 
-				S_FW: st <= S_F1;
+				S_FW: begin
+					/* CACHE_LAT-2 extra clocks between the request and S_F1 */
+					ext_wait <= (CACHE_LAT > 3) ? CACHE_LAT - 3 : 4'd0;
+					if (USE_EXT_SAMPLES && (CACHE_LAT > 2)) st <= S_FW1;
+					else st <= S_F1;
+				end
+
+				S_FW1: begin
+					if (ext_wait == 4'd0) st <= S_F1;
+					else begin ext_wait <= ext_wait - 1'b1; st <= S_FW1; end
+				end
 
 				S_F1: begin
 					s0 <= smp_rdata;
-					if (lp_ok && idx_p1 >= loop_e)
-						smp_raddr <= loop_s;
-					else if (!lp_ok && idx_p1 >= len)
-						smp_raddr <= idx;                  /* last sample: s1 = s0 */
-					else
-						smp_raddr <= idx + 1'b1;
+					if (!USE_EXT_SAMPLES) begin
+						if (lp_ok && idx_p1 >= loop_e)
+							smp_raddr <= loop_s[SAMPLE_AW-1:0];
+						else if (!lp_ok && idx_p1 >= len)
+							smp_raddr <= idx[SAMPLE_AW-1:0];    /* last sample: s1 = s0 */
+						else
+							smp_raddr <= idx[SAMPLE_AW-1:0] + 1'b1;
+					end
 					st <= S_FW2;
 				end
 
-				S_FW2: st <= S_F2;
+				S_FW2: begin
+					ext_wait <= (CACHE_LAT > 3) ? CACHE_LAT - 3 : 4'd0;
+					if (USE_EXT_SAMPLES && (CACHE_LAT > 2)) st <= S_FW2B;
+					else st <= S_F2;
+				end
+
+				S_FW2B: begin
+					if (ext_wait == 4'd0) st <= S_F2;
+					else begin ext_wait <= ext_wait - 1'b1; st <= S_FW2B; end
+				end
 
 				S_F2: begin
 					s1 <= smp_rdata;

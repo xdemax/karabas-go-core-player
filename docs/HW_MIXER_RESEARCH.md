@@ -206,17 +206,69 @@ multi-voice/backpressure-тесты закрыты в §5b. Открыто: пр
   в загрузчике (§4). Интеграция в SoC/IT (замена `smp_*` ядра на порт кэша) —
   M3b.
 
+## 5e. M3b-0: ядро через line cache, чистый top (сделано)
+
+- `mixer_tdm_bram` получил режим `USE_EXT_SAMPLES=1` (параметры `VOICE_AW`,
+  `EXT_AW=24`, `CACHE_LAT=2`). Внутренняя `smp_ram` в этом режиме не
+  синтезируется (`generate`), чтение идёт через порт кэша:
+  | сигнал | напр. | разрядность | смысл |
+  |---|---|---|---|
+  | `cs_req` | out | 1 | комбинационный, высок в `S_FETCH` (s0) и `S_F1` (s1) |
+  | `cs_voice` | out | `VOICE_AW` | номер голоса (`v`) |
+  | `cs_addr` | out | `EXT_AW` | адрес сэмпла: `pos[31:16]`, затем `idx+1`/`loop_s`/`idx` |
+  | `cs_bwd` | out | 1 | `step[31]` — prefetch назад |
+  | `cs_len`/`cs_loop_s`/`cs_loop_e` | out | `EXT_AW` | декодированные `len/loop_s/loop_e` голоса, zero-extended из 16 бит |
+  | `cs_data` | in | 16 | сэмпл (при промахе — hold-last кэша) |
+  | `cs_valid` | in | 1 | 1 = попадание; ядро его не использует (кадр не рвётся) |
+- Латентность кэша 2 такта **не добавляет тактов**: запрос выдаётся на такт
+  раньше, чем адрес BRAM (комбинационно в `S_FETCH`/`S_F1`), и данные приходят
+  ровно в `S_F1`/`S_F2` — те же слоты, что ждали BRAM. Для `CACHE_LAT>2`
+  вставлены состояния ожидания `S_FW1`/`S_FW2B` (по `CACHE_LAT-2` такта), порядок
+  s0/s1 не меняется. `USE_EXT_SAMPLES=0` сохраняет старое поведение и тайминг
+  для golden/MMIO-тестов.
+- Границы (`len/loop_s/loop_e`) передаются из уже декодированного состояния
+  голоса, поэтому prefetch кэша не читает за `smp_len` и не выходит из петли.
+  В ext-режиме `len` не клампится к `1<<SAMPLE_AW` (адресное пространство кэша —
+  16 бит целой части pos, `EXT_AW=24`).
+- `mixer_with_cache.v` — чистый top без тестовых портов: MMIO 0xE0..0xFC
+  (`mixer_mmio` внутри), порт загрузки кэша `ld_*` (8 слов + тег, `ld_ready`),
+  мастер SDRAM `mem_req/mem_addr/mem_grant/mem_valid/mem_rdata` (burst 8 слов),
+  выход `out_l/out_r/out_valid/out_ready`, `busy/frames/dropped`, статус
+  `miss_count/fill_timeout/aud_timeout`, `clr_stats`. CPU-мастер арбитра внутри
+  заглушён (`cpu_req=0`) — интеграция CPU/IT это M3b-1; menu_soc не тронут.
+- Бюджет тактов: тракт голоса не изменился — **~26 тактов**, 32 × 26 = 832 ≤
+  1562 на кадр 48 кГц. При `CACHE_LAT=2` дополнительных тактов нет; на каждый
+  промах кэш отдаёт hold-last, кадр не растягивается.
+- Бюджет площади: из top уходит внутренняя `smp_ram` (1 RAMB16), добавляются
+  кэш (1 RAMB16 + теги/valid в LUTRAM), арбитр и регистры — по M3a это
+  единственный BRAM кэша; ядро M2d — 144 среза. Ожидание — в пределах 600
+  срезов / 4 BRAM / 8 DSP; точный синтез `mixer_with_cache` — за оркестратором
+  (в M3b-0 сборки/симуляторы не запускались).
+- Тест `src/sim/mixer2/tb_core_cache.cpp` (+`run_core_cache.sh`), верх —
+  `mixer_with_cache`, SDRAM — маленькая C-модель (латентность 4, burst 8 слов):
+  1) холодный старт вперёд через demand-fill (samples 0/1 = 0, поэтому первые
+     два промаха совпадают с golden), 40 кадров, 2 промаха, 0 таймаутов;
+  2) два голоса, петля + реверс, обе линии предзагружены через `ld_*`: 50
+     кадров, 0 промахов, 0 burst'ов;
+  3) промах в середине сэмпла: кадр выдаётся (hold-last = 0), следующий кадр
+     читает уже залитую линию и совпадает с расчётом, `frames=2`.
+  Golden-модель — та же, что в `tb_golden.cpp` (рампы не используются).
+- Открыто (как и в M3a): ping-pong (двойная буферизация линии), 8-битные
+  сэмплы (разворачивать в 16 бит в загрузчике), CPU/IT-интеграция и `menu_soc` —
+  M3b-1.
+
 ## 6. Следующие шаги
 
-1. Line cache + арбитр SDRAM — **сделано в M3a** (§5d). Дальше M3b: интеграция в
-   SoC/IT, `out_ready` от FIFO 8192, замер CPU/`U`.
+1. Line cache + арбитр SDRAM — **сделано в M3a** (§5d); ядро через кэш и чистый
+   top — **M3b-0** (§5e). Дальше M3b-1: интеграция CPU/IT, `out_ready` от FIFO
+   8192, замер CPU/`U`, синтез `mixer_with_cache`.
 2. По результатам — 64 голоса/оптимизация или оставить 32+32.
 
 ## 7. Файлы
 
 - ТЗ: `docs/HW_MIXER_TDM_TZ.md`
 - RTL: `src/rtl/sound/hw_mixer2/mixer_tdm_bram.v`, `mixer_mmio.v`,
-  `mixer_line_cache.v`, `mixer_sdram_arbiter.v`
-- Тесты: `src/sim/mixer2/`
+  `mixer_line_cache.v`, `mixer_sdram_arbiter.v`, `mixer_with_cache.v`
+- Тесты: `src/sim/mixer2/` (`tb_golden`, `tb_mmio`, `tb_cache`, `tb_core_cache`)
 - Этап 1: ветка `hw-mixer-stage1`, `docs/HW_MIXER_STAGE1_DESIGN.md`,
   `docs/PERFORMANCE_FINDINGS.md`
