@@ -18,6 +18,9 @@ static Vmixer_tdm_bram *d;
 static int16_t smp[1024];
 static void tick(){ d->clk=1; d->eval(); d->clk=0; d->eval(); }
 static void cfg(int a, uint32_t v){ d->cfg_we=1; d->cfg_addr=a; d->cfg_data=v; tick(); d->cfg_we=0; }
+static void wait_idle(void){
+  for(int i=0;i<4000;i++){ tick(); if(!d->busy && !d->out_valid) return; }
+}
 
 /* one mixer frame: pulse tick, wait for out_valid, optionally hold out_ready low */
 static int frame(int *l, int *r, int stall){
@@ -102,9 +105,14 @@ static G mk(uint32_t pos, int32_t step, int gl_eff, int gr_eff,
 /* start a gain ramp: delta = (target - gain) / len, integer like fastmix */
 static void ramp(G &g, int tl_eff, int tr_eff, int len){
   g.tl=(uint16_t)(tl_eff>>1); g.tr=(uint16_t)(tr_eff>>1);
+  int dl = (int)g.tl-(int)g.gl, dr = (int)g.tr-(int)g.gr;
+  int ad = (dl<0?-dl:dl) > (dr<0?-dr:dr) ? (dl<0?-dl:dl) : (dr<0?-dr:dr);
+  if (len < 1) len = 1;
+  /* the W5 delta is 13-bit signed; a longer ramp keeps it in range */
+  while (len < 63 && ad / len > 4095) len++;
   g.rlen=(uint8_t)len;
-  g.dl=(int16_t)(((int)g.tl-(int)g.gl)/len);
-  g.dr=(int16_t)(((int)g.tr-(int)g.gr)/len);
+  g.dl=(int16_t)(dl/len);
+  g.dr=(int16_t)(dr/len);
 }
 
 static void program(int voice, const G &g){
@@ -120,6 +128,7 @@ static void program(int voice, const G &g){
 }
 
 static int run_case(const char *name, G *v, int nv, int nframes){
+  wait_idle();
   for(int i=0;i<4;i++){
     if(i<nv) program(i, v[i]);
     else { G off=mk(0,0,0,0,16,0,0,0); off.active=0; program(i, off); }

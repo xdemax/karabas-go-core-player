@@ -125,7 +125,9 @@ module mixer_tdm_bram #(
 	reg signed [12:0] ramp_dl, ramp_dr;
 	reg [5:0] ramp_len;
 	reg [15:0] tl, tr;              /* ramp target, stored Q7.8 */
-	reg ramp_end;                   /* the frame just mixed is the last ramp frame */
+	reg [15:0] gl_use, gr_use;      /* gain used by the MAC of this frame */
+	wire signed [16:0] gl_add = $signed({1'b0, gl}) + $signed(ramp_dl);
+	wire signed [16:0] gr_add = $signed({1'b0, gr}) + $signed(ramp_dr);
 	reg end_pending;
 	reg signed [32:0] pos_t;
 	reg [2:0] norm_i;
@@ -141,8 +143,7 @@ module mixer_tdm_bram #(
 
 	/* gain used by the MAC this frame; on the last ramp frame the stored value
 	   snaps to the target for the next frame (fastmix snap) */
-	wire [15:0] gl_w = ramp_end ? tl : gl;
-	wire [15:0] gr_w = ramp_end ? tr : gr;
+
 
 	assign busy = (st != S_IDLE);
 
@@ -170,7 +171,7 @@ module mixer_tdm_bram #(
 			v <= 0; rd <= 0; acc_l <= 0; acc_r <= 0;
 			state_raddr <= 0; smp_raddr <= 0;
 			live_pos <= 0;
-			tl <= 0; tr <= 0; ramp_end <= 1'b0;
+			tl <= 0; tr <= 0;
 			ramp_dl <= 0; ramp_dr <= 0; ramp_len <= 0;
 		end else begin
 			eng_we <= 1'b0;
@@ -290,13 +291,7 @@ module mixer_tdm_bram #(
 					if (!lp_ok && pos_next < 0) pos_t <= 33'sd0;
 
 					/* fastmix order: gain += delta before the MAC of this frame */
-					ramp_end <= 1'b0;
-					if (ramp_len != 6'd0) begin
-						gl <= gl + {{3{ramp_dl[12]}}, ramp_dl};
-						gr <= gr + {{3{ramp_dr[12]}}, ramp_dr};
-						ramp_len <= ramp_len - 1'b1;
-						ramp_end <= (ramp_len == 6'd1);
-					end
+
 					st <= S_MUL;
 				end
 
@@ -342,7 +337,7 @@ module mixer_tdm_bram #(
 				S_WRG: begin
 					eng_we <= 1'b1;
 					eng_waddr <= base + 3'd2;
-					eng_wdata <= {gr_w, gl_w};
+					eng_wdata <= {gr, gl};
 					st <= S_WRR;
 				end
 
