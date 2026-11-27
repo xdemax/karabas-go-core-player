@@ -56,6 +56,8 @@ file loader прошивки (`FL`-пункт, как в C64/NES/Sega). Прош
 - `docs/TESTING.md` — bring-up на плате и host-тесты.
 - `docs/UI_SKINS.md` — скины интерфейса.
 - `docs/XM_FORMAT.md` — разбор XM.
+- `docs/AI_DEV_SETUP.md` — среда разработки с ИИ (OpenCode, агенты, какой контекст давать).
+- `docs/ai_dev_setup/` — шаблоны `AGENTS.md`, `opencode.jsonc`, `board.md`, `registers.md`.
 - `docs/screenshot.png` — экран плеера.
 
 ## Сборка
