@@ -1,6 +1,6 @@
 #!/bin/sh
-# line cache (hit/miss, hold-last, prefetch) and SDRAM arbiter (audio priority,
-# no CPU starvation) of the TDM mixer, M3a
+# line cache (hit/miss, hold-last, 8-word/32-byte prefetch, fill watchdogs) and
+# SDRAM arbiter (audio priority, no CPU starvation, watchdogs) of the TDM mixer, M3a
 set -e
 cd "$(dirname "$0")"
 verilator --cc --exe --build -O2 -Wno-fatal \

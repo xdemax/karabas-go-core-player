@@ -3,12 +3,13 @@
 /*
  mixer_sdram_arbiter.v - two-master SDRAM arbiter of the TDM mixer (M3a).
 
- Masters: the CPU (one word or a 16-word burst, reads and writes) and the audio line
- cache (16-word read bursts). The audio master has priority, but the CPU is not
- starved: it wins as soon as it has waited CPU_MAX_STALL - (BURST + 4) clocks, and no
- new audio burst is started while that would push its wait past CPU_MAX_STALL. A
- burst already in flight is never preempted, so the actual wait is bounded by
- CPU_MAX_STALL + (one burst + memory latency).
+ Masters: the CPU (one word or an 8-word burst read, single-word writes) and the
+ audio line cache (8-word read bursts, CTI 010). The audio master has priority,
+ but the CPU is not starved: it wins as soon as it has waited
+ CPU_MAX_STALL - (BURST + 4) clocks, and no new audio burst is started while that
+ would push its wait past CPU_MAX_STALL. A burst already in flight is never
+ preempted, so the actual wait is bounded by CPU_MAX_STALL + (one burst + memory
+ latency).
 
  Handshake, the same on every port (req/grant/valid):
    req + addr       held until grant (the master may drop req after the grant)
@@ -16,13 +17,24 @@
    rvalid + rdata   one pulse per returned word; for a write rvalid is the ack
  A burst is BURST words; the master counts the rvalid pulses.
 
+ CPU burst writes (cpu_we=1, cpu_burst=1) are NOT supported: player_sdram writes
+ one 32-bit word per transaction. Such a request is granted and rejected in the
+ same cycle (cpu_reject=1) and starts no memory transaction; the CPU must check
+ cpu_reject and not expect any rvalid words. Single-word writes work normally.
+
  Memory side: mem_req/mem_grant start a transaction, mem_valid returns one word per
  clock (for a write it is the write acknowledge). The audio path is read-only.
+
+ Watchdog: if the memory does not grant an issued transaction or does not return
+ a word within WATCHDOG_CLOCKS, the transaction is aborted, the memory request is
+ dropped and cpu_timeout/aud_timeout pulses for the owner, so a dead memory cannot
+ hang the CPU forever.
 */
 module mixer_sdram_arbiter #(
 	parameter ADDR_W = 23,           // word address (32-bit words)
-	parameter BURST = 16,
-	parameter CPU_MAX_STALL = 32
+	parameter BURST = 8,             // 32-byte line = 8 words (CTI 010)
+	parameter CPU_MAX_STALL = 32,
+	parameter WATCHDOG_CLOCKS = 2048
 ) (
 	input  wire clk,
 	input  wire reset,
@@ -36,6 +48,8 @@ module mixer_sdram_arbiter #(
 	output reg  cpu_grant,
 	output reg  [31:0] cpu_rdata,
 	output reg  cpu_rvalid,
+	output reg  cpu_reject,          // burst write: granted but not executed
+	output reg  cpu_timeout,         // watchdog aborted a CPU transaction
 
 	/* audio master (read bursts) */
 	input  wire aud_req,
@@ -43,6 +57,7 @@ module mixer_sdram_arbiter #(
 	output reg  aud_grant,
 	output reg  [31:0] aud_rdata,
 	output reg  aud_rvalid,
+	output reg  aud_timeout,         // watchdog aborted an audio transaction
 
 	/* memory controller */
 	output reg  mem_req,
@@ -64,6 +79,7 @@ module mixer_sdram_arbiter #(
 	reg [4:0] beat;
 	reg [15:0] cpu_wait;             // clocks the CPU request has been pending
 	reg cpu_force;                   // the CPU has waited long enough, it must win
+	reg [15:0] wd;                   // watchdog of the current memory transaction
 
 	assign busy = (ast != A_IDLE);
 
@@ -80,6 +96,7 @@ module mixer_sdram_arbiter #(
 			beat <= 5'd0;
 			cpu_wait <= 16'd0;
 			cpu_force <= 1'b0;
+			wd <= 16'd0;
 			mem_req <= 1'b0;
 			mem_we <= 1'b0;
 			mem_addr <= 0;
@@ -88,14 +105,20 @@ module mixer_sdram_arbiter #(
 			cpu_grant <= 1'b0;
 			cpu_rvalid <= 1'b0;
 			cpu_rdata <= 32'd0;
+			cpu_reject <= 1'b0;
+			cpu_timeout <= 1'b0;
 			aud_grant <= 1'b0;
 			aud_rvalid <= 1'b0;
 			aud_rdata <= 32'd0;
+			aud_timeout <= 1'b0;
 		end else begin
 			cpu_grant <= 1'b0;
 			cpu_rvalid <= 1'b0;
+			cpu_reject <= 1'b0;
+			cpu_timeout <= 1'b0;
 			aud_grant <= 1'b0;
 			aud_rvalid <= 1'b0;
+			aud_timeout <= 1'b0;
 
 			/* fairness: count the wait, force the CPU when it runs out of slack */
 			if (cpu_grant || !cpu_req) begin
@@ -109,6 +132,7 @@ module mixer_sdram_arbiter #(
 
 			case (ast)
 				A_IDLE: begin
+					wd <= 16'd0;
 					if (aud_req && !cpu_urgent) begin
 						sel_cpu <= 1'b0;
 						len <= BURST;
@@ -120,25 +144,41 @@ module mixer_sdram_arbiter #(
 						aud_grant <= 1'b1;
 						ast <= A_ISSUE;
 					end else if (cpu_req) begin
-						sel_cpu <= 1'b1;
-						len <= (cpu_we || !cpu_burst) ? 5'd1 : BURST;
-						mem_addr <= cpu_addr;
-						mem_we <= cpu_we;
-						mem_wdata <= cpu_wdata;
-						mem_burst <= cpu_we ? 1'b0 : cpu_burst;
-						mem_req <= 1'b1;
-						cpu_grant <= 1'b1;
-						ast <= A_ISSUE;
+						if (cpu_we && cpu_burst) begin
+							/* explicit reject: no transaction, grant+reject pulse */
+							cpu_grant <= 1'b1;
+							cpu_reject <= 1'b1;
+							ast <= A_IDLE;
+						end else begin
+							sel_cpu <= 1'b1;
+							len <= (cpu_we || !cpu_burst) ? 5'd1 : BURST;
+							mem_addr <= cpu_addr;
+							mem_we <= cpu_we;
+							mem_wdata <= cpu_wdata;
+							mem_burst <= cpu_we ? 1'b0 : cpu_burst;
+							mem_req <= 1'b1;
+							cpu_grant <= 1'b1;
+							ast <= A_ISSUE;
+						end
 					end
 				end
 
 				A_ISSUE: if (mem_grant) begin
 					mem_req <= 1'b0;
 					beat <= 5'd0;
+					wd <= 16'd0;
 					ast <= A_DATA;
-				end
+				end else if (wd >= (WATCHDOG_CLOCKS - 1)) begin
+					mem_req <= 1'b0;
+					wd <= 16'd0;
+					ast <= A_IDLE;
+					if (sel_cpu) cpu_timeout <= 1'b1;
+					else aud_timeout <= 1'b1;
+				end else
+					wd <= wd + 1'b1;
 
 				A_DATA: if (mem_valid) begin
+					wd <= 16'd0;
 					if (sel_cpu) begin
 						cpu_rdata <= mem_rdata;
 						cpu_rvalid <= 1'b1;
@@ -151,7 +191,14 @@ module mixer_sdram_arbiter #(
 						ast <= A_IDLE;
 					end else
 						beat <= beat + 5'd1;
-				end
+				end else if (wd >= (WATCHDOG_CLOCKS - 1)) begin
+					mem_req <= 1'b0;
+					wd <= 16'd0;
+					ast <= A_IDLE;
+					if (sel_cpu) cpu_timeout <= 1'b1;
+					else aud_timeout <= 1'b1;
+				end else
+					wd <= wd + 1'b1;
 
 				default: ast <= A_IDLE;
 			endcase

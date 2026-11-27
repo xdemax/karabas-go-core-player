@@ -206,6 +206,8 @@ always @(posedge clk) begin
 				a_r <= wb_adr[22:10];
 				rd_n <= 5'd0;
 				dat_n <= 5'd0;
+				// CTI 010 (incrementing burst) = 8 words = one 32-byte line of the
+				// mixer line cache (mixer_line_cache.v)
 				rd_last <= (wb_cti == 3'b010) ? 5'd16 : 5'd2;
 				wr_hi <= 1'b0;
 				cnt <= 15'd0;                 // tRCD: one clock between
