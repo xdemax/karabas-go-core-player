@@ -49,7 +49,7 @@ static char *dbg_u(char *q, uint32_t v)
   return q;
 }
 
-static char it_dbg[32];
+static char it_dbg[48];
 static uint32_t it_dbg_us, it_dbg_cycles, it_dbg_pcycles, it_dbg_ocycles, it_dbg_cps;
 static int it_dbg_voices, it_dbg_alloc;
 
@@ -97,6 +97,7 @@ static int      it_hw_ready;                /* mixer programmed and enabled    *
 static uint32_t it_hw_shadow[IT_HW_VOICES][8];
 static uint8_t  it_hw_have[IT_HW_VOICES];   /* bit k: word k is really there   */
 static uint8_t  it_hw_act[IT_HW_VOICES];    /* last committed active bit       */
+static uint8_t  it_hw_seek[IT_HW_VOICES];   /* position was set by a note/effect */
 static uint16_t it_hw_gl[IT_HW_VOICES], it_hw_gr[IT_HW_VOICES];  /* Q7.8     */
 static uint32_t it_hw_next_us, it_hw_last_us, it_hw_elapsed_us;
 static uint64_t it_hw_frac_us;
@@ -181,7 +182,12 @@ static void it_hw_build(int i, uint32_t *w)
   it_hw_gl[i] = (uint16_t)tl8;
   it_hw_gr[i] = (uint16_t)tr8;
 
-  w[0] = ((f->pos & 0xFFFFu) << 16) | (f->frac & 0xFFFFu);
+  /* the FPGA owns the running position (it writes it back every frame): send
+     word 0 only when the sequencer really moved it (a note or a position
+     effect). Sending the nominally advanced position every tick made the FPGA
+     jump by however many frames the commit was late, i.e. a click per tick. */
+  w[0] = it_hw_seek[i] ? (((f->pos & 0xFFFFu) << 16) | (f->frac & 0xFFFFu))
+                       : it_hw_shadow[i][0];
   w[1] = f->step;
   w[2] = ((uint32_t)(cur_r & 0xFFFF) << 16) | (uint32_t)(cur_l & 0xFFFF);
   w[3] = (le << 16) | ls;
@@ -229,13 +235,26 @@ static void it_hw_tick(void)
 {
   int i, frames;
   uint32_t q;
+  uint32_t ppos[IT_HW_VOICES], pfrac[IT_HW_VOICES];
 
   if (it_hw_tick_open) {
     for (i = 0; i < it_pl.nv_hi; i++)
       if (it_pl.fm[i].flags & FM_ACTIVE)
         fm_voice_advance(&it_pl.fm[i], (int)it_hw_frames);
   }
+  /* remember where the nominal advance left every voice: a difference after
+     the tick means the sequencer seeked (a new note or a position effect) */
+  for (i = 0; i < IT_HW_VOICES; i++) {
+    ppos[i] = it_pl.fm[i].pos;
+    pfrac[i] = it_pl.fm[i].frac;
+  }
   it_player_tick(&it_pl);
+  for (i = 0; i < IT_HW_VOICES; i++) {
+    int act = (it_pl.fm[i].flags & FM_ACTIVE) != 0;
+    it_hw_seek[i] = (it_pl.fm[i].pos != ppos[i]) ||
+                    (it_pl.fm[i].frac != pfrac[i]) ||
+                    (act && !it_hw_act[i]);      /* a note started: pos counts */
+  }
 
   q = it_pl.tick_len_q16;
   it_hw_frac16 += q;
@@ -283,6 +302,7 @@ static void it_hw_setup(void)
   for (v = 0; v < IT_HW_VOICES; v++) {
     it_hw_have[v] = 0;
     it_hw_act[v] = 0;
+    it_hw_seek[v] = 0;
     it_hw_gl[v] = it_hw_gr[v] = 0;
     for (int k = 0; k < 8; k++) it_hw_shadow[v][k] = 0;
     it_hw_commit_word(v, 4, 0);          /* the RTL scan does this too        */
@@ -302,6 +322,60 @@ static void it_hw_stop(void)
   R_IRQ_STAT = 1;
 }
 
+/* 8-bit samples are expanded to signed 16-bit in the load arena: (int8 << 8)
+   is exactly what fastmix computes when it scales an 8-bit sample by a Q16
+   gain, so the sound is the same and the RTL stays 16-bit only. */
+static size_t it_exp8_need(const it_module_t *m)
+{
+  size_t extra = 0;
+  int i;
+  for (i = 0; i < m->smpnum; i++) {
+    const it_sample_t *s = &m->smp[i];
+    if (!s->pcm || s->bits != 8 || !s->length) continue;
+    extra += ((size_t)s->length * 2u + 7u) & ~(size_t)7u;
+    if (s->channels == 2 && s->pcm_r)
+      extra += ((size_t)s->length * 2u + 7u) & ~(size_t)7u;
+  }
+  return extra;
+}
+
+static int16_t *it_exp8_alloc(it_arena_t *a, uint32_t len, const void *src)
+{
+  uintptr_t cur = (uintptr_t)a->base + a->used;
+  uintptr_t al = (cur + 7u) & ~(uintptr_t)7u;
+  int16_t *dst = (int16_t *)al;
+  const int8_t *p = (const int8_t *)src;
+  uint32_t i;
+  if ((size_t)(al - (uintptr_t)a->base) + (size_t)len * 2u > a->size) return NULL;
+  for (i = 0; i < len; i++) dst[i] = (int16_t)((int)p[i] << 8);
+  a->used = (size_t)(al - (uintptr_t)a->base) + (size_t)len * 2u;
+  return dst;
+}
+
+static int it_hw_expand8(it_module_t *m, it_arena_t *pcm)
+{
+  size_t need = it_exp8_need(m);
+  int i;
+  if (!need) return 1;
+  if (pcm->used + need > pcm->size) return 0;
+  for (i = 0; i < m->smpnum; i++) {
+    it_sample_t *s = &m->smp[i];
+    int16_t *l, *r;
+    if (!s->pcm || s->bits != 8 || !s->length) continue;
+    l = it_exp8_alloc(pcm, s->length, s->pcm);
+    if (!l) return 0;
+    r = NULL;
+    if (s->channels == 2 && s->pcm_r) {
+      r = it_exp8_alloc(pcm, s->length, s->pcm_r);
+      if (!r) return 0;
+    }
+    s->pcm = l;
+    s->pcm_r = r;
+    s->bits = 16;
+  }
+  return 1;
+}
+
 /* is the whole module playable by the FPGA mixer? (all-or-nothing fallback) */
 static int it_hw_compatible(const it_module_t *m)
 {
@@ -311,6 +385,7 @@ static int it_hw_compatible(const it_module_t *m)
     uintptr_t a;
     if (!s->pcm || !s->length) continue;
     if (s->bits != 16) return 0;
+    if (s->channels != 1) return 0;
     if (s->length > 0xFFFFu) return 0;
     if (s->loop_mode == IT_LOOP_PINGPONG || s->sus_mode == IT_LOOP_PINGPONG) return 0;
     a = (uintptr_t)s->pcm;
@@ -363,6 +438,7 @@ static void it_hw_pause(int on)
     for (v = 0; v < IT_HW_VOICES; v++) {
       it_hw_have[v] = 0;
       it_hw_act[v] = 0;
+      it_hw_seek[v] = 1;                 /* resume where the mixer stopped */
       it_hw_gl[v] = it_hw_gr[v] = 0;
       for (k = 0; k < 8; k++) it_hw_shadow[v][k] = 0;
     }
@@ -477,6 +553,7 @@ int it_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress
   it_player_cfg_t cfg;
   it_player_cfg_default(&cfg);
 #if IT_HW_MIX
+  it_hw_expand8(&it_mod, &pcm);         /* no-op unless an 8-bit sample exists */
   int use_hw = it_hw_compatible(&it_mod) && it_hw_probe();
 #else
   int use_hw = 0;
@@ -651,7 +728,12 @@ void it_fpga_service(void) {
         *q++ = 'm';
         q = dbg_u(q, mpct);
 #if IT_HW_MIX
-        if (it_hw) { *q++ = ' '; *q++ = 'h'; q = dbg_u(q, it_hw_commits); }
+        if (it_hw) {
+          uint32_t st = MIX_STATUS;
+          *q++ = ' '; *q++ = 'h'; q = dbg_u(q, it_hw_commits);
+          *q++ = ' '; *q++ = 'd'; q = dbg_u(q, (st >> 8) & 0xFFFFu);
+          if (st & 0x78u) { *q++ = ' '; *q++ = 't'; q = dbg_u(q, (st >> 3) & 0xFu); }
+        }
 #endif
         *q = 0;
       }
