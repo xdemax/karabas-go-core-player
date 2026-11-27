@@ -99,5 +99,6 @@ src/sw/host/render_ay
 src/sw/host/render_mod
 src/sw/host/render_xm
 src/sw/host/xm_test
+src/sw/host/xm_hw_test
 src/sim/*/obj_*/
 src/sim/*/*.log

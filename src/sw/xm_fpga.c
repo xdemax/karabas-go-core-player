@@ -11,6 +11,12 @@
 #include "fastmix.h"
 #include "resample.h"
 
+/* Same build flag as the IT driver (sw/Makefile HW_MIX=1): the FPGA mixes the
+ * voices, the CPU runs only the XM sequencer. */
+#ifndef IT_HW_MIX
+#define IT_HW_MIX 0
+#endif
+
 #define XM_CH 32
 #define XM_PAT 256
 #define XM_INS 128
@@ -20,8 +26,10 @@
 
 typedef struct {
   const uint8_t *data;
+  const int16_t *hw_data;     // expanded 16-bit copy for the hardware mixer
   uint32_t len, loop, llen;   // in samples, 8-bit data
-  uint8_t vol, pan;
+  uint8_t vol, pan, ltype;    // ltype: 0 none, 1 forward, 2 ping-pong
+  uint8_t stereo;             // the XM sample type bit 5 (not supported)
   int8_t ft, rel;
 } xsmp_t;
 
@@ -35,6 +43,7 @@ typedef struct {
 
 typedef struct {
   const uint8_t *data;
+  const int16_t *hw_data;     // set when the hardware mixer can play this voice
   uint32_t len, loop, llen, end;
   uint32_t pos, step, base_step, target_step;
   int note, vol, pan, active, keyoff, smp, inst;
@@ -192,6 +201,7 @@ static void set_sample(xchan_t *c, int smp, int note) {
   if (smp < 0 || smp >= X.nsmp) return;
   xsmp_t *s = &X.smp[smp];
   c->data = s->data;
+  c->hw_data = s->hw_data;
   c->len = s->len;
   c->loop = s->loop;
   c->llen = s->llen;
@@ -524,11 +534,406 @@ static char *dbg_u(char *q, uint32_t v)
   return q;
 }
 
+/* ------------------------------------------------------------------ hardware mixer (IT_HW_MIX)
+ *
+ * `make -C src/sw HW_MIX=1` (bitstream with HW_MIXER=1) makes the FPGA mix the
+ * XM voices; the CPU only runs the sequencer. One voice per channel, slot =
+ * channel (XM is limited to 32 channels here). Every tracker tick:
+ *   - advance the software positions by the frames the tick played (the FPGA
+ *     advances its own 16.16 position per 48 kHz frame),
+ *   - run next_tick() (effects, envelopes, volume/pan),
+ *   - build the 8 state words of every slot and commit only the changed ones
+ *     (MMIO 0xE0/0xE4/0xEC),
+ *   - schedule the next tick from R_US and the BPM (fractional, no drift).
+ *
+ * Mapping to the RTL state words (same as it_fpga.c):
+ *   W0 pos 16.16 | W1 step 16.16 | W2 {gain_r,gain_l} Q7.8 |
+ *   W3 {loop_end,loop_start} | W4 {len[15:0],active,loop} |
+ *   W5 {ramp[5:0],delta_r[12:0],delta_l[12:0]} |
+ *   W6 {target_l,target_r} Q7.8 | W7 base[23:0] in 16-bit words.
+ *
+ * Gains: the software path mixes (s8 * lgain) >> 8 and scales by og >> 6.
+ * With the expanded sample s16 = s8 << 8 and the RTL MAC
+ * s16 * (W2 >> 7) >> 8, the matching Q16 gain is lgain * og / 64
+ * (lgain = mix_vol * (255 - pan), og = the software master gain).
+ *
+ * A module falls back to the old fastmix path as a whole unless every sample
+ * is mono, forward-loop (or one-shot), <= 65535 frames, and its expanded copy
+ * fits in the SDRAM arena. 16-bit XM samples are already compacted to 8-bit by
+ * the parser, so the expansion is the same (int8 << 8) for both; that is
+ * exactly the precision the software mixer uses.
+ */
+#if IT_HW_MIX
+#define XM_HW_VOICES 32
+#define XM_HW_RAMP   63          /* ramp_len of word 5 is 6 bits */
+#define XM_HW_POLL   1024
+
+static int      xm_hw;                  /* this song runs on the mixer */
+static uint8_t  xm_hw_reason;           /* why it does not (diagnostics) */
+static int      xm_hw_ready;
+static uint32_t xm_hw_shadow[XM_HW_VOICES][8];
+static uint8_t  xm_hw_have[XM_HW_VOICES];
+static uint8_t  xm_hw_act[XM_HW_VOICES];
+static uint8_t  xm_hw_seek[XM_HW_VOICES];
+static uint16_t xm_hw_gl[XM_HW_VOICES], xm_hw_gr[XM_HW_VOICES];  /* Q7.8 */
+static uint32_t xm_hw_next_us;
+static uint32_t xm_hw_frac16;           /* Q16 remainder of a tick length */
+static uint32_t xm_hw_frames;           /* frames of the tick being played */
+static uint64_t xm_hw_frac_us;
+static int      xm_hw_tick_open;
+static uint16_t xm_hw_commits;
+
+static void xm_hw_stop(void);
+
+/* Let the engine finish the frame it is in (same rule as it_fpga.c). */
+static int xm_hw_wait_idle(void)
+{
+  for (int i = 0; i < 2000000; i++)
+    if (!(MIX_STATUS & 1u)) return 1;
+  return 0;
+}
+
+static void xm_hw_wait_clear(void)
+{
+  for (int i = 0; i < 4096; i++)
+    if (!(MIX_STATUS & 0x80u)) return;
+}
+
+static void xm_hw_commit_word(int voice, int word, uint32_t val)
+{
+  int guard = XM_HW_POLL;
+  MIX_IDX = (uint32_t)(voice * 8 + word);
+  MIX_DATA = val;
+  MIX_COMMIT = 1;
+  while ((MIX_COMMIT & 1u) && --guard) { }
+  if (guard) {
+    xm_hw_shadow[voice][word] = val;
+    xm_hw_have[voice] |= (uint8_t)(1u << word);
+    xm_hw_commits++;
+  } else {
+    xm_hw_have[voice] = 0;             /* the mixer did not take it: resend */
+  }
+}
+
+static uint32_t xm_hw_base(const xchan_t *ch)
+{
+  uintptr_t a = (uintptr_t)ch->hw_data;
+  if (!a || a < SDRAM_BASE || a >= SDRAM_BASE + SDRAM_FILE_MAX) return 0;
+  return (uint32_t)((a - SDRAM_BASE) >> 1) & 0xFFFFFFu;
+}
+
+static int xm_hw_clamp13(int v)
+{
+  if (v > 4095) return 4095;
+  if (v < -4096) return -4096;
+  return v;
+}
+
+/* Q7.8 target gain from ch->lgain/rgain (mix_vol * pan side) and the master:
+ * gain_q16 = lgain * og / 64, then the RTL's >>1 storage. */
+static int xm_hw_gain(int lgain, int og)
+{
+  uint32_t g16;
+  if (lgain < 0) lgain = 0; else if (lgain > 16320) lgain = 16320;
+  if (og < 0) og = 0; else if (og > 96) og = 96;
+  g16 = (uint32_t)(((uint64_t)(uint32_t)lgain * (uint32_t)og) / 64u);
+  if (g16 > 0x1FFFFu) g16 = 0x1FFFFu;
+  return (int)(g16 >> 1);
+}
+
+/* desired 8 state words of one channel, exactly in the mixer's format */
+static void xm_hw_build(int i, uint32_t *w)
+{
+  xchan_t *ch = &X.ch[i];
+  int active = (i < X.chn) && ch->active && ch->hw_data && ch->len;
+  uint32_t len = ch->len, ls = ch->loop, le = ch->end;
+  int loop, og, ramp, rl = 0;
+  int32_t tl, tr, cur_l, cur_r, dl = 0, dr = 0;
+
+  if (len > 0xFFFFu) len = 0xFFFFu;
+  if (ls > len) ls = len;
+  if (le > len) le = len;
+  loop = ch->llen && le > ls;
+
+  og = (X.chn > 8) ? (int)(((uint32_t)X.vol * 3u) >> 1) : X.vol;
+  tl = xm_hw_gain(ch->lgain, og);
+  tr = xm_hw_gain(ch->rgain, og);
+
+  /* the current gain is the previous target: a 63-frame ramp completes inside
+     one tick, so the mixer has already snapped to word 6 */
+  cur_l = xm_hw_act[i] ? (int32_t)xm_hw_gl[i] : 0;
+  cur_r = xm_hw_act[i] ? (int32_t)xm_hw_gr[i] : 0;
+
+  ramp = XM_HW_RAMP;
+  if (xm_hw_frames && ramp > (int)xm_hw_frames) ramp = (int)xm_hw_frames;
+  if (ramp < 1) ramp = 1;
+  if (tl != cur_l || tr != cur_r) {
+    dl = xm_hw_clamp13((tl - cur_l) / ramp);
+    dr = xm_hw_clamp13((tr - cur_r) / ramp);
+    rl = ramp;
+  }
+  xm_hw_gl[i] = (uint16_t)tl;
+  xm_hw_gr[i] = (uint16_t)tr;
+
+  /* the FPGA owns the running position: send W0 only when the sequencer really
+     moved it (a note or a position effect) */
+  w[0] = xm_hw_seek[i] ? ch->pos : xm_hw_shadow[i][0];
+  w[1] = ch->step;
+  w[2] = ((uint32_t)(cur_r & 0xFFFF) << 16) | (uint32_t)(cur_l & 0xFFFF);
+  w[3] = (le << 16) | ls;
+  w[4] = (len << 16) | (active ? 1u : 0u) | (loop ? 4u : 0u);
+  w[5] = ((uint32_t)(rl & 0x3F) << 26) |
+         ((uint32_t)(dr & 0x1FFF) << 13) | (uint32_t)(dl & 0x1FFF);
+  w[6] = ((uint32_t)(tl & 0xFFFF) << 16) | (uint32_t)(tr & 0xFFFF);
+  w[7] = xm_hw_base(ch);
+}
+
+/* commit only the changed words; a new voice is written inactive-last, a dying
+   voice is muted first, so no frame mixes two half-updated voices */
+static void xm_hw_commit_voice(int i, const uint32_t *w)
+{
+  int now = (w[4] & 1u) != 0;
+  int have4 = (xm_hw_have[i] >> 4) & 1;
+  int need4 = !have4 || xm_hw_shadow[i][4] != w[4];
+  int k;
+
+  if (!now) {
+    if (need4) xm_hw_commit_word(i, 4, w[4]);
+    return;
+  }
+  for (k = 0; k < 8; k++) {
+    if (k == 4) continue;
+    if (!(xm_hw_have[i] & (1u << k)) || xm_hw_shadow[i][k] != w[k])
+      xm_hw_commit_word(i, k, w[k]);
+  }
+  if (need4) xm_hw_commit_word(i, 4, w[4]);
+}
+
+static void xm_hw_commit(void)
+{
+  uint32_t w[8];
+  int total = 0, pass;
+  for (pass = 0; pass < 2; pass++) {
+    xm_hw_commits = 0;
+    for (int i = 0; i < XM_HW_VOICES; i++) {
+      xm_hw_build(i, w);
+      xm_hw_commit_voice(i, w);
+      xm_hw_act[i] = (uint8_t)(w[4] & 1u);
+    }
+    total += xm_hw_commits;
+    /* a commit word can be lost while the previous one is pending; resend all */
+    if (!(MIX_STATUS & 8u)) break;
+    MIX_ENGINE = 1;
+    for (int i = 0; i < XM_HW_VOICES; i++) xm_hw_have[i] = 0;
+  }
+  xm_hw_commits = (uint16_t)(total > 0xFFFF ? 0xFFFF : total);
+}
+
+/* advance the software position by the frames the FPGA just played */
+static void xm_hw_advance(int frames)
+{
+  for (int c = 0; c < X.chn; c++) {
+    xchan_t *ch = &X.ch[c];
+    uint64_t p;
+    uint32_t idx, end;
+    if (!ch->active || !ch->hw_data || !ch->len) continue;
+    p = (uint64_t)ch->pos + (uint64_t)ch->step * (uint32_t)frames;
+    idx = (uint32_t)(p >> 16);
+    end = ch->end ? ch->end : ch->len;
+    if (idx >= end) {
+      if (!ch->llen) {
+        ch->active = 0;                 /* the FPGA reports done itself */
+      } else {
+        uint32_t over = idx - end;
+        if (over >= ch->llen) over %= ch->llen;
+        p = ((uint64_t)(ch->loop + over) << 16) | (p & 0xFFFFu);
+        ch->pos = (uint32_t)p;
+      }
+    } else {
+      ch->pos = (uint32_t)p;
+    }
+  }
+}
+
+/* one tick length in Q16 frames at 48 kHz: 120000 / BPM = 2.5 * 48000 / BPM */
+static uint32_t xm_hw_tick_q(void)
+{
+  uint32_t bpm = X.bpm ? (uint32_t)X.bpm : 125u;
+  return (uint32_t)(((uint64_t)120000u << 16) / bpm);
+}
+
+/* close the previous tick, run the sequencer, commit, schedule the next one */
+static void xm_hw_tick(void)
+{
+  uint32_t ppos[XM_HW_VOICES];
+  int i, frames;
+
+  if (xm_hw_tick_open) xm_hw_advance((int)xm_hw_frames);
+
+  for (i = 0; i < XM_HW_VOICES; i++) ppos[i] = X.ch[i].pos;
+  next_tick();
+
+  for (i = 0; i < XM_HW_VOICES; i++) {
+    int act = (i < X.chn) && X.ch[i].active && X.ch[i].hw_data && X.ch[i].len;
+    xm_hw_seek[i] = (X.ch[i].pos != ppos[i]) || (act && !xm_hw_act[i]);
+    if (xm_hw_seek[i]) xm_hw_have[i] = 0;   /* a seek resends every word */
+  }
+
+  xm_hw_frac16 += xm_hw_tick_q();
+  frames = (int)(xm_hw_frac16 >> 16);
+  xm_hw_frac16 &= 0xFFFFu;
+  if (frames < 1) frames = 1;
+  xm_hw_frames = (uint32_t)frames;
+  xm_hw_tick_open = 1;
+
+  xm_hw_commit();
+
+  xm_hw_frac_us += (uint64_t)frames * 1000000u;
+  xm_hw_next_us += (uint32_t)(xm_hw_frac_us / 48000u);
+  xm_hw_frac_us %= 48000u;
+}
+
+static void xm_hw_service(void)
+{
+  uint32_t now = R_US;
+  int guard = 0;
+
+  if (R_IRQ_STAT & 1u) R_IRQ_STAT = 1;   /* the 0xB4 tick hint, polled */
+  while ((int32_t)(now - xm_hw_next_us) >= 0 && guard++ < 8) {
+    xm_hw_tick();
+    if (!X.active) break;
+  }
+  if (!X.active) xm_hw_stop();
+}
+
+/* probe: does this bitstream have the mixer window? */
+static int xm_hw_probe(void)
+{
+  int ok;
+  xm_hw_wait_clear();
+  MIX_CTRL = 1;
+  ok = (MIX_CTRL & 1u) != 0;
+  MIX_CTRL = 0;
+  xm_hw_wait_clear();
+  return ok;
+}
+
+/* reset, wipe the voice table from the driver side, enable, arm the tick IRQ */
+static void xm_hw_setup(void)
+{
+  int v;
+  MIX_CTRL = 2;
+  {
+    uint32_t t0 = R_US;
+    while ((uint32_t)(R_US - t0) < 1000u) { }
+  }
+  MIX_CTRL = 0;
+  xm_hw_wait_clear();
+  MIX_ENGINE = 1;
+  for (v = 0; v < XM_HW_VOICES; v++) {
+    xm_hw_have[v] = 0;
+    xm_hw_act[v] = 0;
+    xm_hw_seek[v] = 0;
+    xm_hw_gl[v] = xm_hw_gr[v] = 0;
+    for (int k = 0; k < 8; k++) xm_hw_shadow[v][k] = 0;
+  }
+  xm_hw_ready = 1;
+  MIX_CTRL = 1;
+  R_IRQ_STAT = 1;
+  R_IRQ_CTRL = (960u << 8) | 1u;         /* 48 kHz / 960 = the 50 Hz hint */
+}
+
+static void xm_hw_stop(void)
+{
+  if (!xm_hw_ready) return;
+  xm_hw_ready = 0;
+  MIX_CTRL = 0;
+  R_IRQ_CTRL = 0;
+  R_IRQ_STAT = 1;
+}
+
+static void xm_hw_pause(int on)
+{
+  if (!xm_hw || !xm_hw_ready) return;
+  if (on) {
+    MIX_CTRL = 1;
+    xm_hw_wait_idle();
+    MIX_CTRL = 0;
+  } else {
+    xm_hw_wait_clear();
+    for (int v = 0; v < XM_HW_VOICES; v++) {
+      xm_hw_have[v] = 0;
+      xm_hw_act[v] = 0;
+      xm_hw_seek[v] = 1;                 /* resume where the mixer stopped */
+      xm_hw_gl[v] = xm_hw_gr[v] = 0;
+      for (int k = 0; k < 8; k++) xm_hw_shadow[v][k] = 0;
+    }
+    xm_hw_tick_open = 0;
+    xm_hw_frac16 = 0;
+    xm_hw_frac_us = 0;
+    xm_hw_next_us = R_US;
+    MIX_CTRL = 1;
+    xm_hw_commit();
+  }
+}
+
+/* The whole XM file lives in the SDRAM; expanded 16-bit samples go into the
+ * free window after it. All-or-nothing: on a single incompatible sample the
+ * module keeps the software path and the reason is shown in xm_dbg.
+ * 1 loop type, 2 stereo, 3 length, 4 address, 5 boundary, 6 no arena,
+ * 7 channels, 8 no mixer window. */
+static int xm_hw_compat_expand(void)
+{
+  uint32_t need = 0, used, cur;
+  int i, j;
+
+  xm_hw_reason = 0;
+  if (!X.mod || X.mod != (const uint8_t *)SDRAM_BASE || !X.size) {
+    xm_hw_reason = 4;
+    return 0;
+  }
+  if (le16(X.mod + 68) > XM_CH) { xm_hw_reason = 7; return 0; }
+
+  for (i = 0; i < X.nsmp; i++) {
+    const xsmp_t *s = &X.smp[i];
+    uintptr_t a;
+    if (!s->data || !s->len) continue;
+    if (s->stereo) { xm_hw_reason = 2; return 0; }
+    if (s->ltype > 1) { xm_hw_reason = 1; return 0; }          /* ping-pong */
+    if (s->len > 0xFFFFu || s->loop > 0xFFFFu ||
+        s->loop + s->llen > 0xFFFFu) { xm_hw_reason = 3; return 0; }
+    a = (uintptr_t)s->data;
+    if ((a & 1u) || a < SDRAM_BASE ||
+        a + s->len > SDRAM_BASE + SDRAM_FILE_MAX) { xm_hw_reason = 4; return 0; }
+    need += (s->len * 2u + 7u) & ~7u;
+  }
+
+  used = (X.size + 15u) & ~15u;
+  if (used > SDRAM_FILE_MAX || need > SDRAM_FILE_MAX - used) {
+    xm_hw_reason = 6;
+    return 0;
+  }
+  cur = (uint32_t)(SDRAM_BASE + used);
+  for (i = 0; i < X.nsmp; i++) {
+    xsmp_t *s = &X.smp[i];
+    int16_t *dst;
+    if (!s->data || !s->len) continue;
+    cur = (cur + 7u) & ~7u;
+    dst = (int16_t *)(uintptr_t)cur;
+    for (j = 0; j < (int)s->len; j++)
+      dst[j] = (int16_t)((int)(int8_t)s->data[j] << 8);
+    s->hw_data = dst;
+    cur += s->len * 2u;
+  }
+  return 1;
+}
+#endif /* IT_HW_MIX */
+
 static int16_t fmout[XM_MIXBUF * 2];
 
 /* Live diagnostics for the footer, same shape as the IT engine:
- * "<audible>/<channels>v <cpu>% r<mix share>" */
-static char xm_dbg[32];
+ * "<audible>/<channels>v <cpu>% [H h<words> d<dropped> | r<fallback>]" */
+static char xm_dbg[48];
 static uint32_t xm_dbg_us, xm_dbg_cycles, xm_dbg_pcycles, xm_dbg_ocycles, xm_dbg_tcycles;
 static int16_t fmout_resampled[512 * 2];
 static fm_voice_t fv[XM_CH];
@@ -739,45 +1144,53 @@ void fpga_xm_service(void) {
 #ifdef IT_PROFILE
   uint32_t c0 = R_CYCLES;
 #endif
-  int free = audio_free();
-  while (free > 2 && X.active) {
-    int n = free > XM_CHUNK ? XM_CHUNK : free;
-    if (X.rate && X.rate < 48000) {
-      int lim = (int)(((int64_t)free * X.rate) / 48000) - 2;
-      if (n > lim) n = lim;
-    }
-    if (n > X.tleft) n = X.tleft;
-    if (n <= 0) break;
-    
-    int remaining = n;
-    while (remaining > 0) {
-      int chunk = remaining > XM_MIXBUF ? XM_MIXBUF : remaining;
-      mix(chunk);
-      
-      const int32_t og = (X.chn > 8) ? (int32_t) ((X.vol * 3) >> 1) : (int32_t) X.vol;
-    if (X.rate == 48000 || X.rate == 0) {
-        /* No resampling: the mix buffer goes straight out (calling rs_frame per sample was
-         * pure overhead at 48 kHz: a call and a branch for every sample). */
-        for (int i = 0; i < chunk; i++)
-          emit_sample(mixbuf[2 * i], mixbuf[2 * i + 1], og);
-      } else {
-        int out_count = 0;
-        for (int i = 0; i < chunk && out_count < 512; i++) {
-          int16_t l = (int16_t) mixbuf[2 * i];
-          int16_t r = (int16_t) mixbuf[2 * i + 1];
-          int nout = rs_frame(&X.rs, l, r, (int16_t(*)[2])&fmout_resampled[2 * out_count]);
-          out_count += nout;
-        }
-        for (int i = 0; i < out_count; i++)
-          emit_sample(fmout_resampled[2 * i], fmout_resampled[2 * i + 1], og);
+#if IT_HW_MIX
+  if (xm_hw) {
+    /* the FPGA mixes: only the sequencer tick and the MMIO commit run here */
+    xm_hw_service();
+  } else
+#endif
+  {
+    int free = audio_free();
+    while (free > 2 && X.active) {
+      int n = free > XM_CHUNK ? XM_CHUNK : free;
+      if (X.rate && X.rate < 48000) {
+        int lim = (int)(((int64_t)free * X.rate) / 48000) - 2;
+        if (n > lim) n = lim;
       }
-      
-      remaining -= chunk;
-    }
+      if (n > X.tleft) n = X.tleft;
+      if (n <= 0) break;
     
-    free -= n;
-    X.tleft -= n;
-    if (X.tleft <= 0) next_tick();
+      int remaining = n;
+      while (remaining > 0) {
+        int chunk = remaining > XM_MIXBUF ? XM_MIXBUF : remaining;
+        mix(chunk);
+      
+        const int32_t og = (X.chn > 8) ? (int32_t) ((X.vol * 3) >> 1) : (int32_t) X.vol;
+        if (X.rate == 48000 || X.rate == 0) {
+          /* No resampling: the mix buffer goes straight out (calling rs_frame per sample was
+           * pure overhead at 48 kHz: a call and a branch for every sample). */
+          for (int i = 0; i < chunk; i++)
+            emit_sample(mixbuf[2 * i], mixbuf[2 * i + 1], og);
+        } else {
+          int out_count = 0;
+          for (int i = 0; i < chunk && out_count < 512; i++) {
+            int16_t l = (int16_t) mixbuf[2 * i];
+            int16_t r = (int16_t) mixbuf[2 * i + 1];
+            int nout = rs_frame(&X.rs, l, r, (int16_t(*)[2])&fmout_resampled[2 * out_count]);
+            out_count += nout;
+          }
+          for (int i = 0; i < out_count; i++)
+            emit_sample(fmout_resampled[2 * i], fmout_resampled[2 * i + 1], og);
+        }
+      
+        remaining -= chunk;
+      }
+    
+      free -= n;
+      X.tleft -= n;
+      if (X.tleft <= 0) next_tick();
+    }
   }
 
 #ifdef IT_PROFILE
@@ -794,12 +1207,26 @@ void fpga_xm_service(void) {
     uint32_t pct = (uint32_t) ((uint64_t) xm_dbg_cycles * 100u / ((uint64_t) dt * 75u));
     {
       char *q = xm_dbg;
+#if IT_HW_MIX
+      *q++ = xm_hw ? 'H' : 'S';
+      *q++ = ' ';
+#endif
       q = dbg_u(q, (uint32_t) voices);
       *q++ = '/';
       q = dbg_u(q, (uint32_t) X.chn);
       *q++ = 'v'; *q++ = ' ';
       q = dbg_u(q, pct);
       *q++ = '%';
+#if IT_HW_MIX
+      if (xm_hw) {
+        uint32_t st = MIX_STATUS;
+        *q++ = ' '; *q++ = 'h'; q = dbg_u(q, xm_hw_commits);
+        *q++ = ' '; *q++ = 'd'; q = dbg_u(q, (st >> 8) & 0xFFFFu);
+        if (st & 0x78u) { *q++ = ' '; *q++ = 't'; q = dbg_u(q, (st >> 3) & 0xFu); }
+      } else if (xm_hw_reason) {
+        *q++ = ' '; *q++ = 'r'; q = dbg_u(q, xm_hw_reason);
+      }
+#endif
       *q = 0;
     }
     xm_dbg_cycles = 0;
@@ -909,6 +1336,9 @@ static int parse_xm(uint32_t size) {
         if (s->loop + s->llen > s->len) s->llen = 0;
         s->vol = h[12] > 64 ? 64 : h[12];
         s->pan = h[15] ? h[15] : 128;
+        s->ltype = (uint8_t) (type & 3u);
+        s->stereo = (uint8_t) ((type & 0x20u) != 0);
+        s->hw_data = 0;
         s->ft = ft;
         s->rel = (int8_t) h[16];
         sample_decode(s, (uint8_t *) (X.mod + dpos), ln, bits);
@@ -923,6 +1353,20 @@ static int parse_xm(uint32_t size) {
     }
   }
 
+#if IT_HW_MIX
+  /* Decide before parse_row(): note_step() must use the 48 kHz rate when the
+     FPGA mixes, so the first row already gets the right steps. */
+  xm_hw = 0;
+  if (xm_hw_compat_expand()) {
+    if (xm_hw_probe()) {
+      X.rate = 48000;
+      X.interp = 0;
+      xm_hw = 1;
+    } else {
+      xm_hw_reason = 8;
+    }
+  }
+#endif
   memset(X.ch, 0, sizeof(X.ch));
   for (int c = 0; c < X.chn; c++) X.ch[c].pan = (c & 1) ? 192 : 64;
   X.order = 0; X.row = 0; X.tick = 0;
@@ -953,6 +1397,10 @@ static int parse_xm(uint32_t size) {
 
 int fpga_xm_start(const play_src_t *src, uint32_t size, play_progress_t progress) {
   X.active = 0;
+#if IT_HW_MIX
+  xm_hw_stop();                   /* mute a previous song before touching SDRAM */
+  xm_hw = 0;
+#endif
   if (!src || !size) { set_error("XM: empty"); return -1; }
   if (src->f) {
     if (size > SDRAM_FILE_MAX) { set_error("XM: over 32 MB"); return -1; }
@@ -978,10 +1426,41 @@ int fpga_xm_start(const play_src_t *src, uint32_t size, play_progress_t progress
     X.mod = src->mem;
   }
   X.size = size;
-  return parse_xm(size);
+  {
+    int rc = parse_xm(size);
+#if IT_HW_MIX
+    if (rc != 0) xm_hw_stop();
+#endif
+    if (rc != 0) return rc;
+  }
+
+#if IT_HW_MIX
+  if (xm_hw) {
+    uint32_t q = xm_hw_tick_q();
+    xm_hw_setup();
+    xm_hw_next_us = R_US;
+    xm_hw_frac_us = 0;
+    xm_hw_frac16 = q & 0xFFFFu;
+    xm_hw_frames = q >> 16;
+    if (!xm_hw_frames) xm_hw_frames = 1;
+    xm_hw_tick_open = 1;
+    for (int i = 0; i < XM_HW_VOICES; i++) xm_hw_seek[i] = 1;
+    xm_hw_commit();               /* row 0 state, all words */
+    /* row 0 starts here: the first sequencer tick is one tick period away
+       (calling xm_hw_tick now would run tick 1 immediately) */
+    xm_hw_frac_us = (uint64_t)xm_hw_frames * 1000000u;
+    xm_hw_next_us = R_US + (uint32_t)(xm_hw_frac_us / 48000u);
+    xm_hw_frac_us %= 48000u;
+  }
+#endif
+  return 0;
 }
 
 void fpga_xm_stop(void) {
+#if IT_HW_MIX
+  xm_hw_stop();
+  xm_hw = 0;
+#endif
   X.active = 0;
   X.ended = 0;
   X.paused = 0;
@@ -1035,7 +1514,14 @@ int fpga_xm_pause(int on) {
   if (on < 0) X.paused = !X.paused;
   else X.paused = on ? 1 : 0;
   if (X.paused) {
+#if IT_HW_MIX
+    if (xm_hw) xm_hw_pause(1);         /* the FPGA keeps playing otherwise */
+#endif
     memset(&X.rs, 0, sizeof(X.rs));
+  } else {
+#if IT_HW_MIX
+    if (xm_hw) xm_hw_pause(0);         /* re-arm and resend the full state */
+#endif
   }
   return X.paused;
 }
