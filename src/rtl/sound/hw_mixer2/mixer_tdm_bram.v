@@ -458,15 +458,17 @@ module mixer_tdm_bram #(
 				S_NORM: begin
 					/* several subtracts, so |step| > loop length stays inside the loop
 					   (up to 7x the loop length, the golden model mirrors this limit) */
-					if (pp_ok && pos_t >= loop_end_pos && norm_i != 3'd7) begin
-						/* ping-pong: reflect at loop_end, flip the direction */
+					if (pp_ok && !step[31] && pos_t >= loop_end_pos && norm_i != 3'd7) begin
+						/* ping-pong: reflect at loop_end only while moving forward
+						   (a voice may start before loop_start: it must play the
+						   intro forward, not reflect at the bottom) */
 						pos_t <= refl_e[32:0];
 						step <= -step;
 						step_chg <= 1'b1;
 						norm_i <= norm_i + 1'b1;
 						st <= S_NORM;
-					end else if (pp_ok && pos_t < loop_start_pos && norm_i != 3'd7) begin
-						/* ping-pong: reflect at loop_start */
+					end else if (pp_ok && step[31] && pos_t < loop_start_pos && norm_i != 3'd7) begin
+						/* ping-pong: reflect at loop_start only while moving backward */
 						pos_t <= refl_s[32:0];
 						step <= -step;
 						step_chg <= 1'b1;

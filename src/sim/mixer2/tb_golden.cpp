@@ -88,8 +88,8 @@ static void golden_frame(G *g, int n, int *ol, int *or_){
       int64_t S=(int64_t)v.ls<<16, E=(int64_t)v.le<<16;
       int k=0;
       while(k<7){
-        if(p>=E){ p = 2*E - p - 1; v.step = -v.step; k++; }
-        else if(p<S){ p = 2*S - p - 1; v.step = -v.step; k++; }
+        if(v.step >= 0 && p>=E){ p = 2*E - p - 1; v.step = -v.step; k++; }
+        else if(v.step < 0 && p<S){ p = 2*S - p - 1; v.step = -v.step; k++; }
         else break;
       }
     } else if(lp){

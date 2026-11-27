@@ -255,6 +255,10 @@ static void it_hw_tick(void)
     it_hw_seek[i] = (it_pl.fm[i].pos != ppos[i]) ||
                     (it_pl.fm[i].frac != pfrac[i]) ||
                     (act && !it_hw_act[i]);      /* a note started: pos counts */
+    /* a seek re-commits all words: after a ping-pong reflection the RTL holds
+       a negated step, and a new note must start forward even if the step value
+       itself did not change */
+    if (it_hw_seek[i]) it_hw_have[i] = 0;
   }
 
   q = it_pl.tick_len_q16;
