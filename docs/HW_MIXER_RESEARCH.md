@@ -318,6 +318,19 @@ multi-voice/backpressure-тесты закрыты в §5b. Открыто: пр
   M3b-1.
 
 
+## 5f. M3b-1: чек-лист интеграции (аудит)
+
+1. `player_sdram` не отдаёт accept/grant — добавить `accept = wb_cyc&wb_stb&(state==S_IDLE)&(ref_owed==0)` (иначе запрос теряется на REFRESH, кэш ловит FILL_TIMEOUT).
+2. `mixer_with_cache`: вывести CPU-мастер (`cpu_*`) и `mem_we/mem_wdata/mem_burst`; аудио-burst → `wb_cti=010`.
+3. Байтовый select CPU (`wb_sel`) — без него `sb/sh` в 0x10000000 портят соседние байты.
+4. `cs_len` — сырой `len`; при `!flags[2]` обнулять `loop_s/loop_e` до выдачи в кэш (иначе prefetch режется петлёй у one-shot голоса).
+5. В `menu_soc` нет источника прерываний — завести IRQ (тик 48 кГц или порог FIFO) для IT-драйвера.
+6. `ctrl_en=1` после reset, а state BRAM не сбрасывается — `ctrl_en<=0` в reset и mute на LAUNCH.
+7. `fill_timeout/aud_timeout` — sticky-биты (или счётчики) с очисткой от `clr_stats`.
+8. CPU burst: жёстко 8 слов, `CPU_MAX_STALL` занижен (реально burst ~25-30 тактов с tRCD/tRP) — связать BURST с line words, пересчитать stall.
+9. `VOICE_AW` не выводится из `VOICES`: для 64 голосов нужен 6 бит (+1 RAMB16) — `$clog2` + assert; решение 32/64 до замера.
+10. Тест: straddle s0/s1 через две линии (pos=15.5) и прогон с реальным таймингом `player_sdram`, а не оптимистичной моделью.
+
 ## 6. Следующие шаги
 
 1. Line cache + арбитр SDRAM — **сделано в M3a** (§5d); ядро через кэш и чистый
