@@ -30,6 +30,7 @@ typedef struct {
   uint32_t len, loop, llen;   // in samples, 8-bit data
   uint8_t vol, pan, ltype;    // ltype: 0 none, 1 forward, 2 ping-pong
   uint8_t stereo;             // the XM sample type bit 5 (not supported)
+  uint8_t hw_shift;           // the hardware copy is decimated by 1 << hw_shift
   int8_t ft, rel;
 } xsmp_t;
 
@@ -658,9 +659,14 @@ static void xm_hw_build(int i, uint32_t *w)
 {
   xchan_t *ch = &X.ch[i];
   int active = (i < X.chn) && ch->active && ch->hw_data && ch->len;
-  uint32_t len = ch->len, ls = ch->loop, le = ch->end;
+  int k = 0;
+  uint32_t len, ls, le, step;
   int loop, og, ramp, rl = 0;
   int32_t tl, tr, cur_l, cur_r, dl = 0, dr = 0;
+
+  if (ch->smp >= 0 && ch->smp < X.nsmp) k = X.smp[ch->smp].hw_shift;
+  len = ch->len >> k; ls = ch->loop >> k; le = ch->end >> k;
+  step = ch->step << k;
 
   if (len > 0xFFFFu) len = 0xFFFFu;
   if (ls > len) ls = len;
@@ -689,8 +695,8 @@ static void xm_hw_build(int i, uint32_t *w)
 
   /* the FPGA owns the running position: send W0 only when the sequencer really
      moved it (a note or a position effect) */
-  w[0] = xm_hw_seek[i] ? ch->pos : xm_hw_shadow[i][0];
-  w[1] = ch->step;
+  w[0] = xm_hw_seek[i] ? (ch->pos >> k) : xm_hw_shadow[i][0];
+  w[1] = step;
   w[2] = ((uint32_t)(cur_r & 0xFFFF) << 16) | (uint32_t)(cur_l & 0xFFFF);
   w[3] = (le << 16) | ls;
   w[4] = (len << 16) | (active ? 1u : 0u) | (loop ? 4u : 0u);
@@ -971,23 +977,32 @@ static int xm_hw_compat_expand(void)
   if (le16(X.mod + 68) > XM_CH) { xm_hw_reason = 7; return 0; }
 
   for (i = 0; i < X.nsmp; i++) {
-    const xsmp_t *s = &X.smp[i];
+    xsmp_t *s = &X.smp[i];
     uintptr_t a;
+    uint32_t nlen;
+    int k = 0;
     if (!s->data || !s->len) continue;
     if (s->stereo) { xm_hw_reason = 2; return 0; }
     /* ltype 2 (bidirectional) is played as a forward loop, exactly like the
        software mixer below, so it is not a reason to fall back */
-    if (s->len > 0xFFFFu) { xm_hw_reason = 3; return 0; }
+    /* the state words hold a 16-bit length: decimate only the long samples by a
+       power of two and scale the voice step, so the pitch stays the same */
+    while ((s->len >> k) > 0xFFFFu) k++;
+    nlen = (s->len + ((1u << k) - 1u)) >> k;
     /* a one-shot has no loop: its loop_start/loop+llen fields are irrelevant
        and must not force a fallback */
-    if (s->llen && (s->loop > 0xFFFFu ||
-                    s->loop + s->llen > 0xFFFFu)) { xm_hw_reason = 3; return 0; }
+    if (s->llen) {
+      uint32_t ll = s->llen >> k;
+      if ((s->loop >> k) + ll > nlen) { xm_hw_reason = 3; return 0; }
+      if (k && ll < 2) { xm_hw_reason = 3; return 0; }   /* the loop would collapse */
+    }
     a = (uintptr_t)s->data;
     /* the source bytes may be odd: they are read byte by byte and copied to an
        aligned 16-bit arena, so only the window matters here */
     if (a < SDRAM_BASE ||
         a + s->len > SDRAM_BASE + SDRAM_FILE_MAX) { xm_hw_reason = 4; return 0; }
-    need += (s->len * 2u + 7u) & ~7u;
+    s->hw_shift = (uint8_t) k;
+    need += (nlen * 2u + 7u) & ~7u;
   }
 
   used = (X.size + 15u) & ~15u;
@@ -1005,13 +1020,33 @@ static int xm_hw_compat_expand(void)
   for (i = 0; i < X.nsmp; i++) {
     xsmp_t *s = &X.smp[i];
     int16_t *dst;
+    uint32_t nlen;
+    int k;
     if (!s->data || !s->len) continue;
+    k = s->hw_shift;
+    nlen = (s->len + ((1u << k) - 1u)) >> k;
+    if (!nlen) nlen = 1;
     cur = (cur + 7u) & ~7u;
     dst = (int16_t *)(uintptr_t)cur;
-    for (j = 0; j < (int)s->len; j++)
-      dst[j] = (int16_t)((int)(int8_t)s->data[j] << 8);
+    if (!k) {
+      for (j = 0; j < (int)s->len; j++)
+        dst[j] = (int16_t)((int)(int8_t)s->data[j] << 8);
+    } else {
+      /* box average of 1 << k source frames: cheap anti-aliasing, and the
+         step is scaled by the same factor */
+      uint32_t w = 1u << k;
+      for (j = 0; j < (int)nlen; j++) {
+        uint32_t base = (uint32_t)j * w, t;
+        int sum = 0;
+        for (t = 0; t < w; t++) {
+          uint32_t idx = base + t;
+          sum += (int)(int8_t)s->data[idx < s->len ? idx : s->len - 1u];
+        }
+        dst[j] = (int16_t)((sum / (int)w) << 8);
+      }
+    }
     s->hw_data = dst;
-    cur += s->len * 2u;
+    cur += nlen * 2u;
   }
   return 1;
 }

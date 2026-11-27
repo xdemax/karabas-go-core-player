@@ -127,6 +127,28 @@ int main(void)
   CHECK(((w[5] >> 26) & 0x3Fu) == 63u, "W5 ramp %08x", w[5]);
   CHECK((w[2] >> 16) == 4096u && (w[2] & 0xFFFFu) == 4064u, "W2 old %08x", w[2]);
 
+  // a decimated sample: step and pos scale by 2^k, len/loop are in the arena units
+  reset_fake();
+  X.chn = 1; X.nsmp = 1;
+  X.smp[0].hw_shift = 2;
+  {
+    xchan_t *c2 = &X.ch[0];
+    c2->smp = 0;
+    c2->active = 1;
+    c2->hw_data = (const int16_t *)(uintptr_t)(SDRAM_BASE + 0x1000);
+    c2->len = 200000; c2->loop = 80000; c2->llen = 40000; c2->end = 120000;
+    c2->step = 0x10000; c2->pos = 0x40000;
+    c2->mix_vol = 64; c2->lgain = 64 * 127; c2->rgain = 64 * 128;
+  }
+  xm_hw_seek[0] = 1;
+  xm_hw_build(0, w);
+  CHECK(w[0] == 0x10000u, "decimated W0 %08x", w[0]);
+  CHECK(w[1] == 0x40000u, "decimated W1 %08x", w[1]);
+  CHECK((w[3] >> 16) == (120000u >> 2), "decimated loop end %08x", w[3]);
+  CHECK((w[3] & 0xFFFFu) == (80000u >> 2), "decimated loop start %08x", w[3]);
+  CHECK((w[4] >> 16) == (200000u >> 2), "decimated len %08x", w[4]);
+  CHECK((w[4] & 1u) == 1u, "decimated active %08x", w[4]);
+
   // a sample outside the SDRAM window is a fallback with reason 4
   reset_fake();
   X.mod = (const uint8_t *)(uintptr_t)0x1000;
@@ -162,8 +184,18 @@ int main(void)
     setup_module(); X.smp[0].stereo = 1;
     CHECK(compat() == 0 && xm_hw_reason == 2, "r2 stereo=%u", xm_hw_reason);
 
+    // a sample over 65535 frames is decimated by a power of two, not rejected
     setup_module(); X.smp[0].len = 70000;
-    CHECK(compat() == 0 && xm_hw_reason == 3, "r3 len=%u", xm_hw_reason);
+    CHECK(compat() == 1, "a 70000-frame sample must be decimated, r%u", xm_hw_reason);
+    CHECK(X.smp[0].hw_shift == 1, "70000 -> shift 1, got %u", X.smp[0].hw_shift);
+
+    setup_module(); X.smp[0].len = 200000;
+    CHECK(compat() == 1, "a 200000-frame sample must be decimated, r%u", xm_hw_reason);
+    CHECK(X.smp[0].hw_shift == 2, "200000 -> shift 2, got %u", X.smp[0].hw_shift);
+
+    // a loop shorter than the decimation factor would collapse: fall back
+    setup_module(); X.smp[0].len = 70000; X.smp[0].llen = 2;
+    CHECK(compat() == 0 && xm_hw_reason == 3, "a collapsing loop must fall back, r%u", xm_hw_reason);
 
     // real per-sample pointer: file at SDRAM_BASE, sample outside the window
     setup_module();
