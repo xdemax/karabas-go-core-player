@@ -137,6 +137,8 @@ static int run_case(const char *name, G *v, int nv, int nframes){
   for(int f=0; f<nframes; f++){
     int stall = rand()&3;                           /* backpressure now and then */
     if(frame(&ol,&orr,stall)){ printf("%s: no frame at f=%d\n", name, f); return 1; }
+    if(strstr(name,"ramp_loop")) for(int i=0;i<nv;i++)
+      printf("GLD f=%d v=%d pos=%08x gl=%04x rl=%d\n", f, i, v[i].pos, v[i].gl, v[i].rlen);
     int gl, gr;
     golden_frame(v, nv, &gl, &gr);
     if(ol!=gl || orr!=gr){

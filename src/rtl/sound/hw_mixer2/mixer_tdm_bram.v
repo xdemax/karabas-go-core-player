@@ -161,6 +161,7 @@ module mixer_tdm_bram #(
 
 
 
+
 	always @(posedge clk) begin
 		if (reset) begin
 			st <= S_IDLE;
