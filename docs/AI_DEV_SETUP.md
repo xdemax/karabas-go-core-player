@@ -427,4 +427,4 @@ cp docs/ai_dev_setup/opencode.jsonc.example ./opencode.jsonc
 mkdir -p docs && cp docs/ai_dev_setup/{board,registers,interfaces}.md docs/
 ```
 
-Архив всей документации: `AI_DEV_SETUP_2026-11-27.tar.gz` (см. отчёт в чате).
+Архив всей документации: `AI_DEV_SETUP_2026-11-27.zip` (и `.tar.gz`), см. отчёт в чате.
