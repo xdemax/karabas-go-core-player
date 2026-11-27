@@ -150,18 +150,49 @@ multi-voice/backpressure-тесты закрыты в §5b. Открыто: пр
 - tb_mmio: разные gain L/R, live pos, два commit в busy-кадре (`commit_lost`),
   победа последнего commit, done, сброс 0xF4, commit в такте применения.
 
+## 5d. M3a: line cache и арбитр SDRAM (standalone)
+
+- `src/rtl/sound/hw_mixer2/mixer_line_cache.v`: 32 голоса × 2 линии × 32 сэмпла
+  16 бит = 32 Кбит = **2 RAMB16** (линия 64 Б = ровно burst 16×32; 128 Б/голос).
+  Слот — `addr[5]`, тег — `addr[AW-1:6]`, плюс valid; теги 64×18 — в LUTRAM,
+  сбрасываются только 64 бита valid.
+- Чтение: `req/voice/addr/bwd -> data/valid`, **латентность 1 такт**, один 16-бит
+  сэмпл за запрос. Промах: `valid=0`, `data` = последний валидный сэмпл этого
+  голоса (**hold-last**, без тишины/щелчка); `miss_count` 16 бит (sat) сбрасывается
+  `clr_stats`.
+- Prefetch: за `PREFETCH_AHEAD=12` сэмплов до границы линии (при `bwd=1` — до
+  начала) ставится burst соседней линии. Один burst в полёте + один pending-слот;
+  demand-промах вытесняет prefetch, одновременный запрос одной линии не дублируется.
+  8→16 бит разворачивается в загрузчике (решение §4).
+- `src/rtl/sound/hw_mixer2/mixer_sdram_arbiter.v`: два мастера (CPU и аудио),
+  приоритет аудио, контракт `req/grant/valid` (grant — 1 такт, rvalid — слово),
+  burst 16×32. `CPU_MAX_STALL=32`: новый аудио-burst не стартует, если CPU уже ждёт
+  `CPU_MAX_STALL-(BURST+4)`; начатый burst не прерывается, поэтому фактическая
+  задержка CPU ≤ `CPU_MAX_STALL + burst + latency`. Текущий `player_sdram` отдаёт
+  CTI 010 как 8 слов (16 полуслов, 32 Б), поэтому 64-байтную линию M3b либо шлёт
+  двумя такими burst'ами, либо расширяет контроллер; контракт кэша (16×32) от
+  этого не меняется.
+- Второй порт кэша — загрузка/тест (запись 32-бит слова и тега); при активном fill
+  приоритет у fill.
+- Тест `src/sim/mixer2/tb_cache.cpp` (+`run_cache.sh`): модель SDRAM с латентностью
+  и burst; попадание/промах, hold-last, prefetch вперёд и назад, счётчик miss,
+  арбитраж (аудио первым, CPU не голодает, данные обоих мастеров).
+- **Открыто**: ping-pong (двойная буферизация линии) не реализован — двух линий и
+  prefetch за 12 сэмплов хватает для последовательного хода; вернуться, если
+  реверс/прыжки дадут заметные промахи. Интеграция в SoC/IT (замена `smp_*` ядра
+  на порт кэша) — M3b.
+
 ## 6. Следующие шаги
 
-1. Line cache 2×32 сэмпла/голос + арбитр SDRAM (burst 16×32, max stall, prefetch,
-   hold-last).
-2. Интеграция в IT на 32 голоса, замер CPU/`U` на `chip_summer`, `En-trance`,
-   `TanDan`.
-3. По результатам — 64 голоса/оптимизация или оставить 32+32.
+1. Line cache + арбитр SDRAM — **сделано в M3a** (§5d). Дальше M3b: интеграция в
+   SoC/IT, `out_ready` от FIFO 8192, замер CPU/`U`.
+2. По результатам — 64 голоса/оптимизация или оставить 32+32.
 
 ## 7. Файлы
 
 - ТЗ: `docs/HW_MIXER_TDM_TZ.md`
-- RTL: `src/rtl/sound/hw_mixer2/mixer_tdm_bram.v`, `mixer_mmio.v`
+- RTL: `src/rtl/sound/hw_mixer2/mixer_tdm_bram.v`, `mixer_mmio.v`,
+  `mixer_line_cache.v`, `mixer_sdram_arbiter.v`
 - Тесты: `src/sim/mixer2/`
 - Этап 1: ветка `hw-mixer-stage1`, `docs/HW_MIXER_STAGE1_DESIGN.md`,
   `docs/PERFORMANCE_FINDINGS.md`
