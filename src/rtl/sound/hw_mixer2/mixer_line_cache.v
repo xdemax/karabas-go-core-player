@@ -8,10 +8,12 @@
  burst of player_sdram. The line number is addr >> 4: the slot is addr[4], the
  tag is addr[AW-1:5] (the upper bits of the address), plus a valid bit.
 
- Read port: one 16-bit sample per request. line_ram has a registered (BRAM)
- read, so data/valid appear two clocks after the request. A miss returns the
- last sample that hit for that voice (hold-last, no silence and no click) and
- clears valid; miss_count counts those requests until clr_stats.
+ Read port: one 16-bit sample per request. The line RAM is an explicit block RAM
+ (kg_sdpram, 512x32 = one RAMB16, one write port and one synchronous read), so
+ data/valid appear two clocks after the request: the BRAM output register, then
+ the output register of the pipeline. A miss returns the last sample that hit for
+ that voice (hold-last, no silence and no click) and clears valid; miss_count
+ counts those requests until clr_stats.
 
  Prefetch: when a read is within PREFETCH_AHEAD samples of the end of its line
  (or of the start, when bwd=1) and the neighbouring line is absent, its burst
@@ -24,7 +26,9 @@
  The second port writes 8 32-bit words and the tag directly: it loads the cache
  before the SDRAM path exists and serves the tests. ld_ready is low while a fill
  owns the line RAM (or is about to start); the loader must hold ld_we/ld_tag_we
- until ld_ready is high, so no load is lost.
+ until ld_ready is high, so no load is lost. The fill and the loader share the
+ single write port of the BRAM through a mux outside the RAM instance (two write
+ sources in one always block kept XST from mapping the array to BRAM).
 
  Fill watchdog: if the arbiter/memory does not grant the burst or does not
  return a word within FILL_TIMEOUT clocks, the fill is aborted (the line stays
@@ -84,23 +88,38 @@ module mixer_line_cache #(
 	localparam [AW-1:0] ADDR_MAX = {AW{1'b1}};
 
 	// ---- line and tag storage ----------------------------------------------
-	/* {voice, slot, word[2:0]}, 8 words of two samples per line */
-	(* ram_style = "block" *) reg [31:0] line_ram [0:(VOICES*16)-1];
+	wire [VOICE_AW+3:0] raddr = {voice, addr[4], addr[3:1]};
+	wire [31:0] line_q;
+
+	/* {voice, slot, word[2:0]}, 8 words of two samples per line: 512x32, one
+	   RAMB16. The explicit kg_sdpram keeps the array out of LUTRAM (an inferred
+	   array with two write sources and a registered asynchronous read became
+	   27k LUTs and 0 BRAM); its write port is shared by the fill and the loader
+	   with the mux outside the instance (fill_we/waddr/wdata are assigned below,
+	   where the fill state is declared). */
+	wire fill_we;
+	wire ld_ram_we;
+	wire [VOICE_AW+3:0] waddr;
+	wire [31:0] wdata;
+
+	kg_sdpram #(.DW(32), .AW(VOICE_AW+4)) line_ram (
+		.clka(clk), .wea(fill_we || ld_ram_we), .addra(waddr), .dina(wdata),
+		.clkb(clk), .enb(req), .addrb(raddr), .doutb(line_q)
+	);
+
 	/* tag per voice and slot, read asynchronously for the tag compare; the tag
 	   bits carry no reset, only the valid bits do, so this stays LUTRAM */
 	(* ram_style = "distributed" *) reg [TAG_W-1:0] tag_ram [0:(VOICES*2)-1];
 	reg [(VOICES*2)-1:0] tag_valid;
 
-	wire [VOICE_AW+3:0] raddr = {voice, addr[4], addr[3:1]};
 	wire [TAG_W-1:0] req_tag = addr[AW-1:5];
 	wire req_slot = addr[4];
 	wire [TAG_W-1:0] tag_q = tag_ram[{voice, req_slot}];
 	wire hit = tag_valid[{voice, req_slot}] && (tag_q == req_tag);
 
-	// ---- read pipeline: registered line_ram, two clocks ---------------------
+	// ---- read pipeline: BRAM output register + output register, two clocks --
 	reg s1_hit, s1_half;
 	reg [VOICE_AW-1:0] s1_voice;
-	reg [31:0] s1_data;
 	reg s2_hit, s2_half;
 	reg [VOICE_AW-1:0] s2_voice;
 	reg [31:0] s2_data;
@@ -117,7 +136,6 @@ module mixer_line_cache #(
 			s1_hit <= 1'b0;
 			s1_half <= 1'b0;
 			s1_voice <= 0;
-			s1_data <= 32'd0;
 			s2_hit <= 1'b0;
 			s2_half <= 1'b0;
 			s2_voice <= 0;
@@ -127,11 +145,10 @@ module mixer_line_cache #(
 			s1_hit <= req && hit;
 			s1_half <= addr[0];
 			s1_voice <= voice;
-			s1_data <= line_ram[raddr];      // BRAM output register
 			s2_hit <= s1_hit;
 			s2_half <= s1_half;
 			s2_voice <= s1_voice;
-			s2_data <= s1_data;
+			s2_data <= line_q;               // kg_sdpram output register (1 clock)
 			if (s2_hit) hold_ram[s2_voice] <= hit_sample;
 		end
 	end
@@ -183,6 +200,13 @@ module mixer_line_cache #(
 	/* the load port may write only when no fill owns the RAM and none starts
 	   in this cycle, so ld_we/ld_tag_we are never silently dropped */
 	assign ld_ready = (fst == F_IDLE) && !p_valid;
+
+	/* one write port for the fill and the loader (see "line and tag storage") */
+	assign fill_we = (fst == F_DATA) && mem_valid;
+	assign ld_ram_we = ld_we && ld_ready;
+	assign waddr = fill_we ? {f_voice, f_slot, f_word}
+	                       : {ld_voice, ld_slot, ld_word};
+	assign wdata = fill_we ? mem_data : ld_wdata;
 
 	wire cur_is_req = (fst != F_IDLE) && (f_voice == voice) &&
 	                  (f_slot == req_slot) && (f_tag == req_tag);
@@ -258,13 +282,6 @@ module mixer_line_cache #(
 
 				default: fst <= F_IDLE;
 			endcase
-
-			/* the fill owns the write port from the first request edge; the
-			   load port waits (ld_ready) instead of losing a write */
-			if (fst == F_DATA && mem_valid)
-				line_ram[{f_voice, f_slot, f_word}] <= mem_data;
-			else if (ld_we && ld_ready)
-				line_ram[{ld_voice, ld_slot, ld_word}] <= ld_wdata;
 
 			/* a fill starts by killing the valid bit: no stale hit while the
 			   8 words are being overwritten (the tag is written at the end) */
