@@ -128,6 +128,8 @@ module mixer_tdm_bram #(
 	reg [15:0] gl_use, gr_use;      /* gain used by the MAC of this frame */
 	wire signed [16:0] gl_add = $signed({1'b0, gl}) + $signed(ramp_dl);
 	wire signed [16:0] gr_add = $signed({1'b0, gr}) + $signed(ramp_dr);
+	wire [15:0] gl_sat = (gl_add < 0) ? 16'd0 : (gl_add > 17'sd65535 ? 16'hffff : gl_add[15:0]);
+	wire [15:0] gr_sat = (gr_add < 0) ? 16'd0 : (gr_add > 17'sd65535 ? 16'hffff : gr_add[15:0]);
 	reg end_pending;
 	reg signed [32:0] pos_t;
 	reg [2:0] norm_i;
@@ -294,10 +296,14 @@ module mixer_tdm_bram #(
 
 					/* fastmix order: gain += delta before the MAC of this frame */
 					if (ramp_len != 6'd0) begin
-						gl_use <= gl_add[15:0];
-						gr_use <= gr_add[15:0];
-						gl <= (ramp_len == 6'd1) ? tl : gl_add[15:0];
-						gr <= (ramp_len == 6'd1) ? tr : gr_add[15:0];
+						if (ramp_len == 6'd1) begin
+							/* the last ramp frame lands exactly on the target */
+							gl_use <= tl; gr_use <= tr;
+							gl <= tl; gr <= tr;
+						end else begin
+							gl_use <= gl_sat; gr_use <= gr_sat;
+							gl <= gl_sat; gr <= gr_sat;
+						end
 						ramp_len <= ramp_len - 1'b1;
 					end else begin
 						gl_use <= gl;

@@ -64,11 +64,15 @@ static void golden_frame(G *g, int n, int *ol, int *or_){
 
     int gl8 = v.gl, gr8 = v.gr;
     if(v.rlen){
-      v.gl = (uint16_t)(v.gl + v.dl);
-      v.gr = (uint16_t)(v.gr + v.dr);
+      if(v.rlen == 1){ gl8 = v.tl; gr8 = v.tr; v.gl = v.tl; v.gr = v.tr; }
+      else {
+        int nl = (int)v.gl + v.dl, nr = (int)v.gr + v.dr;
+        if(nl < 0) nl = 0; else if(nl > 0xffff) nl = 0xffff;
+        if(nr < 0) nr = 0; else if(nr > 0xffff) nr = 0xffff;
+        v.gl = (uint16_t)nl; v.gr = (uint16_t)nr;
+        gl8 = v.gl; gr8 = v.gr;
+      }
       v.rlen--;
-      gl8 = v.gl; gr8 = v.gr;
-      if(v.rlen == 0){ v.gl = v.tl; v.gr = v.tr; }   /* snap for the next frame */
     }
     acc_l += (int64_t)s * (int64_t)(gl8 >> 7);       /* gain[15:7] */
     acc_r += (int64_t)s * (int64_t)(gr8 >> 7);
@@ -189,6 +193,16 @@ int main(int argc,char**argv){
     ramp(v[2], 0x10000, 0x10000, 9);     /* full-scale target, step=0 */
     fails += run_case("ramp_snap", v, 3, 80);
   }
+  {   /* one-frame ramp: the frame must land exactly on the target even if delta is 0 */
+    G v[1];
+    v[0]=mk(0, 1<<16, 0x4000, 0x4000, 16, 0, 0, 0);
+    v[0].tl=0x8000; v[0].tr=0x8000; v[0].rlen=1; v[0].dl=0; v[0].dr=0;
+    fails += run_case("ramp_one_frame", v, 1, 6);
+    v[0]=mk(0, 1<<16, 0x4000, 0x4000, 16, 0, 0, 0);
+    ramp(v[0], 0, 0, 4);                       /* fade to zero, last frame lands on 0 */
+    fails += run_case("ramp_fade_zero", v, 1, 8);
+  }
+
   {   /* ramp across loop wrap and reverse, snap with zero and negative deltas */
     G v[2];
     v[0]=mk((10u<<16)+0x2000, -2*(4<<16), 0x3000, 0x1000, 24, 4, 20, 1);
