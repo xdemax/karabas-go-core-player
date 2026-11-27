@@ -320,6 +320,8 @@ multi-voice/backpressure-тесты закрыты в §5b. Открыто: пр
 
 ## 5f. M3b-1: чек-лист интеграции (аудит)
 
+Статус: пункты 1–10 закрыты в M3b-1a (кроме IT-драйвера — M3b-1b), см. §5g.
+
 1. `player_sdram` не отдаёт accept/grant — добавить `accept = wb_cyc&wb_stb&(state==S_IDLE)&(ref_owed==0)` (иначе запрос теряется на REFRESH, кэш ловит FILL_TIMEOUT).
 2. `mixer_with_cache`: вывести CPU-мастер (`cpu_*`) и `mem_we/mem_wdata/mem_burst`; аудио-burst → `wb_cti=010`.
 3. Байтовый select CPU (`wb_sel`) — без него `sb/sh` в 0x10000000 портят соседние байты.
@@ -330,6 +332,70 @@ multi-voice/backpressure-тесты закрыты в §5b. Открыто: пр
 8. CPU burst: жёстко 8 слов, `CPU_MAX_STALL` занижен (реально burst ~25-30 тактов с tRCD/tRP) — связать BURST с line words, пересчитать stall.
 9. `VOICE_AW` не выводится из `VOICES`: для 64 голосов нужен 6 бит (+1 RAMB16) — `$clog2` + assert; решение 32/64 до замера.
 10. Тест: straddle s0/s1 через две линии (pos=15.5) и прогон с реальным таймингом `player_sdram`, а не оптимистичной моделью.
+
+## 5g. M3b-1a: интеграционная обвязка (сделано)
+
+Ветка `m3b-1`, только обвязка: IT-драйвер, включение микшера по умолчанию и SID/AY не
+тронуты. По пунктам §5f:
+
+1. **accept.** `player_sdram` получил выход `wb_accept` = `wb_cyc&wb_stb&(state==S_IDLE)&
+   (ref_owed==0)&~wb_ack`; в S_IDLE приём идёт по нему. Арбитр подключает
+   `mem_grant=wb_accept`: транзакция латчится в такте accept, и запрос, пришедший на
+   REFRESH, не теряется (accept=0, арбитр держит `mem_req`, refresh уходит первым).
+   Проверено с реальным периодом refresh (§5g, `run_sdram.sh`).
+2. **CPU-мастер и память.** `mixer_with_cache` выводит мастер CPU (`cpu_req/we/burst/
+   addr/wdata/sel -> grant/rdata/rvalid/reject/timeout_pulse`) и полный путь записи
+   памяти (`mem_we/mem_wdata/mem_sel/mem_burst/mem_cti`). Арбитр выдаёт
+   `mem_cti = mem_burst ? 3'b010 : 3'b000`, т.е. аудио-линия — ровно один CTI 010
+   burst, одиночное слово — CTI 000 (иначе `player_sdram` читал бы 8 слов на один
+   CPU-доступ).
+3. **Байтовый select.** `cpu_sel` проходит через арбитр в `mem_sel` → `wb_sel`
+   `player_sdram`; `sb/sh` в окне 0x10000000 больше не затирает соседние байты.
+   Тест: запись `0xDEADBEEF`, затем байт 1 = `0x33` → чтение `0xDEAD33EF`.
+4. **Петля у one-shot голоса.** `mixer_tdm_bram` выдаёт `cs_loop_s/cs_loop_e = 0`, когда
+   `flags[2]=0` (или `loop_e<=loop_s`); `cs_len` — сырой `len`. Иначе prefetch резался
+   старыми границами петли. Тест `oneshot_stale_loop` (границы 8/24, len 64): промахов 0.
+5. **IRQ.** `menu_soc`: `externalInterrupt` от `irq_pend`; 0xB4 W/R — enable, источник
+   (0: тик 48 кГц, делённый полем 23..8 — 960 даёт 50 Гц трекера; 1: FIFO опустился ниже
+   1024 свободных), 0xB8 W1C — статус. Сброс и клир — регистром, установка приоритетнее
+   очистки (прерывание не теряется).
+6. **Mute.** `ctrl_en <= 0` в reset (state BRAM не сбрасывается, иначе зазвучали бы
+   старые голоса), микшер сбрасывается на LAUNCH (`reset = cpu_reset | halted`), кадры
+   пишутся в FIFO только при `ctrl_en=1`, тик в движок — тоже (`aud_tick & mix_en`).
+   С `ctrl_en=0` микшер не занимает SDRAM и не пишет в FIFO: плеер сегодняшнего дня не
+   меняется, даже если битстрим собран с `HW_MIXER=1`.
+7. **Sticky-таймауты.** В `mixer_with_cache` `fill_timeout/aud_timeout/cpu_timeout` —
+   sticky-биты от импульсов кэша/арбитра, читаются в 0xE8 битах 4..6, чистятся 0xF4
+   bit0 (`clr_stats`, он же чистит `miss_count`). Тест: «мёртвая» память → оба бита
+   латчатся, `clr_stats` их снимает.
+8. **BURST ↔ линия, CPU_MAX_STALL.** `BURST=8` (слов в линии) и `BURST_CLOCKS=28`
+   (реальная цена burst: ACTIVE + tRCD + 16 READ-полуслов + CAS/RD_DELAY + tRP);
+   `CPU_MAX_STALL=256` (≈3.4 мкс). Арбитр считает занятость по `BURST_CLOCKS`, а не по
+   числу слов — иначе каждый аудио-burst выглядел бы «срочным» и аудио голодало.
+9. **VOICE_AW.** `VOICE_AW = $clog2(VOICES)` в `mixer_with_cache`, `mixer_mmio`,
+   `mixer_tdm_bram`, `mixer_line_cache`; несовпадение `VOICES != 1<<VOICE_AW` —
+   ошибка элаборации (инстанс несуществующего модуля). По умолчанию 32 голоса
+   (STATE_AW=9 вмещает и 64).
+10. **Тесты.** `tb_core_cache`: straddle s0/s1 через две линии (pos=15.5, обе линии
+    предзагружены — 8 кадров, 0 промахов, 0 burst'ов) и вариант с одной линией
+    (s1 — промах → hold-last = 15, кадр не рвётся; после fill кадр 16.5 совпадает с
+    golden). Новый `tb_sdram` (+`run_sdram.sh`, `tb_sdram_top.v`, `sdram_model.v`):
+    микшер → арбитр → **настоящий** `player_sdram` (accept, CAS 2, tRCD/tRP, refresh
+    каждые 560 тактов) → поведенческая модель SDRAM; 220 кадров вперёд через ~14 линий,
+    петля/реверс, straddle, CPU read/write с байтовым select — 0 расхождений, 0
+    нарушений row/bank, 0 таймаутов.
+
+**Интеграция в `menu_soc`** — параметр `HW_MIXER` (по умолчанию 0): при 0 микшера и
+арбитра в битстриме нет, CPU — единственный мастер `player_sdram` (как раньше). При 1
+`mixer_with_cache` стоит перед `player_sdram`, CPU ходит через арбитр, окно 0xE0..0xFC —
+регистры микшера, 0x100..0x10C — порт загрузки линии (`ld_*`, для M3b-1b), выход L/R
+пишется в общий FIFO 8192 по образцу SID (`out_ready = mix_en & ~full & ~halted & ~CPU-
+запись`), MMIO-карта — в `sw/mmio.h`.
+
+Открыто для **M3b-1b**: IT-драйвер (commit состояния по тику, загрузка/адресация сэмплов
+в SDRAM, порог/деление IRQ, `MIX_CTRL`), выбор 32/64 голосов по замеру CPU, площадь
+`menu_soc`+микшер в полной сборке (ожидание ~500–600 срезов, §5e).
+
 
 ## 6. Следующие шаги
 

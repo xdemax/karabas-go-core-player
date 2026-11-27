@@ -7,16 +7,27 @@
    1 0xE4 W shadow data,               R the shadow
    2 0xE8 R status: bit0 busy, bit1 pending, bit2 done (selected voice),
                     bit3 commit_lost (sticky, cleared by 0xF4),
+                    bit4 fill_timeout (sticky), bit5 aud_timeout (sticky),
+                    bit6 cpu_timeout (sticky) - the three cleared by 0xF4 too,
                     bits 23:8 dropped
    3 0xEC W commit (write 1): copy the shadow to the state word when the engine is idle,
                               R bit0 commit pending
-   4 0xF0 W ctrl: bit0 enable (0 mutes the output)
-   5 0xF4 W engine: bit0 clears frames/dropped and commit_lost
+   4 0xF0 W ctrl: bit0 enable (0 mutes the output; 0 after reset, the host enables it)
+   5 0xF4 W engine: bit0 clears frames/dropped, commit_lost and the sticky timeouts
    6 0xF8 R live position of the selected voice (word 0 of the state)
    7 0xFC R accepted frames
 
  The live pos/flags use the voice part of the index (idx >> 3), i.e. the read
  reflects the voice whose word 0..7 is currently addressed.
+
+ ctrl_en is 0 after reset: the voice state lives in BRAM, which reset does not
+ clear, so a muted mixer cannot play stale voices or mix into the shared audio
+ FIFO until the host has committed the state and enabled it. `enabled` follows
+ ctrl_en, so the SoC can keep the engine ticks and the FIFO writes off while it
+ is 0 (the player of today stays exactly as it is).
+
+ clr_stats (0xF4 bit0) is also driven out: the cache's miss counter and the sticky
+ watchdog bits of the cache and the SDRAM arbiter are cleared by the same write.
 
  Every commit goes through the one-entry pending slot and captures idx/shadow at the
  commit, never the live registers. It is applied in the cycle after the engine goes
@@ -30,7 +41,7 @@ module mixer_mmio #(
 	parameter VOICES          = 32,
 	parameter SAMPLE_AW       = 10,
 	parameter STATE_AW        = 9,
-	parameter VOICE_AW        = 5,
+	parameter VOICE_AW        = (VOICES <= 1) ? 1 : $clog2(VOICES),
 	parameter USE_EXT_SAMPLES = 0,
 	parameter EXT_AW          = 24,
 	parameter CACHE_LAT       = 2
@@ -48,6 +59,15 @@ module mixer_mmio #(
 	input  wire smp_we,
 	input  wire [SAMPLE_AW-1:0] smp_addr,
 	input  wire [15:0] smp_data,
+
+	/* sticky watchdog status of the cache and the arbiter (bits 4..6 of 0xE8) */
+	input  wire fill_timeout,
+	input  wire aud_timeout,
+	input  wire cpu_timeout,
+
+	/* control state for the SoC: 0 = muted, no ticks and no FIFO writes */
+	output wire enabled,
+	output wire clr_stats,
 
 	/* line-cache read port, forwarded from the core (USE_EXT_SAMPLES=1) */
 	output wire cs_req,
@@ -75,7 +95,10 @@ module mixer_mmio #(
 	reg [STATE_AW-1:0] idx_pend;
 	reg [31:0] shadow_pend;
 	reg ctrl_en;
-	reg clr_stats;
+	reg eng_clr;
+
+	assign enabled   = ctrl_en;
+	assign clr_stats = eng_clr;
 
 	reg cfg_we;
 	reg [STATE_AW-1:0] cfg_addr;
@@ -106,7 +129,7 @@ module mixer_mmio #(
 		.cs_loop_e(cs_loop_e), .cs_data(cs_data), .cs_valid(cs_valid),
 		.live_pos_addr(live_pos_addr), .live_flags_addr(live_flags_addr),
 		.live_pos(core_live_pos), .live_flags(core_live_flags),
-		.clr_stats(clr_stats),
+		.clr_stats(eng_clr),
 		.out_l(core_l), .out_r(core_r), .out_valid(core_valid),
 		.out_ready(out_ready), .frames(core_frames), .busy(core_busy),
 		.dropped(core_dropped)
@@ -122,7 +145,7 @@ module mixer_mmio #(
 
 	always @(posedge clk) begin
 		cfg_we <= 1'b0;
-		clr_stats <= 1'b0;
+		eng_clr <= 1'b0;
 		if (reset) begin
 			idx <= 0;
 			shadow <= 0;
@@ -130,7 +153,7 @@ module mixer_mmio #(
 			commit_lost <= 0;
 			idx_pend <= 0;
 			shadow_pend <= 0;
-			ctrl_en <= 1;
+			ctrl_en <= 1'b0;
 		end else begin
 			if (sel && we) begin
 				case (addr)
@@ -146,7 +169,7 @@ module mixer_mmio #(
 					end
 					3'd4: ctrl_en <= wdat[0];
 					3'd5: begin
-						clr_stats <= 1'b1;
+						eng_clr <= 1'b1;
 						commit_lost <= 1'b0;
 					end
 					default: ;
@@ -170,7 +193,8 @@ module mixer_mmio #(
 		case (addr)
 			3'd0: rdat = idx;
 			3'd1: rdat = shadow;
-			3'd2: rdat = {8'd0, core_dropped, 4'd0, commit_lost,
+			3'd2: rdat = {8'd0, core_dropped, 4'd0, cpu_timeout, aud_timeout,
+			              fill_timeout, commit_lost,
 			              core_live_flags[3], pending, core_busy};
 			3'd3: rdat = {31'd0, pending};
 			3'd4: rdat = {31'd0, ctrl_en};

@@ -46,7 +46,7 @@ module mixer_tdm_bram #(
 	parameter VOICES          = 32,
 	parameter SAMPLE_AW       = 10,
 	parameter STATE_AW        = 9,
-	parameter VOICE_AW        = 5,      // VOICES = 1 << VOICE_AW
+	parameter VOICE_AW        = (VOICES <= 1) ? 1 : $clog2(VOICES),      // VOICES = 1 << VOICE_AW
 	parameter USE_EXT_SAMPLES = 0,
 	parameter EXT_AW          = 24,     // sample address bits (cache port), >= 16
 	parameter CACHE_LAT       = 2       // cache read latency in clocks, >= 2
@@ -222,8 +222,11 @@ module mixer_tdm_bram #(
 	assign cs_addr   = (st == S_FETCH) ? ext_fetch : ext_next;
 	assign cs_bwd    = step[31];
 	assign cs_len    = ext_len;
-	assign cs_loop_s = ext_loop_s;
-	assign cs_loop_e = ext_loop_e;
+	/* One-shot voices (flags[2]=0) give the cache no loop at all: the prefetch guard
+	   treats loop_e > loop_s as "inside a loop" and would stop prefetching at the
+	   stale loop bounds of a voice that no longer loops. cs_len stays the raw len. */
+	assign cs_loop_s = lp_ok ? ext_loop_s : {EXT_AW{1'b0}};
+	assign cs_loop_e = lp_ok ? ext_loop_e : {EXT_AW{1'b0}};
 
 
 

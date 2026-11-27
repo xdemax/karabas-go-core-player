@@ -35,6 +35,16 @@
                  R playing), channel 1 at 0x90
      70 W  AUDIO: the next stereo sample { L[15:0], R[15:0] } of the FPGA mixer
      74 R  AUDIO: the free entries of the 8192-sample FIFO (48 kHz)
+     78 W  AUDIO: bit 0 clears the drop/under counters and, with HW_MIXER=1, the mixer's
+           miss_count and sticky timeouts (0x7c R: the underruns)
+     b4 W/R IRQ: bit 0 enable, bit 1 source (0: the 48 kHz tick divided by bits 23..8,
+           1: the FIFO has less than 1024 free entries), R the same
+     b8 W/R IRQ status: bit 0 pending (write 1 clears; it is the CPU's external interrupt)
+     e0..fc      the hardware voice mixer (mixer_with_cache, M3b-1; HW_MIXER=1 only): the
+                 stage-1 voice state/commit/status window (docs/HW_MIXER_TDM_TZ.md 5)
+     100..10c    the sample load port of the mixer's line cache (M3b-1b): 100 W data,
+                 104 W { go 31, tag[18:0] 30..12, valid 10, tag_we 9, word 8..6, slot 5,
+                 voice 4..0 }, 108 R { busy, ready }
      c0 W  AY: { reset, 3'b0, chip, reg[3:0], data[7:0] } to the two YM2149s
      c4 W  AY: bit 0 on (the RTL pair drives the audio), bits 15..8 volume 0..64
      a0 W  MIDI: a byte to the SAM2695 (menu_midi_mux, whole messages with their status); R bit 0
@@ -65,7 +75,9 @@ module menu_soc #(
 	parameter MS_DIV = 17'd75000,         // clocks per millisecond
 	parameter US_DIV = 7'd75,             // clocks per microsecond
 	parameter [31:0] RESET_VECTOR = 32'h00000000,
-	parameter [20:0] CLR_LAST = 21'h1FFFFF
+	parameter [20:0] CLR_LAST = 21'h1FFFFF,
+	parameter HW_MIXER = 0,               // build flag: 1 = the TDM mixer + its SDRAM arbiter
+	parameter MIXER_VOICES = 32           // voices of the mixer (VOICE_AW = $clog2)
 ) (
 	input wire clk,
 	input wire reset,                     // the PLL
@@ -214,7 +226,7 @@ reg i_ack, d_ack;
 VexRiscv cpu (
 	.timerInterrupt(1'b0),
 	.softwareInterrupt(1'b0),
-	.externalInterrupt(1'b0),
+	.externalInterrupt(irq_pend),
 	.iBusWishbone_CYC(i_cyc),
 	.iBusWishbone_STB(i_stb),
 	.iBusWishbone_ACK(i_ack),
@@ -246,6 +258,70 @@ wire i_req = i_cyc & i_stb;
 wire d_io = d_adr[29];                      // 0x80000000
 wire d_sd = ~d_io & d_adr[26];              // 0x10000000 (d_adr is a word address): the SDRAM file buffer
 wire d_sr = ~d_io & ~d_sd;
+wire [11:0] io_off = { d_adr[9:0], 2'b00 };
+wire io_rpc = d_adr[11:11] == 1'b1;          // 0x2000..0x3ffc (word address bit 11)
+reg io_ack = 1'b0;                           // the MMIO answer (declared early: the mixer reads it)
+
+// ------------------------------------------------------------------ the hardware voice mixer
+// HW_MIXER = 0 keeps the player of today untouched: no mixer, no arbiter, no extra MMIO, the
+// CPU is the only master of player_sdram. HW_MIXER = 1 puts mixer_with_cache in front of the
+// SDRAM and routes the CPU through its arbiter (audio first, the CPU bounded by CPU_MAX_STALL).
+// Even then the mixer is MUTED after reset (ctrl_en = 0): the voice state is in BRAM, which the
+// reset does not clear, so the CPU must commit the state and write 0xF0 bit 0 before a sound is
+// made, and until then the mixer takes no ticks and writes nothing to the shared FIFO.
+wire        mix_en;                          // ctrl_en: 0 = muted, no ticks, no FIFO writes
+wire        mix_out_valid, mix_out_ready;
+wire signed [15:0] mix_l, mix_r;
+wire        mix_cpu_to_now;                  // the arbiter aborted a CPU transaction
+wire [31:0] mix_rdat;
+/* the mixer's own diagnostics (miss_count, sticky timeouts, frames) are read through its
+   window 0xE8/0xFC, so the SoC does not need them */
+wire        mix_ld_ready_w;                  // ld_ready of the cache (0 with HW_MIXER=0)
+
+/* the mixer's window 0xE0..0xFC (bits 7..5 = 111, addr[4:2] selects the register) and
+   its cache load port 0x100..0x10c */
+wire io_mix = (io_off[11:8] == 4'h0) && (io_off[7:5] == 3'b111);
+wire io_ld  = (io_off[11:8] == 4'h1) && (io_off[7:4] == 4'h0);
+
+/* cache load port: one command in flight, held until the cache's ld_ready */
+reg        ld_cmd_wr = 1'b0;                 // one clock: a command was written
+reg        ld_go = 1'b0;                     // a transfer is driving the cache's ld_* port
+reg        ld_is_tag = 1'b0;
+reg        ld_sl = 1'b0;
+reg [4:0]  ld_v = 5'd0;
+reg [2:0]  ld_w = 3'd0;
+reg [18:0] ld_tg = 19'd0;
+reg        ld_val = 1'b0;
+reg [31:0] ld_dt = 32'd0;                    // the word of the pending transfer
+reg [31:0] ld_data_sh = 32'd0;               // 0x100: the data shadow
+reg [31:0] ld_addr_sh = 32'd0;               // 0x104: the last command
+wire       mix_ld_rdy = (HW_MIXER != 0) ? mix_ld_ready_w : 1'b1;
+wire       mix_ld_we = ld_go && ~ld_is_tag && mix_ld_rdy;
+wire       mix_ld_tag_we = ld_go && ld_is_tag && mix_ld_rdy;
+wire [18:0] mix_ld_tag = ld_tg;
+
+/* the SDRAM path: the CPU alone (HW_MIXER=0) or the arbiter's memory port */
+wire        sd_cyc, sd_stb, sd_we;
+wire [3:0]  sd_sel;
+wire [22:0] sd_adr;
+wire [2:0]  sd_cti;
+wire [31:0] sd_wdat;
+wire        sd_accept;
+wire        sd_wb_ack;
+wire [31:0] sd_wb_dat;
+wire        sd_ack_m;                        // the ack the CPU sees
+wire [31:0] sd_dat_m;
+
+// ------------------------------------------------------------------ interrupt
+// A 48 kHz tick (optionally divided: 960 gives the 50 Hz tracker tick) or the FIFO low mark.
+reg        irq_en = 1'b0;
+reg        irq_src = 1'b0;
+reg [15:0] irq_div = 16'd0;
+reg [15:0] irq_cnt = 16'd0;
+reg        irq_pend = 1'b0;
+reg        irq_clr = 1'b0;
+localparam [15:0] IRQ_FIFO_LOW = 16'd1024;   // the free entries that raise the FIFO interrupt
+localparam MIX_BURST = 8;                    // words of one cache line = one CTI 010 burst
 
 // ------------------------------------------------------------------ SRAM and its owner
 
@@ -282,16 +358,17 @@ always @(posedge clk) begin
 end
 
 // ------------------------------------------------------------------ SDRAM
-
-wire sd_ack;
-wire [31:0] sd_dat;
+// One wishbone master port of player_sdram, driven by the CPU (HW_MIXER=0) or by the
+// arbiter of the mixer (HW_MIXER=1, further below); sd_accept is the accept/grant of
+// the controller, so a master never loses a request to a refresh.
 
 player_sdram sdram (
 	.clk(clk),
 	.reset(reset),
 	.ready(sdram_ready),
-	.wb_cyc(d_req & d_sd), .wb_stb(d_req & d_sd), .wb_we(d_we), .wb_sel(d_sel),
-	.wb_adr(d_adr[22:0]), .wb_cti(d_cti), .wb_dat_i(d_dat_o), .wb_dat_o(sd_dat), .wb_ack(sd_ack),
+	.wb_cyc(sd_cyc), .wb_stb(sd_stb), .wb_we(sd_we), .wb_sel(sd_sel),
+	.wb_adr(sd_adr), .wb_cti(sd_cti), .wb_dat_i(sd_wdat), .wb_dat_o(sd_wb_dat), .wb_ack(sd_wb_ack),
+	.wb_accept(sd_accept),
 	.sdr_a(sdr_a), .sdr_ba(sdr_ba), .sdr_dq_i(sdr_dq_i), .sdr_dq_o(sdr_dq_o), .sdr_dq_oe_n(sdr_dq_oe_n),
 	.sdr_dqm(sdr_dqm), .sdr_ras_n(sdr_ras_n), .sdr_cas_n(sdr_cas_n), .sdr_we_n(sdr_we_n)
 );
@@ -551,8 +628,13 @@ wire aud_read = aud_tick && !ay_active && !aud_empty;
 // The SID feeds the output FIFO straight from hardware: the CPU only runs the tune, so a
 // slow redraw can no longer starve or drop the sound.
 wire aud_sid_we = aud_tick && sid_active;
-wire aud_any_we = aud_we || aud_sid_we;
-wire [31:0] aud_wdat_m = sid_active ? {sid_l, sid_r} : aud_wdat;
+// The hardware voice mixer is a third writer, in the same style: it writes a frame when the
+// engine produces one and the FIFO has room. It is muted (mix_en = 0) after reset, and the
+// CPU must not write 0x70 while it plays: one source at a time in the shared FIFO.
+wire aud_mix_we = mix_out_valid && mix_out_ready;
+wire aud_any_we = aud_we || aud_sid_we || aud_mix_we;
+wire [31:0] aud_wdat_m = sid_active ? {sid_l, sid_r} :
+                         aud_mix_we ? {mix_l, mix_r} : aud_wdat;
 
 kg_sdpram #(.DW(32), .AW(AUD_W)) aud_ram (
 	.clka(clk), .wea(aud_any_we && !aud_full), .addra(aud_wr), .dina(aud_wdat_m),
@@ -635,6 +717,147 @@ assign aud_l = aud_l_r;
 assign aud_r = aud_r_r;
 assign aud_t = aud_t_r;
 
+// ------------------------------------------------------------------ the hardware voice mixer
+// mixer_with_cache (docs/HW_MIXER_RESEARCH.md 5e/5f) with its own SDRAM arbiter in front of
+// player_sdram: the audio line cache fills 32-byte lines with 8-word CTI 010 bursts, the CPU
+// keeps its single-word reads/writes (with the byte select) through the same arbiter.
+//
+// It is a build-time option (HW_MIXER): when 0 nothing of it exists and the CPU drives
+// player_sdram exactly as before. When 1 it is still MUTED until the CPU writes 0xF0 (ctrl_en
+// is 0 after reset): mix_en gates the 48 kHz tick (no engine, no SDRAM traffic) and the FIFO
+// write, so the player of today and this mixer can share one bitstream for A/B testing.
+//
+// The mixer's frames go into the common audio FIFO the way the SID's do; aud_mix_we above
+// gives them the same 48 kHz slot. The CPU must not write 0x70 while the mixer plays.
+generate
+if (HW_MIXER == 0) begin : g_no_mixer
+	assign mix_en = 1'b0;
+	assign mix_out_valid = 1'b0;
+	assign mix_l = 16'sd0;
+	assign mix_r = 16'sd0;
+	assign mix_cpu_to_now = 1'b0;
+	assign mix_rdat = 32'd0;
+	assign mix_ld_ready_w = 1'b0;
+	assign mix_out_ready = 1'b0;
+
+	/* the CPU is the only master of the SDRAM, as before the mixer */
+	assign sd_cyc  = d_req & d_sd;
+	assign sd_stb  = d_req & d_sd;
+	assign sd_we   = d_we;
+	assign sd_sel  = d_sel;
+	assign sd_adr  = d_adr[22:0];
+	assign sd_cti  = d_cti;
+	assign sd_wdat = d_dat_o;
+	assign sd_ack_m = sd_wb_ack;
+	assign sd_dat_m = sd_wb_dat;
+end else begin : g_mixer
+
+	/* ---- CPU master of the arbiter: one beat per wishbone beat ---- */
+	wire        cpu_req, cpu_grant, cpu_rvalid, cpu_reject;
+	wire [31:0] cpu_rdata;
+	wire        cpu_burst = (d_cti == 3'b010) & ~d_we;   // a write is always one word
+	reg         sd_go = 1'b0;                // a CPU transaction is on the arbiter
+	reg  [3:0]  sd_left = 4'd0;              // words still to come in a burst
+	wire        sd_start = d_req & d_sd & ~sd_go;
+	/* one write per access: the acknowledged cycle must not repeat it */
+	wire        mix_cs = io_mix & d_req & d_io & ~io_rpc & ~cpu_reset & ~io_ack;
+
+	assign cpu_req = sd_start & ~cpu_grant;
+
+	always @(posedge clk) begin
+		if (cpu_reset) begin
+			sd_go <= 1'b0;
+			sd_left <= 4'd0;
+		end else if (sd_start && cpu_grant) begin
+			sd_go <= 1'b1;
+			sd_left <= cpu_burst ? (MIX_BURST - 1) : 4'd0;
+		end else if (sd_go && (cpu_rvalid || cpu_reject || mix_cpu_to_now)) begin
+			/* the watchdog aborted the transaction: ack it so the CPU does not hang */
+			if (sd_left == 4'd0 || cpu_reject || mix_cpu_to_now)
+				sd_go <= 1'b0;
+			else
+				sd_left <= sd_left - 1'b1;
+		end
+	end
+
+	assign sd_ack_m = sd_go && (cpu_rvalid || cpu_reject || mix_cpu_to_now);
+	assign sd_dat_m = cpu_rdata;
+
+	/* the SDRAM port of the arbiter */
+	wire        mix_mem_req, mix_mem_we, mix_mem_burst;
+	wire [22:0] mix_mem_addr;
+	wire [31:0] mix_mem_wdata;
+	wire [3:0]  mix_mem_sel;
+	wire [2:0]  mix_mem_cti;
+
+	assign sd_cyc  = mix_mem_req;
+	assign sd_stb  = mix_mem_req;
+	assign sd_we   = mix_mem_we;
+	assign sd_sel  = mix_mem_sel;
+	assign sd_adr  = mix_mem_addr;
+	assign sd_cti  = mix_mem_cti;
+	assign sd_wdat = mix_mem_wdata;
+
+	/* ---- the mixer ---- */
+	mixer_with_cache #(
+		.VOICES(MIXER_VOICES), .STATE_AW(9), .AW(24), .CACHE_LAT(2),
+		.PREFETCH_AHEAD(8), .FILL_TIMEOUT(1024),
+		.BURST(MIX_BURST), .BURST_CLOCKS(28), .CPU_MAX_STALL(256),
+		.WATCHDOG_CLOCKS(2048)
+	) mixer (
+		.clk(clk), .reset(cpu_reset | halted), .tick(aud_tick & mix_en),
+		.sel(mix_cs),
+		.we(d_we), .addr(io_off[4:2]), .wdat(d_dat_o), .rdat(mix_rdat),
+		.ld_we(mix_ld_we), .ld_voice(ld_v), .ld_slot(ld_sl),
+		.ld_word(ld_w), .ld_wdata(ld_dt), .ld_tag_we(mix_ld_tag_we),
+		.ld_tag(mix_ld_tag), .ld_valid(ld_val), .ld_ready(mix_ld_ready_w),
+		.clr_stats(aud_stats_clr), .miss_count(),
+		.fill_timeout(), .aud_timeout(), .cpu_timeout(),
+		.cpu_timeout_pulse(mix_cpu_to_now),
+		.enabled(mix_en),
+		.cpu_req(cpu_req), .cpu_we(d_we), .cpu_burst(cpu_burst),
+		.cpu_addr(d_adr[22:0]), .cpu_wdata(d_dat_o), .cpu_sel(d_sel),
+		.cpu_grant(cpu_grant), .cpu_rdata(cpu_rdata), .cpu_rvalid(cpu_rvalid),
+		.cpu_reject(cpu_reject),
+		.mem_req(mix_mem_req), .mem_we(mix_mem_we), .mem_addr(mix_mem_addr),
+		.mem_wdata(mix_mem_wdata), .mem_sel(mix_mem_sel),
+		.mem_burst(mix_mem_burst), .mem_cti(mix_mem_cti),
+		.mem_grant(sd_accept), .mem_valid(sd_wb_ack), .mem_rdata(sd_wb_dat),
+		.out_l(mix_l), .out_r(mix_r), .out_valid(mix_out_valid),
+		.out_ready(mix_out_ready), .busy(), .frames(), .dropped()
+	);
+
+	/* one frame per 48 kHz tick, into the shared FIFO, one writer at a time */
+	assign mix_out_ready = mix_en && !aud_full && !halted && !aud_we &&
+	                       !(aud_tick && sid_active);
+
+	/* ---- the cache load port (M3b-1b): one command, held until ld_ready ---- */
+	always @(posedge clk) begin
+		if (cpu_reset) begin
+			ld_go <= 1'b0;
+			ld_is_tag <= 1'b0;
+			ld_sl <= 1'b0;
+			ld_v <= 5'd0;
+			ld_w <= 3'd0;
+			ld_tg <= 19'd0;
+			ld_val <= 1'b0;
+			ld_dt <= 32'd0;
+		end else if (ld_cmd_wr) begin
+			ld_go <= 1'b1;
+			ld_is_tag <= ld_addr_sh[9];
+			ld_sl <= ld_addr_sh[5];
+			ld_v <= ld_addr_sh[4:0];
+			ld_w <= ld_addr_sh[8:6];
+			ld_tg <= ld_addr_sh[30:12];
+			ld_val <= ld_addr_sh[10];
+			ld_dt <= ld_data_sh;
+		end else if (ld_go && mix_ld_rdy) begin
+			ld_go <= 1'b0;
+		end
+	end
+end
+endgenerate
+
 // ------------------------------------------------------------------ MMIO
 
 reg [31:0] cycles = 32'd0;
@@ -648,10 +871,7 @@ reg frame_p = 1'b0;
 reg signed [11:0] ms_dx = 12'sd0, ms_dy = 12'sd0, ms_dz = 12'sd0;
 reg [7:0] ms_btn = 8'd0;
 reg [7:0] ms_press = 8'd0;   // the buttons pressed since the last read
-reg io_ack = 1'b0;
 reg [31:0] io_dat = 32'd0;
-wire [11:0] io_off = { d_adr[9:0], 2'b00 };
-wire io_rpc = d_adr[11:11] == 1'b1;          // 0x2000..0x3ffc (word address bit 11)
 // an RPC read: kg_l2_rpc registers the address, then its RAM / register output: rpc_rd is valid two
 // clocks after rpc_a
 reg rpc_rd_wait = 1'b0, rpc_rd_wait2 = 1'b0;
@@ -687,6 +907,8 @@ always @(posedge clk) begin
 	file_ack <= 1'b0;
 	aud_we <= 1'b0;
 	aud_stats_clr <= 1'b0;
+	ld_cmd_wr <= 1'b0;
+	irq_clr <= 1'b0;
 	ay_cmd <= 1'b0;
 	ay_rst_req <= 1'b0;
 	sid_cmd <= 1'b0;
@@ -750,7 +972,15 @@ always @(posedge clk) begin
 	end else if (d_req && d_io && !io_ack && !rpc_rd_wait && !rpc_rd_wait2 && !cpu_reset && !io_rpc) begin
 		io_ack <= 1'b1;
 		if (d_we) begin
-			if (io_off[11:10] == 2'b01 || io_off[11:10] == 2'b10) begin   // 0x400..0xbfc
+			if (HW_MIXER != 0 && io_mix) begin   // 0xE0..0xFC: the mixer's own window (mixer_mmio)
+				;                                // mix_cs above writes it on this same edge
+			end else if (HW_MIXER != 0 && io_ld) begin   // 0x100..0x10c: the cache load port
+				case (io_off[3:2])
+					2'd0: ld_data_sh <= d_dat_o;
+					2'd1: begin ld_addr_sh <= d_dat_o; ld_cmd_wr <= 1'b1; end
+					default: ;
+				endcase
+			end else if (io_off[11:10] == 2'b01 || io_off[11:10] == 2'b10) begin   // 0x400..0xbfc
 				pal_we <= 1'b1;
 				pal_wa <= { io_off[11], io_off[9:2] };
 				pal_wd <= { d_dat_o[31:28], d_dat_o[23:0] };
@@ -785,8 +1015,19 @@ always @(posedge clk) begin
 				8'hc8: begin sid_addr <= d_dat_o[12:8]; sid_data <= d_dat_o[7:0]; sid_cmd <= 1'b1; end
 				8'hcc: begin sid_active <= d_dat_o[0]; sid_gain <= d_dat_o[15:8]; end
 				8'h78: aud_stats_clr <= 1'b1;
+				8'hb4: begin irq_en <= d_dat_o[0]; irq_src <= d_dat_o[1]; irq_div <= d_dat_o[23:8]; end
+				8'hb8: if (d_dat_o[0]) irq_clr <= 1'b1;
 				8'h14: begin halted <= 1'b1; show <= 1'b0; launch_clr <= 1'b1; launch_wait <= 1'b1; end
 				default: ;
+			endcase
+		end else if (HW_MIXER != 0 && io_mix) begin
+			io_dat <= mix_rdat;                  // 0xE0..0xFC, mixer_mmio
+		end else if (HW_MIXER != 0 && io_ld) begin
+			case (io_off[3:2])
+				2'd0: io_dat <= ld_data_sh;
+				2'd1: io_dat <= ld_addr_sh;
+				2'd2: io_dat <= { 30'd0, ld_go, mix_ld_rdy };
+				default: io_dat <= 32'd0;
 			endcase
 		end else begin
 			case (io_off[7:0])
@@ -815,6 +1056,8 @@ always @(posedge clk) begin
 				end
 				8'h40: io_dat <= us;
 				8'hb0: io_dat <= { 16'd0, sw };
+				8'hb4: io_dat <= { 10'd0, irq_div, 4'd0, irq_src, irq_en };
+				8'hb8: io_dat <= { 31'd0, irq_pend };
 				8'hd0: begin
 					if (ay_tap_rd != ay_tap_wr) begin
 						io_dat <= ay_tap[ay_tap_rd];
@@ -840,7 +1083,7 @@ always @(posedge clk) begin
 				8'h60: io_dat <= { 28'd0, file_kind, file_bad, file_ready };
 				8'h64: io_dat <= file_size;
 				8'h6c: io_dat <= ld_ext;
-				8'h74: io_dat <= 32'd8191 - { 19'd0, aud_cnt };
+				8'h74: io_dat <= { 16'd0, aud_free };
 				8'hbc: io_dat <= { 31'd0, sdram_ready };
 				8'h78: io_dat <= { 16'd0, aud_drop };
 				8'h7c: io_dat <= { 16'd0, aud_under };
@@ -852,6 +1095,38 @@ always @(posedge clk) begin
 
 	// the program (kind 0) and the files of the file loader / FL items (kind 1 / 2) go to the SRAM
 	// by their own always below (ld_pend / ld_a are shared with the loader owner)
+end
+
+// ------------------------------------------------------------------ interrupt source
+// b4 bit 0 enable, bit 1 source (0: the 48 kHz audio tick, divided by bits 23..8 of the
+// register - 960 gives the 50 Hz tracker tick; 1: the FIFO dropped below IRQ_FIFO_LOW
+// free entries). b8 bit 0 is the pending flag of the CPU's external interrupt; the ISR
+// clears it by writing 1 there. A set and a clear in the same clock keep the pending flag
+// set: an interrupt is never lost.
+wire [15:0] aud_free = 16'd8191 - { 3'd0, aud_cnt };
+wire [15:0] irq_period = (irq_div == 16'd0) ? 16'd1 : irq_div;
+
+always @(posedge clk) begin
+	if (cpu_reset) begin
+		irq_pend <= 1'b0;
+		irq_cnt <= 16'd0;
+	end else begin
+		if (irq_clr) irq_pend <= 1'b0;
+		if (irq_en) begin
+			if (!irq_src) begin
+				if (aud_tick) begin
+					if ((irq_cnt + 16'd1) >= irq_period) begin
+						irq_cnt <= 16'd0;
+						irq_pend <= 1'b1;
+					end else
+						irq_cnt <= irq_cnt + 16'd1;
+				end
+			end else if (aud_tick && (aud_free < IRQ_FIFO_LOW)) begin
+				irq_pend <= 1'b1;
+			end
+		end else
+			irq_cnt <= 16'd0;
+	end
 end
 
 // ------------------------------------------------------------------ loader: the program and the files
@@ -917,8 +1192,8 @@ end
 always @(*) begin
 	i_ack = (own == O_I) & sr_ack;
 	i_dat_i = sr_dat;
-	d_ack = ((own == O_D) & sr_ack) | io_ack | sd_ack;
-	d_dat_i = d_io ? io_dat : (d_sd ? sd_dat : sr_dat);
+	d_ack = ((own == O_D) & sr_ack) | io_ack | sd_ack_m;
+	d_dat_i = d_io ? io_dat : (d_sd ? sd_dat_m : sr_dat);
 end
 
 endmodule

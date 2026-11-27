@@ -147,6 +147,19 @@ Commit: слова 0..7 пишутся всегда, `pos/dir` — только 
 Live pos и `done` читаются вторым портом BRAM (word 4) и idle-портом (word 0),
 движок при этом не останавливается.
 
+ M3b-1 дополняет карту при интеграции в menu_soc (драйвер — M3b-1b):
+
+ | адрес | операция |
+ |---|---|
+ | 0xE8 | bit4 sticky fill timeout, bit5 sticky audio timeout, bit6 sticky CPU timeout арбитра |
+ | 0xF0 | bit0 enable **0 после reset** (state BRAM не сбрасывается: до commit+enable микшер молчит) |
+ | 0xF4 | bit0 дополнительно снимает sticky-биты 0xE8[6:4] и `miss_count` кэша |
+ | 0x100 | W слово линии кэша |
+ | 0x104 | W `{go 31, tag[18:0] 30..12, valid 10, tag_we 9, word 8..6, slot 5, voice 4..0}` |
+ | 0x108 | R `{busy, ready}` порта загрузки линии (`ld_*`) |
+ | 0xB4 | W/R IRQ: bit0 enable, bit1 источник (0 — тик 48 кГц / поле 23..8, 1 — FIFO < 1024 свободных) |
+ | 0xB8 | W/R IRQ статус: bit0 pending (W1C), это externalInterrupt CPU |
+
 ## 6. Точность
 
 - побитовое совпадение с `fastmix` на golden-модели —

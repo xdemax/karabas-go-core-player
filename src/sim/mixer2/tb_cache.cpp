@@ -35,6 +35,8 @@ struct MemModel {
   int last_len = 0;
   int last_we = 0;
   uint32_t last_wdata = 0;
+  int last_sel = 0;
+  int last_cti = 0;
   int stall_grant = 0;           // no grant: test A_ISSUE / F_REQ watchdog
   int stall_valid = 0;           // grant but no data: A_DATA / F_DATA watchdog
   uint32_t starts[128];
@@ -71,6 +73,8 @@ static void mem_seq() {
     mm.addr = d->mem_addr;
     mm.we = d->mem_we;
     mm.last_we = d->mem_we;
+    mm.last_sel = d->mem_sel;
+    mm.last_cti = d->mem_cti;
     mm.last_wdata = d->mem_wdata;
     mm.batches++;
     mm.last_start = mm.addr;
@@ -283,6 +287,7 @@ int main(int argc, char **argv) {
   d->cpu_burst = 0;
   d->cpu_addr = 0;
   d->cpu_wdata = 0;
+  d->cpu_sel = 0xF;
   d->aud_ext = 0;
   d->cut_cache = 0;
   d->ext_req = 0;
@@ -326,6 +331,7 @@ int main(int argc, char **argv) {
   check("prefetch: one burst issued", mm.batches - b0, 1);
   check("prefetch: burst start (line 1, word 8)", (long)mm.last_start, 8);
   check("prefetch: burst len 8 words", mm.last_len, LINE_WORDS);
+  check("prefetch: audio burst is cti 010", mm.last_cti, 2);
   int b1 = mm.batches;
   read_sample(2, 16, 0, &s, &h);
   check("prefetch: next line hits", h, 1);
@@ -473,6 +479,8 @@ int main(int argc, char **argv) {
   check("cpu: write address", (long)mm.last_start, 0x130);
   check("cpu: write data", (long)mm.last_wdata, (long)0xDEADBEEFu);
   check("cpu: write burst len 1", mm.last_len, 1);
+  check("cpu: write byte select", mm.last_sel, 0xF);
+  check("cpu: single write cti 000", mm.last_cti, 0);
 
   wb = mm.batches;
   check("cpu: burst write rejected",

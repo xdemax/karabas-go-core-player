@@ -46,6 +46,7 @@ module tb_cache_top #(
 	input  wire cpu_burst,
 	input  wire [22:0] cpu_addr,
 	input  wire [31:0] cpu_wdata,
+	input  wire [3:0] cpu_sel,
 	output wire cpu_grant,
 	output wire [31:0] cpu_rdata,
 	output wire cpu_rvalid,
@@ -68,7 +69,9 @@ module tb_cache_top #(
 	output wire mem_we,
 	output wire [22:0] mem_addr,
 	output wire [31:0] mem_wdata,
+	output wire [3:0] mem_sel,
 	output wire mem_burst,
+	output wire [2:0] mem_cti,
 	input  wire mem_grant,
 	input  wire mem_valid,
 	input  wire [31:0] mem_rdata
@@ -115,14 +118,15 @@ module tb_cache_top #(
 	) arb (
 		.clk(clk), .reset(reset),
 		.cpu_req(cpu_req), .cpu_we(cpu_we), .cpu_burst(cpu_burst),
-		.cpu_addr(cpu_addr), .cpu_wdata(cpu_wdata),
+		.cpu_addr(cpu_addr), .cpu_wdata(cpu_wdata), .cpu_sel(cpu_sel),
 		.cpu_grant(cpu_grant), .cpu_rdata(cpu_rdata), .cpu_rvalid(cpu_rvalid),
 		.cpu_reject(cpu_reject), .cpu_timeout(cpu_timeout),
 		.aud_req(aud_req_m), .aud_addr(aud_addr_m),
 		.aud_grant(aud_grant_m), .aud_rdata(aud_rdata_m), .aud_rvalid(aud_rvalid_m),
 		.aud_timeout(aud_timeout),
 		.mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
-		.mem_wdata(mem_wdata), .mem_burst(mem_burst), .mem_grant(mem_grant),
+		.mem_wdata(mem_wdata), .mem_sel(mem_sel), .mem_burst(mem_burst),
+		.mem_cti(mem_cti), .mem_grant(mem_grant),
 		.mem_valid(mem_valid), .mem_rdata(mem_rdata), .busy(busy)
 	);
 endmodule

@@ -52,7 +52,7 @@
 */
 module mixer_line_cache #(
 	parameter VOICES = 32,
-	parameter VOICE_AW = 5,          // VOICES must be 1 << VOICE_AW
+	parameter VOICE_AW = (VOICES <= 1) ? 1 : $clog2(VOICES),          // VOICES must be 1 << VOICE_AW
 	parameter AW = 24,               // sample address bits (16-bit samples)
 	parameter PREFETCH_AHEAD = 8,    // samples of runway before a line boundary (1..16)
 	parameter FILL_TIMEOUT = 1024    // clocks without grant/valid before abort

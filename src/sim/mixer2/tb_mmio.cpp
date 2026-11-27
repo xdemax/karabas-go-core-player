@@ -47,6 +47,8 @@ int main(int argc,char**argv){
   VerilatedContext ctx; ctx.commandArgs(argc,argv);
   d=new Vmixer_mmio(&ctx);
   d->reset=1; d->tick=0; d->sel=0; d->we=0; d->smp_we=0; d->out_ready=0; tick(); tick(); d->reset=0; tick();
+  /* ctrl_en is 0 after reset (item 6: a muted mixer until the host enables it) */
+  wr(4,1); tick();
   for(int i=0;i<32;i++){ d->smp_we=1; d->smp_addr=i; d->smp_data=(uint16_t)(i*10); tick(); }
   d->smp_we=0;
 

@@ -55,6 +55,7 @@ struct MemModel {
   int grant = 0, valid = 0;
   uint32_t rdata = 0;
   int batches = 0;
+  int dead = 0;                        // never grant: a hung memory (sticky timeout test)
 } mm;
 
 static void mem_eval() {
@@ -62,7 +63,7 @@ static void mem_eval() {
   mm.valid = 0;
   mm.rdata = 0;
   if (mm.state == 0) {
-    if (d->mem_req) mm.grant = 1;
+    if (d->mem_req && !mm.dead) mm.grant = 1;
   } else if (mm.state == 2) {
     mm.valid = 1;
     mm.rdata = word_data(mm.addr + (uint32_t)mm.beat);
@@ -265,6 +266,8 @@ static void reset_dut() {
   tick(); tick();
   d->reset = 0;
   tick();
+  /* ctrl_en is 0 after reset: the host enables the output first */
+  wr(4, 1);
   clear_voices();
 }
 
@@ -371,6 +374,108 @@ int main(int argc, char **argv) {
     check("hold: hit frame adds no fill", d->miss_count, 1);
     check("hold: two frames accepted", (long)d->frames, 2);
     check("hold: no fill timeout", seen_fill_timeout, 0);
+  }
+
+  /* ---- 4: the s0/s1 straddle of two lines (pos = 15.5) ------------------
+     s0 = 15 lives in slot 0 (tag 0), s1 = 16 in slot 1 (tag 0): the two
+     requests go to two different tags/slots, the tag compare and the line RAM
+     must serve both from the same pair of lines and the interpolator must use
+     both samples. Both lines are preloaded, so a lost or swapped slot shows as
+     a mismatch with the golden model, and the walk stays inside the two lines
+     (15.5 -> 22.5), so no fill may be issued. */
+  {
+    G v[1];
+    v[0] = mk((15u << 16) + 0x8000, 1 << 16, 0x4000, 0x2000, 32, 0, 0, 0);
+    int b0 = mm.batches;
+    run_case("straddle_lines", v, 1, 8, 1);
+    check("straddle_lines: two preloaded lines, no burst", mm.batches - b0, 0);
+    check("straddle_lines: no misses", d->miss_count, 0);
+    check("straddle_lines: 8 frames accepted", (long)d->frames, 8);
+  }
+
+  /* ---- 5: a straddle with only the first line present -------------------
+     The s0 read hits slot 0 and queues the prefetch of slot 1; the s1 read of
+     the same frame lands before the fill returns, so the cache must hold the
+     last hit sample (15) and the frame must still be produced. After the fill
+     the next straddle (16.5) reads both samples of the new line. */
+  {
+    G v[1];
+    v[0] = mk((15u << 16) + 0x8000, 1 << 16, 0x4000, 0x2000, 32, 0, 0, 0);
+    reset_dut();
+    program(0, v[0]);
+    ld_line(0, 0, 0);               /* samples 0..15 only: s1 = 16 is a miss */
+    wait_idle();
+
+    int b0 = mm.batches;
+    int l0 = 0, r0 = 0;
+    if (frame(&l0, &r0, 0)) {
+      printf("straddle_miss: no frame during the miss\n");
+      fails++;
+    } else {
+      /* both samples are the held 15, so there is no slope: frame = 15 * gain */
+      int hv = (int)(int16_t)smp_at(15);
+      check("straddle_miss: held frame l", l0, (hv * (int)(0x4000 >> 8)) >> 8);
+      check("straddle_miss: held frame r", r0, (hv * (int)(0x2000 >> 8)) >> 8);
+    }
+    check("straddle_miss: one fill for the second line", mm.batches - b0, 1);
+    check("straddle_miss: no fill timeout", seen_fill_timeout, 0);
+    for (int i = 0; i < 128; i++) tick();   /* let the fill land */
+
+    int l1 = 0, r1 = 0;
+    if (frame(&l1, &r1, 2)) {
+      printf("straddle_miss: no frame after the fill\n");
+      fails++;
+    } else {
+      G g2 = mk((16u << 16) + 0x8000, 1 << 16, 0x4000, 0x2000, 32, 0, 0, 0);
+      int gl, gr;
+      golden_frame(&g2, 1, &gl, &gr);
+      check("straddle_miss: filled frame l", l1, gl);
+      check("straddle_miss: filled frame r", r1, gr);
+    }
+    check("straddle_miss: two frames accepted", (long)d->frames, 2);
+  }
+
+  /* ---- 6: a one-shot voice ignores stale loop bounds in the prefetch ----
+     flags[2]=0, but loop_start/loop_end still hold 8/24 of an earlier loop. Without
+     zeroing loop_s/loop_e before the cache, the prefetch guard would stop at 24 and
+     the line 32..47 would only come from a demand miss (a hold-last frame, a
+     mismatch against the golden model). */
+  {
+    G v[1];
+    /* 1.5 samples a frame: frac alternates 0 / 0x8000, so a missed s1 shows */
+    v[0] = mk(16u << 16, 3 << 15, 0x4000, 0x2000, 64, 8, 24, 0);
+    int b0 = mm.batches;
+    run_case("oneshot_stale_loop", v, 1, 20, 1);
+    check("oneshot_stale_loop: prefetch past the stale loop end",
+          (mm.batches - b0) >= 1, 1);
+    check("oneshot_stale_loop: no misses", d->miss_count, 0);
+  }
+
+  /* ---- 7: the fill and audio watchdogs are sticky until clr_stats ------- */
+  {
+    G v[1];
+    v[0] = mk(0, 1 << 16, 0x4000, 0x2000, 64, 0, 0, 0);
+    reset_dut();
+    program(0, v[0]);
+    wait_idle();
+    mm.dead = 1;                     /* the memory stops granting anything */
+    int l0 = 0, r0 = 0;
+    frame(&l0, &r0, 0);              /* the frame is produced on hold-last */
+    for (int i = 0; i < 1200; i++) tick();   /* > FILL_TIMEOUT (1024) */
+    check("sticky: fill_timeout latched", d->fill_timeout, 1);
+    check("sticky: audio watchdog not yet", d->aud_timeout, 0);
+    for (int i = 0; i < 1200; i++) tick();   /* > WATCHDOG_CLOCKS (2048) */
+    check("sticky: aud_timeout latched", d->aud_timeout, 1);
+    check("sticky: fill_timeout still latched", d->fill_timeout, 1);
+    d->clr_stats = 1; tick(); d->clr_stats = 0; tick();
+    check("sticky: clr_stats clears fill_timeout", d->fill_timeout, 0);
+    check("sticky: clr_stats clears aud_timeout", d->aud_timeout, 0);
+    check("sticky: cleared status stays clear", d->fill_timeout + d->aud_timeout, 0);
+    mm.dead = 0;
+    mem_reset();
+    d->reset = 1; tick(); tick(); d->reset = 0; tick();
+    wr(4, 1);
+    clear_voices();
   }
 
   d->final();
