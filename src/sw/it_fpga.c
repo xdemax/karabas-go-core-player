@@ -98,6 +98,9 @@ static uint32_t it_hw_shadow[IT_HW_VOICES][8];
 static uint8_t  it_hw_have[IT_HW_VOICES];   /* bit k: word k is really there   */
 static uint8_t  it_hw_act[IT_HW_VOICES];    /* last committed active bit       */
 static uint8_t  it_hw_seek[IT_HW_VOICES];   /* position was set by a note/effect */
+static uint8_t  it_hw_dir[IT_HW_VOICES];    /* ping-pong direction sent to the RTL */
+static uint8_t  it_hw_pp[IT_HW_VOICES];     /* ping-pong flag sent to the RTL     */
+static uint16_t it_hw_gen[IT_HW_VOICES];    /* voice_start generation (retrigger) */
 static uint16_t it_hw_gl[IT_HW_VOICES], it_hw_gr[IT_HW_VOICES];  /* Q7.8     */
 static uint32_t it_hw_next_us, it_hw_last_us, it_hw_elapsed_us;
 static uint64_t it_hw_frac_us;
@@ -135,6 +138,15 @@ static uint32_t it_hw_base(const fm_voice_t *f)
   uintptr_t a = (uintptr_t)f->data;
   if (!a || a < SDRAM_BASE || a >= SDRAM_BASE + SDRAM_FILE_MAX) return 0;
   return (uint32_t)((a - SDRAM_BASE) >> 1) & 0xFFFFFFu;
+}
+
+/* ping-pong is a loop mode; direction is the sign of step in the RTL */
+static int it_hw_pp_of(const fm_voice_t *f)
+{
+  uint32_t len = f->length, ls = f->loop_start, le = f->loop_end;
+  if (len > 0xFFFFu) len = 0xFFFFu;
+  if (le > len) le = len;
+  return (f->flags & FM_LOOP) && le > ls && (f->flags & FM_PINGPONG);
 }
 
 /* desired 8 state words of one voice, exactly in the mixer's format */
@@ -189,7 +201,12 @@ static void it_hw_build(int i, uint32_t *w)
      jump by however many frames the commit was late, i.e. a click per tick. */
   w[0] = it_hw_seek[i] ? (((f->pos & 0xFFFFu) << 16) | (f->frac & 0xFFFFu))
                        : it_hw_shadow[i][0];
-  w[1] = f->step;
+  /* the RTL keeps the direction in the sign of step; fastmix has f->dir */
+  {
+    int32_t st = (int32_t)f->step;
+    if (pp && f->dir) st = -st;
+    w[1] = (uint32_t)st;
+  }
   w[2] = ((uint32_t)(cur_r & 0xFFFF) << 16) | (uint32_t)(cur_l & 0xFFFF);
   w[3] = (le << 16) | ls;
   w[4] = (len << 16) | (active ? 1u : 0u) | (loop ? 4u : 0u) | (pp ? 16u : 0u);
@@ -252,9 +269,24 @@ static void it_hw_tick(void)
   it_player_tick(&it_pl);
   for (i = 0; i < IT_HW_VOICES; i++) {
     int act = (it_pl.fm[i].flags & FM_ACTIVE) != 0;
+    int pp = it_hw_pp_of(&it_pl.fm[i]);
+    int dir = it_pl.fm[i].dir ? 1 : 0;
     it_hw_seek[i] = (it_pl.fm[i].pos != ppos[i]) ||
                     (it_pl.fm[i].frac != pfrac[i]) ||
                     (act && !it_hw_act[i]);      /* a note started: pos counts */
+    /* a retrigger at the same pos (offset 0 on a voice already at 0) is still
+       a new note: the generation counter catches it */
+    if (it_pl.vox[i].gen != it_hw_gen[i]) {
+      it_hw_gen[i] = it_pl.vox[i].gen;
+      it_hw_seek[i] = 1;
+    }
+    /* the direction is the sign of step: a change must be committed even if the
+       step value itself is unchanged (the RTL may hold the reflected -step) */
+    if (pp != it_hw_pp[i] || dir != it_hw_dir[i]) {
+      it_hw_have[i] &= (uint8_t)~(1u << 1);
+      it_hw_dir[i] = (uint8_t)dir;
+      it_hw_pp[i] = (uint8_t)pp;
+    }
     /* a seek re-commits all words: after a ping-pong reflection the RTL holds
        a negated step, and a new note must start forward even if the step value
        itself did not change */
@@ -308,6 +340,8 @@ static void it_hw_setup(void)
     it_hw_have[v] = 0;
     it_hw_act[v] = 0;
     it_hw_seek[v] = 0;
+    it_hw_dir[v] = it_hw_pp[v] = 0;
+    it_hw_gen[v] = 0;
     it_hw_gl[v] = it_hw_gr[v] = 0;
     for (int k = 0; k < 8; k++) it_hw_shadow[v][k] = 0;
     it_hw_commit_word(v, 4, 0);          /* the RTL scan does this too        */
@@ -443,6 +477,8 @@ static void it_hw_pause(int on)
       it_hw_have[v] = 0;
       it_hw_act[v] = 0;
       it_hw_seek[v] = 1;                 /* resume where the mixer stopped */
+      it_hw_dir[v] = it_pl.fm[v].dir ? 1 : 0;
+      it_hw_pp[v] = (uint8_t)it_hw_pp_of(&it_pl.fm[v]);
       it_hw_gl[v] = it_hw_gr[v] = 0;
       for (k = 0; k < 8; k++) it_hw_shadow[v][k] = 0;
     }

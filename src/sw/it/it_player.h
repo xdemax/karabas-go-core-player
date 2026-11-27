@@ -40,6 +40,7 @@ typedef struct {
     uint8_t  keyoff, fadeflag;
     uint8_t  env_off;            /* bit0 vol, bit1 pan, bit2 pitch disabled        */
     uint8_t  surround, cvol, fresh;
+    uint16_t gen;                /* increments on every voice_start (retrigger) */
     uint16_t env_pos[3];
     uint16_t avib_pos, avib_depth;
     uint32_t fade;               /* 65536 .. 0                                     */
@@ -107,6 +108,7 @@ typedef struct it_player {
     it_voice_t  vox[FM_MAX_VOICES];
     fm_voice_t  fm[FM_MAX_VOICES];
     int         nv_hi;
+    uint16_t    voice_gen;
 } it_player_t;
 
 void it_player_cfg_default(it_player_cfg_t *c);

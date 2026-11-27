@@ -192,6 +192,7 @@ static int voice_start(it_player_t *p, unsigned ci, const it_sample_t *s, unsign
     it_chn_t *ch = &p->chn[ci];
     unsigned k;
     for (k = 0; k < sizeof *v; k++) ((uint8_t *)v)[k] = 0;
+    v->gen = ++p->voice_gen;
     fm_voice_init(f);
     f->data = s->pcm; f->length = s->length;
     f->flags = (uint8_t)(FM_ACTIVE | (s->bits == 8 ? FM_8BIT : 0) | ((p->flags & IT_CFG_NEAREST) ? FM_NEAREST : 0));
