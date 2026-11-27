@@ -7,8 +7,10 @@
  out_ready/backpressure and a frame counter. Still 16-bit samples only; the 8-bit
  path, the SDRAM line cache and the MMIO/commit live in the next steps.
 
- M2c: six state words, 16-bit loop bounds, gain Q7.8 (the host stores gain >> 1)
- and the ramp word. The ramp word is latched but not applied yet (see M2d).
+ M2d: eight state words per voice. The ramp is applied per frame exactly as in
+ fastmix.c: gain += delta before the MAC of the frame, and when the last ramp frame
+ has been mixed the stored gain snaps to the target for the following frame
+ (the MAC of the last ramp frame still uses the incremented gain).
 
  State word per voice (word index = {voice, word[2:0]}):
    0: pos   (16.16)
@@ -18,10 +20,15 @@
                                        means the full 0x10000 scale
    3: { loop_end[15:0], loop_start[15:0] }
    4: { len[15:0], 12'b0, flags[3:0] } flags: 0 active, 1 8-bit, 2 loop, 3 done
-   5: { ramp_len[5:0], delta_r[12:0], delta_l[12:0] }   (latched only, M2d)
+   5: { ramp_len[5:0], delta_r[12:0], delta_l[12:0] } ramp_len = frames left
+   6: { target_l[15:0], target_r[15:0] }  stored Q7.8, used at ramp end
+   7: reserved
+
+ A second read port serves the MMIO window (live pos of the selected voice via the
+ idle port A, live flags via port B), so the engine keeps its own port.
 */
 module mixer_tdm_bram #(
-	parameter VOICES    = 64,
+	parameter VOICES    = 32,
 	parameter SAMPLE_AW = 10,
 	parameter STATE_AW  = 9
 ) (
@@ -37,6 +44,14 @@ module mixer_tdm_bram #(
 	input  wire [SAMPLE_AW-1:0] smp_addr,
 	input  wire [15:0] smp_data,
 
+	/* live read port for the MMIO window: word 0 of the selected voice on the idle
+	   port A, word 4 (flags) on the second port */
+	input  wire [STATE_AW-1:0] live_pos_addr,
+	input  wire [STATE_AW-1:0] live_flags_addr,
+	output reg  [31:0] live_pos,
+	output wire [3:0] live_flags,
+	input  wire clr_stats,
+
 	output reg signed [15:0] out_l,
 	output reg signed [15:0] out_r,
 	output reg out_valid,
@@ -48,13 +63,17 @@ module mixer_tdm_bram #(
 	localparam [4:0] S_IDLE = 4'd0, S_RD = 4'd1, S_RDW = 4'd2, S_DEC = 4'd3,
 	                 S_DEC2 = 4'd4, S_FETCH = 4'd5, S_FW = 4'd6, S_F1 = 4'd7,
 	                 S_FW2 = 4'd8, S_F2 = 4'd9, S_CALC = 5'd10, S_NORM = 5'd11,
-	                 S_MUL = 5'd12, S_MAC = 5'd13, S_WR = 5'd14, S_WR2 = 5'd15,
-	                 S_NEXT = 5'd16, S_OUT = 5'd17;
+	                 S_MUL = 5'd12, S_MAC = 5'd13, S_WR = 5'd14,
+	                 S_NEXT = 5'd16, S_OUT = 5'd17, S_WRG = 5'd18, S_WRR = 5'd19,
+	                 S_WRT = 5'd20, S_WRF = 5'd21;
 
 	// ---- voice state BRAM ---------------------------------------------------
 	reg [31:0] state_ram [0:(1 << STATE_AW) - 1];
 	reg [31:0] state_rdata;
 	reg [STATE_AW-1:0] state_raddr;
+
+	/* second read port: live flags (word 4) of the selected voice */
+	reg [31:0] flags_rdata;
 
 	reg        eng_we;
 	reg [STATE_AW-1:0] eng_waddr;
@@ -72,7 +91,10 @@ module mixer_tdm_bram #(
 	always @(posedge clk) begin
 		if (st_we) state_ram[st_waddr] <= st_wdata;
 		state_rdata <= state_ram[state_raddr];
+		flags_rdata <= state_ram[live_flags_addr];
 	end
+
+	assign live_flags = flags_rdata[3:0];
 
 	// ---- sample RAM ---------------------------------------------------------
 	reg [15:0] smp_ram [0:(1 << SAMPLE_AW) - 1];
@@ -100,10 +122,12 @@ module mixer_tdm_bram #(
 	reg [15:0] loop_s, loop_e;
 	reg [15:0] len;
 	reg [3:0] flags;
-	/* verilator lint_off UNUSEDSIGNAL */
 	reg signed [12:0] ramp_dl, ramp_dr;
 	reg [5:0] ramp_len;
-	/* verilator lint_on UNUSEDSIGNAL */
+	reg [15:0] tl, tr;              /* ramp target, stored Q7.8 */
+	reg [15:0] gl_use, gr_use;      /* gain used by the MAC of this frame */
+	wire signed [16:0] gl_add = $signed({1'b0, gl}) + $signed(ramp_dl);
+	wire signed [16:0] gr_add = $signed({1'b0, gr}) + $signed(ramp_dr);
 	reg end_pending;
 	reg signed [32:0] pos_t;
 	reg [2:0] norm_i;
@@ -116,6 +140,10 @@ module mixer_tdm_bram #(
 	reg [15:0] frac;
 	reg signed [31:0] acc_l, acc_r;
 	reg signed [31:0] prod_l, prod_r;
+
+	/* gain used by the MAC this frame; on the last ramp frame the stored value
+	   snaps to the target for the next frame (fastmix snap) */
+
 
 	assign busy = (st != S_IDLE);
 
@@ -132,6 +160,8 @@ module mixer_tdm_bram #(
 
 
 
+
+
 	always @(posedge clk) begin
 		if (reset) begin
 			st <= S_IDLE;
@@ -142,9 +172,24 @@ module mixer_tdm_bram #(
 			tick_d <= 1'b0;
 			v <= 0; rd <= 0; acc_l <= 0; acc_r <= 0;
 			state_raddr <= 0; smp_raddr <= 0;
+			live_pos <= 0;
+			tl <= 0; tr <= 0;
+			ramp_dl <= 0; ramp_dr <= 0; ramp_len <= 0;
 		end else begin
 			eng_we <= 1'b0;
 			tick_d <= tick;
+
+			/* live pos of the selected voice on the idle engine port */
+			if (st == S_IDLE) begin
+				state_raddr <= live_pos_addr;
+				live_pos <= state_rdata;
+			end
+
+			if (clr_stats) begin
+				frames <= 0;
+				dropped <= 0;
+			end
+
 			if (tick & ~tick_d) begin
 				if (tick_latch) dropped <= dropped + 1'b1;
 				tick_latch <= 1'b1;
@@ -184,19 +229,21 @@ module mixer_tdm_bram #(
 							end
 							flags <= state_rdata[3:0];
 						end
-						default: begin
+						3'd5: begin
 							ramp_dl <= state_rdata[12:0];
 							ramp_dr <= state_rdata[25:13];
 							ramp_len <= state_rdata[31:26];
 						end
+						3'd6: {tl, tr} <= state_rdata;
+						default: ;          /* word 7 is reserved */
 					endcase
 					if (rd == 3'd4) begin
 						if (!state_rdata[0]) st <= S_NEXT;   /* done/inactive: skip the voice */
 						else begin
-							state_raddr <= base + 3'd5;      /* ramp word, then start */
+							state_raddr <= base + 3'd5;      /* ramp word, then target */
 							st <= S_DEC2;
 						end
-					end else if (rd == 3'd5) begin
+					end else if (rd == 3'd6) begin
 						st <= S_FETCH;
 					end else begin
 						state_raddr <= base + rd + 1'b1;
@@ -244,12 +291,25 @@ module mixer_tdm_bram #(
 					norm_i <= 3'd0;
 					if (!lp_ok && pos_next >= len_pos) pos_t <= len_pos;
 					if (!lp_ok && pos_next < 0) pos_t <= 33'sd0;
+
+					/* fastmix order: gain += delta before the MAC of this frame */
+					if (ramp_len != 6'd0) begin
+						gl_use <= gl_add[15:0];
+						gr_use <= gr_add[15:0];
+						gl <= (ramp_len == 6'd1) ? tl : gl_add[15:0];
+						gr <= (ramp_len == 6'd1) ? tr : gr_add[15:0];
+						ramp_len <= ramp_len - 1'b1;
+					end else begin
+						gl_use <= gl;
+						gr_use <= gr;
+					end
+
 					st <= S_MUL;
 				end
 
 				S_MUL: begin
-					prod_l <= s * $signed({1'b0, gl[15:7]});
-					prod_r <= s * $signed({1'b0, gr[15:7]});
+					prod_l <= s * $signed({1'b0, gl_use[15:7]});
+					prod_r <= s * $signed({1'b0, gr_use[15:7]});
 					st <= S_NORM;
 				end
 
@@ -283,10 +343,31 @@ module mixer_tdm_bram #(
 					eng_we <= 1'b1;
 					eng_waddr <= base;
 					eng_wdata <= pos;
-					st <= end_pending ? S_WR2 : S_NEXT;
+					st <= S_WRG;
 				end
 
-				S_WR2: begin
+				S_WRG: begin
+					eng_we <= 1'b1;
+					eng_waddr <= base + 3'd2;
+					eng_wdata <= {gr, gl};
+					st <= S_WRR;
+				end
+
+				S_WRR: begin
+					eng_we <= 1'b1;
+					eng_waddr <= base + 3'd5;
+					eng_wdata <= {ramp_len, ramp_dr, ramp_dl};
+					st <= S_WRT;
+				end
+
+				S_WRT: begin
+					eng_we <= 1'b1;
+					eng_waddr <= base + 3'd6;
+					eng_wdata <= {tl, tr};
+					st <= end_pending ? S_WRF : S_NEXT;
+				end
+
+				S_WRF: begin
 					eng_we <= 1'b1;
 					eng_waddr <= base + 3'd4;
 					eng_wdata <= {len, 12'd0, flags};

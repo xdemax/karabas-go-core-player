@@ -5,19 +5,26 @@
 
    0 0xE0 W voice/word index (STATE_AW bits), R the index
    1 0xE4 W shadow data,               R the shadow
-   2 0xE8 R status: bit0 busy, bit1 pending, bits 23:8 dropped
+   2 0xE8 R status: bit0 busy, bit1 pending, bit2 done (selected voice),
+                    bit3 commit_lost (sticky, cleared by 0xF4),
+                    bits 23:8 dropped
    3 0xEC W commit (write 1): copy the shadow to the state word when the engine is idle,
-                             R bit0 commit pending
+                              R bit0 commit pending
    4 0xF0 W ctrl: bit0 enable (0 mutes the output)
-   5 0xF4 W engine: bit0 clears the frame counter
+   5 0xF4 W engine: bit0 clears frames/dropped and commit_lost
    6 0xF8 R live position of the selected voice (word 0 of the state)
    7 0xFC R accepted frames
+
+ The live pos/flags use the voice part of the index (idx >> 3), i.e. the read
+ reflects the voice whose word 0..7 is currently addressed.
 
  Every commit goes through the one-entry pending slot and captures idx/shadow at the
  commit, never the live registers. It is applied in the cycle after the engine goes
  idle; the engine registers the state address one cycle later and samples the RAM on
  the following edge, so the next frame always reads the committed word. The CPU polls
- bit1 of the status (or bit0 of 0xEC) before reusing the shadow.
+ bit1 of the status (or bit0 of 0xEC) before reusing the shadow. A commit that arrives
+ while the slot still holds an unapplied word overwrites it; commit_lost (bit3) is
+ sticky until 0xF4 so the host can detect the lost update.
 */
 module mixer_mmio #(
 	parameter VOICES    = 32,
@@ -49,9 +56,11 @@ module mixer_mmio #(
 	reg [STATE_AW-1:0] idx;
 	reg [31:0] shadow;
 	reg pending;
+	reg commit_lost;
 	reg [STATE_AW-1:0] idx_pend;
 	reg [31:0] shadow_pend;
 	reg ctrl_en;
+	reg clr_stats;
 
 	reg cfg_we;
 	reg [STATE_AW-1:0] cfg_addr;
@@ -62,11 +71,20 @@ module mixer_mmio #(
 	wire [15:0] core_dropped;
 	wire signed [15:0] core_l, core_r;
 	wire core_valid;
+	wire [31:0] core_live_pos;
+	wire [3:0] core_live_flags;
+
+	/* live reads address the voice that owns the selected state word */
+	wire [STATE_AW-1:0] live_pos_addr   = {idx[STATE_AW-1:3], 3'b000};
+	wire [STATE_AW-1:0] live_flags_addr = {idx[STATE_AW-1:3], 3'b100};
 
 	mixer_tdm_bram #(.VOICES(VOICES), .SAMPLE_AW(SAMPLE_AW), .STATE_AW(STATE_AW)) core (
 		.clk(clk), .reset(reset), .tick(tick),
 		.cfg_we(cfg_we), .cfg_addr(cfg_addr), .cfg_data(cfg_data),
 		.smp_we(smp_we), .smp_addr(smp_addr), .smp_data(smp_data),
+		.live_pos_addr(live_pos_addr), .live_flags_addr(live_flags_addr),
+		.live_pos(core_live_pos), .live_flags(core_live_flags),
+		.clr_stats(clr_stats),
 		.out_l(core_l), .out_r(core_r), .out_valid(core_valid),
 		.out_ready(out_ready), .frames(core_frames), .busy(core_busy),
 		.dropped(core_dropped)
@@ -82,10 +100,12 @@ module mixer_mmio #(
 
 	always @(posedge clk) begin
 		cfg_we <= 1'b0;
+		clr_stats <= 1'b0;
 		if (reset) begin
 			idx <= 0;
 			shadow <= 0;
 			pending <= 0;
+			commit_lost <= 0;
 			idx_pend <= 0;
 			shadow_pend <= 0;
 			ctrl_en <= 1;
@@ -95,13 +115,18 @@ module mixer_mmio #(
 					3'd0: idx <= wdat[STATE_AW-1:0];
 					3'd1: shadow <= wdat;
 					3'd3: begin
-						/* capture now; the engine state is written by the slot below */
+						/* capture now; the engine state is written by the slot below.
+						   A commit that finds the slot still full loses the old word. */
+						if (pending && core_busy) commit_lost <= 1'b1;
 						pending <= 1'b1;
 						idx_pend <= idx;
 						shadow_pend <= shadow;
 					end
 					3'd4: ctrl_en <= wdat[0];
-					3'd5: ;
+					3'd5: begin
+						clr_stats <= 1'b1;
+						commit_lost <= 1'b0;
+					end
 					default: ;
 				endcase
 			end
@@ -123,11 +148,12 @@ module mixer_mmio #(
 		case (addr)
 			3'd0: rdat = idx;
 			3'd1: rdat = shadow;
-			3'd2: rdat = {8'd0, core_dropped, 6'd0, pending, core_busy};
+			3'd2: rdat = {8'd0, core_dropped, 4'd0, commit_lost,
+			              core_live_flags[3], pending, core_busy};
 			3'd3: rdat = {31'd0, pending};
 			3'd4: rdat = {31'd0, ctrl_en};
 			3'd5: rdat = 32'd0;
-			3'd6: rdat = 32'd0;
+			3'd6: rdat = core_live_pos;
 			default: rdat = core_frames;
 		endcase
 	end
