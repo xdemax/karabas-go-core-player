@@ -539,8 +539,8 @@ static char *dbg_u(char *q, uint32_t v)
  * `make -C src/sw HW_MIX=1` (bitstream with HW_MIXER=1) makes the FPGA mix the
  * XM voices; the CPU only runs the sequencer. One voice per channel, slot =
  * channel (XM is limited to 32 channels here). Every tracker tick:
- *   - advance the software positions by the frames the tick played (the FPGA
- *     advances its own 16.16 position per 48 kHz frame),
+ *   - advance the software positions by the frames the engine really accepted
+ *     (MIX_FRAMES 0xFC; the FPGA advances its own 16.16 pos per frame),
  *   - run next_tick() (effects, envelopes, volume/pan),
  *   - build the 8 state words of every slot and commit only the changed ones
  *     (MMIO 0xE0/0xE4/0xEC),
@@ -578,9 +578,12 @@ static uint8_t  xm_hw_seek[XM_HW_VOICES];
 static uint16_t xm_hw_gl[XM_HW_VOICES], xm_hw_gr[XM_HW_VOICES];  /* Q7.8 */
 static uint32_t xm_hw_next_us;
 static uint32_t xm_hw_frac16;           /* Q16 remainder of a tick length */
-static uint32_t xm_hw_frames;           /* frames of the tick being played */
+static uint32_t xm_hw_frames;           /* nominal frames of the tick being played */
+static uint32_t xm_hw_frames_seen;      /* MIX_FRAMES value already applied to pos */
 static uint64_t xm_hw_frac_us;
 static int      xm_hw_tick_open;
+static int      xm_hw_paused;           /* xm_hw_pause() really muted the mixer */
+static int      xm_hw_lost_done;        /* commit_lost already retried (sticky bit) */
 static uint16_t xm_hw_commits;
 
 static void xm_hw_stop(void);
@@ -593,10 +596,13 @@ static int xm_hw_wait_idle(void)
   return 0;
 }
 
+/* The RTL wipes word 4 of all 32 voices on the reset/disable scan. The scan
+ * advances only in idle windows, so bound it by time (~5 ms), not by a fixed
+ * poll count. */
 static void xm_hw_wait_clear(void)
 {
-  for (int i = 0; i < 4096; i++)
-    if (!(MIX_STATUS & 0x80u)) return;
+  uint32_t t0 = R_US;
+  while ((MIX_STATUS & 0x80u) && (uint32_t)(R_US - t0) < 5000u) { }
 }
 
 static void xm_hw_commit_word(int voice, int word, uint32_t val)
@@ -712,7 +718,7 @@ static void xm_hw_commit_voice(int i, const uint32_t *w)
 static void xm_hw_commit(void)
 {
   uint32_t w[8];
-  int total = 0, pass;
+  int total = 0, retry = 0, pass;
   for (pass = 0; pass < 2; pass++) {
     xm_hw_commits = 0;
     for (int i = 0; i < XM_HW_VOICES; i++) {
@@ -721,9 +727,15 @@ static void xm_hw_commit(void)
       xm_hw_act[i] = (uint8_t)(w[4] & 1u);
     }
     total += xm_hw_commits;
-    /* a commit word can be lost while the previous one is pending; resend all */
+    /* A commit word can be lost while the previous one is pending. Retry once
+       with an empty shadow. Do NOT write MIX_ENGINE=1 here: it also clears
+       frames/dropped/timeouts, which the position sync and diagnostics need.
+       commit_lost is sticky and has no other reset in the register map, so a
+       second loss is only visible until the next setup/pause reset. */
     if (!(MIX_STATUS & 8u)) break;
-    MIX_ENGINE = 1;
+    if (retry || xm_hw_lost_done) break;
+    retry = 1;
+    xm_hw_lost_done = 1;
     for (int i = 0; i < XM_HW_VOICES; i++) xm_hw_have[i] = 0;
   }
   xm_hw_commits = (uint16_t)(total > 0xFFFF ? 0xFFFF : total);
@@ -768,7 +780,18 @@ static void xm_hw_tick(void)
   uint32_t ppos[XM_HW_VOICES];
   int i, frames;
 
-  if (xm_hw_tick_open) xm_hw_advance((int)xm_hw_frames);
+  if (xm_hw_tick_open) {
+    /* Advance by the frames the engine really accepted (0xFC), not by wall
+       clock: a FIFO stall, a disabled mixer or a held frame then keeps the
+       software positions in step with the FPGA ones. During a UI stall do not
+       jump: at most one nominal tick of frames per processed tick. The rest
+       stays pending in frames_seen and is consumed by the next ticks. */
+    uint32_t delta = MIX_FRAMES - xm_hw_frames_seen;
+    uint32_t cap = xm_hw_frames + 2u;
+    if (delta > cap) delta = cap;
+    xm_hw_frames_seen += delta;
+    xm_hw_advance((int)delta);
+  }
 
   for (i = 0; i < XM_HW_VOICES; i++) ppos[i] = X.ch[i].pos;
   next_tick();
@@ -796,12 +819,25 @@ static void xm_hw_tick(void)
 static void xm_hw_service(void)
 {
   uint32_t now = R_US;
-  int guard = 0;
+  int guard = 0, iv = 0;
 
   if (R_IRQ_STAT & 1u) R_IRQ_STAT = 1;   /* the 0xB4 tick hint, polled */
-  while ((int32_t)(now - xm_hw_next_us) >= 0 && guard++ < 8) {
+  /* At most two sequencer ticks per service call: after a UI stall do not run
+     a burst that would apply many ticks' effects at one instant. The main
+     loop calls this often (the 0xB4 hint only reduces the latency). */
+  while ((int32_t)(now - xm_hw_next_us) >= 0 && guard++ < 2) {
     xm_hw_tick();
     if (!X.active) break;
+  }
+
+  /* no mixer tap exists: level/peak are the loudest voice, like it_fpga.c */
+  for (int c = 0; c < X.chn; c++)
+    if (X.ch[c].active && X.ch[c].mix_vol > iv) iv = X.ch[c].mix_vol;
+  {
+    int lvl = iv * 512;                  /* mix_vol 64 -> 32768 */
+    X.last_l = X.last_r = lvl;
+    if (lvl > X.peak_l) X.peak_l = lvl;
+    if (lvl > X.peak_r) X.peak_r = lvl;
   }
   if (!X.active) xm_hw_stop();
 }
@@ -821,7 +857,7 @@ static int xm_hw_probe(void)
 /* reset, wipe the voice table from the driver side, enable, arm the tick IRQ */
 static void xm_hw_setup(void)
 {
-  int v;
+  int v, cleared;
   MIX_CTRL = 2;
   {
     uint32_t t0 = R_US;
@@ -829,9 +865,20 @@ static void xm_hw_setup(void)
   }
   MIX_CTRL = 0;
   xm_hw_wait_clear();
-  MIX_ENGINE = 1;
+  cleared = !(MIX_STATUS & 0x80u);
+  MIX_ENGINE = 1;                        /* clear frames/dropped/sticky bits */
+  {
+    uint32_t t0 = R_CYCLES;
+    while ((uint32_t)(R_CYCLES - t0) < 8u) { }   /* let eng_clr reach the core */
+  }
+  xm_hw_frames_seen = MIX_FRAMES;
+  xm_hw_paused = 0;
+  xm_hw_lost_done = 0;
   for (v = 0; v < XM_HW_VOICES; v++) {
-    xm_hw_have[v] = 0;
+    /* If the reset scan finished, W4=0 is already in every voice: mark it as
+       known, so the first commit does not send 32 redundant W4 words. If it
+       timed out, leave the shadow empty and mute every slot explicitly. */
+    xm_hw_have[v] = (uint8_t)(cleared ? (1u << 4) : 0u);
     xm_hw_act[v] = 0;
     xm_hw_seek[v] = 0;
     xm_hw_gl[v] = xm_hw_gr[v] = 0;
@@ -847,6 +894,8 @@ static void xm_hw_stop(void)
 {
   if (!xm_hw_ready) return;
   xm_hw_ready = 0;
+  xm_hw_paused = 0;
+  xm_hw_frames_seen = 0;
   MIX_CTRL = 0;
   R_IRQ_CTRL = 0;
   R_IRQ_STAT = 1;
@@ -856,17 +905,37 @@ static void xm_hw_pause(int on)
 {
   if (!xm_hw || !xm_hw_ready) return;
   if (on) {
+    if (xm_hw_paused) return;
+    xm_hw_paused = 1;
     MIX_CTRL = 1;
     xm_hw_wait_idle();
     MIX_CTRL = 0;
+    xm_hw_frames_seen = MIX_FRAMES;
   } else {
+    /* fmt_pause(0) is also called right after start: only a real 1 -> 0
+       transition may reset the tick schedule, or the first tick is cut. */
+    if (!xm_hw_paused) return;
+    xm_hw_paused = 0;
+    /* soft reset before resume: guarantees the word-4 scan finished even if
+       the disable-time scan was still running */
+    MIX_CTRL = 2;
+    {
+      uint32_t t0 = R_US;
+      while ((uint32_t)(R_US - t0) < 1000u) { }
+    }
+    MIX_CTRL = 0;
     xm_hw_wait_clear();
-    for (int v = 0; v < XM_HW_VOICES; v++) {
-      xm_hw_have[v] = 0;
-      xm_hw_act[v] = 0;
-      xm_hw_seek[v] = 1;                 /* resume where the mixer stopped */
-      xm_hw_gl[v] = xm_hw_gr[v] = 0;
-      for (int k = 0; k < 8; k++) xm_hw_shadow[v][k] = 0;
+    {
+      int cleared = !(MIX_STATUS & 0x80u);
+      xm_hw_frames_seen = 0;             /* the soft reset cleared frames */
+      xm_hw_lost_done = 0;
+      for (int v = 0; v < XM_HW_VOICES; v++) {
+        xm_hw_have[v] = (uint8_t)(cleared ? (1u << 4) : 0u);
+        xm_hw_act[v] = 0;
+        xm_hw_seek[v] = 1;               /* resume where the mixer stopped */
+        xm_hw_gl[v] = xm_hw_gr[v] = 0;
+        for (int k = 0; k < 8; k++) xm_hw_shadow[v][k] = 0;
+      }
     }
     xm_hw_tick_open = 0;
     xm_hw_frac16 = 0;
@@ -874,6 +943,7 @@ static void xm_hw_pause(int on)
     xm_hw_next_us = R_US;
     MIX_CTRL = 1;
     xm_hw_commit();
+    xm_hw_frames_seen = MIX_FRAMES;      /* discard pre-commit silence */
   }
 }
 
@@ -900,8 +970,11 @@ static int xm_hw_compat_expand(void)
     if (!s->data || !s->len) continue;
     if (s->stereo) { xm_hw_reason = 2; return 0; }
     if (s->ltype > 1) { xm_hw_reason = 1; return 0; }          /* ping-pong */
-    if (s->len > 0xFFFFu || s->loop > 0xFFFFu ||
-        s->loop + s->llen > 0xFFFFu) { xm_hw_reason = 3; return 0; }
+    if (s->len > 0xFFFFu) { xm_hw_reason = 3; return 0; }
+    /* a one-shot has no loop: its loop_start/loop+llen fields are irrelevant
+       and must not force a fallback */
+    if (s->llen && (s->loop > 0xFFFFu ||
+                    s->loop + s->llen > 0xFFFFu)) { xm_hw_reason = 3; return 0; }
     a = (uintptr_t)s->data;
     if ((a & 1u) || a < SDRAM_BASE ||
         a + s->len > SDRAM_BASE + SDRAM_FILE_MAX) { xm_hw_reason = 4; return 0; }
@@ -911,6 +984,12 @@ static int xm_hw_compat_expand(void)
   used = (X.size + 15u) & ~15u;
   if (used > SDRAM_FILE_MAX || need > SDRAM_FILE_MAX - used) {
     xm_hw_reason = 6;
+    return 0;
+  }
+  /* the 24-bit sample address space cannot represent base+len at the very top
+     (it would wrap to 0, i.e. "no limit"): keep one word of headroom */
+  if (need && used + need >= SDRAM_FILE_MAX) {
+    xm_hw_reason = 5;
     return 0;
   }
   cur = (uint32_t)(SDRAM_BASE + used);
@@ -1446,6 +1525,7 @@ int fpga_xm_start(const play_src_t *src, uint32_t size, play_progress_t progress
     xm_hw_tick_open = 1;
     for (int i = 0; i < XM_HW_VOICES; i++) xm_hw_seek[i] = 1;
     xm_hw_commit();               /* row 0 state, all words */
+    xm_hw_frames_seen = MIX_FRAMES;  /* frames before the commit were silence */
     /* row 0 starts here: the first sequencer tick is one tick period away
        (calling xm_hw_tick now would run tick 1 immediately) */
     xm_hw_frac_us = (uint64_t)xm_hw_frames * 1000000u;
