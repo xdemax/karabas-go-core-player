@@ -308,8 +308,8 @@ module mixer_tdm_bram #(
 				end
 
 				S_MUL: begin
-					prod_l <= s * $signed({1'b0, gl[15:7]});
-					prod_r <= s * $signed({1'b0, gr[15:7]});
+					prod_l <= s * $signed({1'b0, gl_use[15:7]});
+					prod_r <= s * $signed({1'b0, gr_use[15:7]});
 					st <= S_NORM;
 				end
 

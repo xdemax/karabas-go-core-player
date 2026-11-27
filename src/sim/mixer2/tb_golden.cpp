@@ -124,7 +124,7 @@ static void program(int voice, const G &g){
   cfg(voice*8+5, ((uint32_t)(g.rlen&0x3f)<<26) |
                  ((uint32_t)((uint16_t)g.dr&0x1fff)<<13) |
                  (uint32_t)((uint16_t)g.dl&0x1fff));
-  cfg(voice*8+6, (uint32_t)g.tl | ((uint32_t)g.tr<<16));
+  cfg(voice*8+6, ((uint32_t)g.tl<<16) | (uint32_t)g.tr);   /* W6 = {target_l, target_r} */
 }
 
 static int run_case(const char *name, G *v, int nv, int nframes){
@@ -137,8 +137,6 @@ static int run_case(const char *name, G *v, int nv, int nframes){
   for(int f=0; f<nframes; f++){
     int stall = rand()&3;                           /* backpressure now and then */
     if(frame(&ol,&orr,stall)){ printf("%s: no frame at f=%d\n", name, f); return 1; }
-    if(strstr(name,"ramp_loop")) for(int i=0;i<nv;i++)
-      printf("GLD f=%d v=%d pos=%08x gl=%04x rl=%d\n", f, i, v[i].pos, v[i].gl, v[i].rlen);
     int gl, gr;
     golden_frame(v, nv, &gl, &gr);
     if(ol!=gl || orr!=gr){
