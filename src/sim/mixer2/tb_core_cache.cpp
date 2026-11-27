@@ -4,7 +4,9 @@
 //     and a two-voice loop/reverse case with both lines preloaded through the
 //     cache load port (no misses);
 //   * a demand miss in the middle of a sample: the frame is still produced
-//     (hold-last, no hang, no X) and the next frame uses the filled line.
+//     (hold-last, no hang, no X); the fill lands asynchronously and the next
+//     frame after it reads the filled line (fractional pos: both s0 and s1);
+//   * miss_count counts demand line fills, one per fill, not s0/s1 requests.
 // The SDRAM is a small C model: LAT clocks to the first word, then one 32-bit
 // word per clock; a cache burst is always 8 words (32 B).
 //   src/sim/mixer2/run_core_cache.sh
@@ -124,6 +126,12 @@ static unsigned rd(int a) {
 static void setw(int w, unsigned v) {
   wr(0, w); wr(1, v); wr(3, 1);
   for (int i = 0; i < 8 && (rd(3) & 1); i++) tick();
+}
+
+/* the voice state lives in BRAM, so reset does not clear it: deactivate all 32
+   voices before a case, otherwise the voices of the previous case keep mixing */
+static void clear_voices() {
+  for (int v = 0; v < 32; v++) setw(v * 8 + 4, 0);
 }
 
 // ---- cache load port -----------------------------------------------------
@@ -257,6 +265,7 @@ static void reset_dut() {
   tick(); tick();
   d->reset = 0;
   tick();
+  clear_voices();
 }
 
 static int run_case(const char *name, G *v, int nv, int nframes, int preload) {
@@ -306,7 +315,8 @@ int main(int argc, char **argv) {
     int b0 = mm.batches;
     run_case("forward_cold", v, 1, 40, 0);
     check("forward_cold: demand fill issued", mm.batches - b0 >= 1, 1);
-    check("forward_cold: two cold-miss samples", d->miss_count, 2);
+    /* one miss per line: the two cold samples of frame 0 share line 0 */
+    check("forward_cold: one demand fill", d->miss_count, 1);
   }
 
   /* ---- 2: two voices, loop + reverse, lines preloaded ------------------- */
@@ -323,8 +333,10 @@ int main(int argc, char **argv) {
   /* ---- 3: a mid-sample demand miss must not break the frame ------------- */
   {
     G v[1];
-    v[0] = mk(20u << 16, 1 << 16, 0x4000, 0x2000, 32, 0, 0, 0);
-    reset_dut();
+    /* start between two samples (frac = 0x8000): the filled frame must use both
+       the sample at pos and its successor, so a lost/duplicated s0 or s1 shows */
+    v[0] = mk((20u << 16) + 0x8000, 1 << 16, 0x4000, 0x2000, 32, 0, 0, 0);
+    reset_dut();                    /* also deactivates the voices of cases 1-2 */
     program(0, v[0]);
     wait_idle();
 
@@ -338,18 +350,25 @@ int main(int argc, char **argv) {
       check("hold: held sample l", l0, 0);
       check("hold: held sample r", r0, 0);
     }
+    /* contract (a): a miss yields hold-last and the fill lands asynchronously;
+       the *next* frame after the fill reads the line. Wait for the fill so the
+       check does not depend on the fill latency vs. the frame length. */
+    check("hold: one demand fill", d->miss_count, 1);
+    for (int i = 0; i < 128; i++) tick();
+
     if (frame(&l1, &r1, 2)) {
       printf("hold: no frame after the fill\n");
       fails++;
     } else {
-      /* pos advanced to 21, the demand fill landed: sample 21 with frac=0 */
-      int s = smp_at(21);
-      int want_l = (int)(((int64_t)s * (0x4000 >> 1 >> 7)) >> 8);
-      int want_r = (int)(((int64_t)s * (0x2000 >> 1 >> 7)) >> 8);
-      check("hold: filled frame l", l1, want_l);
-      check("hold: filled frame r", r1, want_r);
+      /* pos advanced to 21.5; the line holds samples 16..31, both reads hit and
+         the interpolator uses s0 = 21 and s1 = 22 */
+      G g2 = mk((21u << 16) + 0x8000, 1 << 16, 0x4000, 0x2000, 32, 0, 0, 0);
+      int gl, gr;
+      golden_frame(&g2, 1, &gl, &gr);
+      check("hold: filled frame l", l1, gl);
+      check("hold: filled frame r", r1, gr);
     }
-    check("hold: two misses counted", d->miss_count, 2);
+    check("hold: hit frame adds no fill", d->miss_count, 1);
     check("hold: two frames accepted", (long)d->frames, 2);
     check("hold: no fill timeout", seen_fill_timeout, 0);
   }

@@ -35,9 +35,12 @@
  latency-2 cache costs no extra clocks. CACHE_LAT > 2 inserts wait states
  S_FW1/S_FW2B and leaves the s0/s1 order untouched. cs_valid=0 (miss) is not
  acted upon: the cache already returns the last sample of that voice (hold-last),
- so a miss never breaks the frame. USE_EXT_SAMPLES=0 keeps the internal RAM and
- the old timing for the golden/MMIO tests; in that mode the cs_* outputs stay
- inactive and cs_data/cs_valid are ignored.
+ so a miss never breaks the frame. That is the miss contract: the frame produced
+ while the line is still in flight uses hold-last, and the filled line is read by
+ the frame after the fill lands (the fill is asynchronous, no frame is delayed).
+ USE_EXT_SAMPLES=0 keeps the internal RAM and the old timing for the golden/MMIO
+ tests; in that mode the cs_* outputs stay inactive and cs_data/cs_valid are
+ ignored.
 */
 module mixer_tdm_bram #(
 	parameter VOICES          = 32,

@@ -12,8 +12,10 @@
  (kg_sdpram, 512x32 = one RAMB16, one write port and one synchronous read), so
  data/valid appear two clocks after the request: the BRAM output register, then
  the output register of the pipeline. A miss returns the last sample that hit for
- that voice (hold-last, no silence and no click) and clears valid; miss_count
- counts those requests until clr_stats.
+ that voice (hold-last, no silence and no click) and clears valid. A demand miss
+ is counted once per line fill, not once per s0/s1 request: the second request of
+ the same line finds the fill already in flight (cur/pending) and adds nothing,
+ and prefetch fills are not misses. clr_stats clears the counter.
 
  Prefetch: when a read is within PREFETCH_AHEAD samples of the end of its line
  (or of the start, when bwd=1) and the neighbouring line is absent, its burst
@@ -197,6 +199,10 @@ module mixer_line_cache #(
 
 	wire popped = (fst == F_IDLE) && p_valid;
 
+	/* a miss is a line, not a request: count the start of a demand fill only
+	   (prefetch fills and the second s0/s1 request of the same line add nothing) */
+	wire demand_fill = popped && p_demand;
+
 	/* the load port may write only when no fill owns the RAM and none starts
 	   in this cycle, so ld_we/ld_tag_we are never silently dropped */
 	assign ld_ready = (fst == F_IDLE) && !p_valid;
@@ -332,7 +338,7 @@ module mixer_line_cache #(
 
 			if (clr_stats)
 				miss_count <= 16'd0;
-			else if (req && !hit && miss_count != 16'hFFFF)
+			else if (demand_fill && miss_count != 16'hFFFF)
 				miss_count <= miss_count + 1'b1;
 		end
 	end
