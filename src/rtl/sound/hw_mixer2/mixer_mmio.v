@@ -27,9 +27,13 @@
  sticky until 0xF4 so the host can detect the lost update.
 */
 module mixer_mmio #(
-	parameter VOICES    = 32,
-	parameter SAMPLE_AW = 10,
-	parameter STATE_AW  = 9
+	parameter VOICES          = 32,
+	parameter SAMPLE_AW       = 10,
+	parameter STATE_AW        = 9,
+	parameter VOICE_AW        = 5,
+	parameter USE_EXT_SAMPLES = 0,
+	parameter EXT_AW          = 24,
+	parameter CACHE_LAT       = 2
 ) (
 	input  wire clk,
 	input  wire reset,
@@ -44,6 +48,17 @@ module mixer_mmio #(
 	input  wire smp_we,
 	input  wire [SAMPLE_AW-1:0] smp_addr,
 	input  wire [15:0] smp_data,
+
+	/* line-cache read port, forwarded from the core (USE_EXT_SAMPLES=1) */
+	output wire cs_req,
+	output wire [VOICE_AW-1:0] cs_voice,
+	output wire [EXT_AW-1:0] cs_addr,
+	output wire cs_bwd,
+	output wire [EXT_AW-1:0] cs_len,
+	output wire [EXT_AW-1:0] cs_loop_s,
+	output wire [EXT_AW-1:0] cs_loop_e,
+	input  wire [15:0] cs_data,
+	input  wire cs_valid,
 
 	output wire signed [15:0] out_l,
 	output wire signed [15:0] out_r,
@@ -78,10 +93,17 @@ module mixer_mmio #(
 	wire [STATE_AW-1:0] live_pos_addr   = {idx[STATE_AW-1:3], 3'b000};
 	wire [STATE_AW-1:0] live_flags_addr = {idx[STATE_AW-1:3], 3'b100};
 
-	mixer_tdm_bram #(.VOICES(VOICES), .SAMPLE_AW(SAMPLE_AW), .STATE_AW(STATE_AW)) core (
+	mixer_tdm_bram #(
+		.VOICES(VOICES), .SAMPLE_AW(SAMPLE_AW), .STATE_AW(STATE_AW),
+		.VOICE_AW(VOICE_AW), .USE_EXT_SAMPLES(USE_EXT_SAMPLES),
+		.EXT_AW(EXT_AW), .CACHE_LAT(CACHE_LAT)
+	) core (
 		.clk(clk), .reset(reset), .tick(tick),
 		.cfg_we(cfg_we), .cfg_addr(cfg_addr), .cfg_data(cfg_data),
 		.smp_we(smp_we), .smp_addr(smp_addr), .smp_data(smp_data),
+		.cs_req(cs_req), .cs_voice(cs_voice), .cs_addr(cs_addr),
+		.cs_bwd(cs_bwd), .cs_len(cs_len), .cs_loop_s(cs_loop_s),
+		.cs_loop_e(cs_loop_e), .cs_data(cs_data), .cs_valid(cs_valid),
 		.live_pos_addr(live_pos_addr), .live_flags_addr(live_flags_addr),
 		.live_pos(core_live_pos), .live_flags(core_live_flags),
 		.clr_stats(clr_stats),

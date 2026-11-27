@@ -8,12 +8,24 @@
  burst of player_sdram. The line number is addr >> 4: the slot is addr[4], the
  tag is addr[AW-1:5] (the upper bits of the address), plus a valid bit.
 
+ Storage (M3b-1 area pass): the line data is one RAMB16 (kg_sdpram); the tags
+ and the hold-last samples are distributed RAM, not registers. The tags are two
+ separate arrays (one per slot), each a single-write/single-read 32x19 LUTRAM
+ (one LUT6 per bit): both slots are readable in the same cycle, so the demand
+ compare and the neighbour-line compare need no second read port and no extra
+ pipeline stage. Valid bits (32+32) and the hold RAM (32x16, one write, one
+ asynchronous read) are also LUTRAM/registers of a few LUTs each. A single write
+ source per array (fill end or the loader, muxed outside) is what lets XST infer
+ LUTRAM instead of 1216 flip-flops and two 64-to-1 read muxes (~3.4k LUT).
+
  Read port: one 16-bit sample per request. The line RAM is an explicit block RAM
  (kg_sdpram, 512x32 = one RAMB16, one write port and one synchronous read), so
  data/valid appear two clocks after the request: the BRAM output register, then
  the output register of the pipeline. A miss returns the last sample that hit for
- that voice (hold-last, no silence and no click) and clears valid; miss_count
- counts those requests until clr_stats.
+ that voice (hold-last, no silence and no click) and clears valid. A demand miss
+ is counted once per line fill, not once per s0/s1 request: the second request of
+ the same line finds the fill already in flight (cur/pending) and adds nothing,
+ and prefetch fills are not misses. clr_stats clears the counter.
 
  Prefetch: when a read is within PREFETCH_AHEAD samples of the end of its line
  (or of the start, when bwd=1) and the neighbouring line is absent, its burst
@@ -107,15 +119,20 @@ module mixer_line_cache #(
 		.clkb(clk), .enb(req), .addrb(raddr), .doutb(line_q)
 	);
 
-	/* tag per voice and slot, read asynchronously for the tag compare; the tag
-	   bits carry no reset, only the valid bits do, so this stays LUTRAM */
-	(* ram_style = "distributed" *) reg [TAG_W-1:0] tag_ram [0:(VOICES*2)-1];
-	reg [(VOICES*2)-1:0] tag_valid;
+	/* one tag array per slot: each is a single-write, single-read 32x19
+	   distributed RAM (one LUT6 per bit), so both slots are readable in the
+	   same cycle without a second read port and without a pipeline stage */
+	(* ram_style = "distributed" *) reg [TAG_W-1:0] tag_ram0 [0:VOICES-1];
+	(* ram_style = "distributed" *) reg [TAG_W-1:0] tag_ram1 [0:VOICES-1];
+	reg [VOICES-1:0] valid0, valid1;
 
 	wire [TAG_W-1:0] req_tag = addr[AW-1:5];
 	wire req_slot = addr[4];
-	wire [TAG_W-1:0] tag_q = tag_ram[{voice, req_slot}];
-	wire hit = tag_valid[{voice, req_slot}] && (tag_q == req_tag);
+	wire [TAG_W-1:0] tag0_q = tag_ram0[voice];
+	wire [TAG_W-1:0] tag1_q = tag_ram1[voice];
+	wire [TAG_W-1:0] tag_q = req_slot ? tag1_q : tag0_q;
+	wire req_valid = req_slot ? valid1[voice] : valid0[voice];
+	wire hit = req_valid && (tag_q == req_tag);
 
 	// ---- read pipeline: BRAM output register + output register, two clocks --
 	reg s1_hit, s1_half;
@@ -123,14 +140,32 @@ module mixer_line_cache #(
 	reg s2_hit, s2_half;
 	reg [VOICE_AW-1:0] s2_voice;
 	reg [31:0] s2_data;
-	reg [15:0] hold_ram [0:VOICES-1];
+	/* hold-last sample per voice: distributed RAM (no reset, zero at power-up and
+	   in simulation via the initial block), one write and one asynchronous read.
+	   A reset on a running system cannot clear the RAM itself; hold_seen makes
+	   the read return 0 until the voice has hit once after the reset, which is
+	   exactly the old "reset clears hold" behaviour. */
+	(* ram_style = "distributed" *) reg [15:0] hold_ram [0:VOICES-1];
+	reg [VOICES-1:0] hold_seen;
+	integer hi;
+	initial begin
+		for (hi = 0; hi < VOICES; hi = hi + 1) hold_ram[hi] = 16'd0;
+	end
+	wire hold_we = s2_hit;
+	wire [VOICE_AW-1:0] hold_waddr = s2_voice;
+	wire [15:0] hold_wdata = s2_half ? s2_data[31:16] : s2_data[15:0];
+	always @(posedge clk) begin
+		if (hold_we) hold_ram[hold_waddr] <= hold_wdata;
+		if (reset) hold_seen <= 0;
+		else if (hold_we) hold_seen[hold_waddr] <= 1'b1;
+	end
 
 	wire [15:0] hit_sample = s2_half ? s2_data[31:16] : s2_data[15:0];
+	wire [15:0] hold_q = hold_seen[s2_voice] ? hold_ram[s2_voice] : 16'd0;
 
-	assign data  = s2_hit ? hit_sample : hold_ram[s2_voice];
+	assign data  = s2_hit ? hit_sample : hold_q;
 	assign valid = s2_hit;
 
-	integer i;
 	always @(posedge clk) begin
 		if (reset) begin
 			s1_hit <= 1'b0;
@@ -140,7 +175,6 @@ module mixer_line_cache #(
 			s2_half <= 1'b0;
 			s2_voice <= 0;
 			s2_data <= 32'd0;
-			for (i = 0; i < VOICES; i = i + 1) hold_ram[i] <= 16'd0;
 		end else begin
 			s1_hit <= req && hit;
 			s1_half <= addr[0];
@@ -149,7 +183,6 @@ module mixer_line_cache #(
 			s2_half <= s1_half;
 			s2_voice <= s1_voice;
 			s2_data <= line_q;               // kg_sdpram output register (1 clock)
-			if (s2_hit) hold_ram[s2_voice] <= hit_sample;
 		end
 	end
 
@@ -173,8 +206,9 @@ module mixer_line_cache #(
 
 	wire [TAG_W-1:0] nb_tag = nb_addr[AW-1:5];
 	wire nb_slot = nb_addr[4];
-	wire [TAG_W-1:0] nb_q = tag_ram[{voice, nb_slot}];
-	wire nb_present = tag_valid[{voice, nb_slot}] && (nb_q == nb_tag);
+	wire [TAG_W-1:0] nb_q = nb_slot ? tag1_q : tag0_q;
+	wire nb_valid = nb_slot ? valid1[voice] : valid0[voice];
+	wire nb_present = nb_valid && (nb_q == nb_tag);
 	wire nb_ofs_ok = bwd ? (addr[3:0] < PREFETCH_AHEAD)
 	                     : (addr[3:0] >= (16 - PREFETCH_AHEAD));
 	wire prefetch = req && hit && nb_ok && nb_ofs_ok && !nb_present;
@@ -197,12 +231,25 @@ module mixer_line_cache #(
 
 	wire popped = (fst == F_IDLE) && p_valid;
 
+	/* a miss is a line, not a request: count the start of a demand fill only
+	   (prefetch fills and the second s0/s1 request of the same line add nothing) */
+	wire demand_fill = popped && p_demand;
+
 	/* the load port may write only when no fill owns the RAM and none starts
 	   in this cycle, so ld_we/ld_tag_we are never silently dropped */
 	assign ld_ready = (fst == F_IDLE) && !p_valid;
 
 	/* one write port for the fill and the loader (see "line and tag storage") */
 	assign fill_we = (fst == F_DATA) && mem_valid;
+
+	/* tag write port: the fill end or the loader, one source per slot array, so
+	   each array keeps a single write port and XST infers distributed RAM */
+	wire fill_tag_we = (fst == F_DATA) && mem_valid && (f_word == 3'd7);
+	wire tag_we = fill_tag_we || (ld_tag_we && ld_ready);
+	wire [VOICE_AW-1:0] tag_wvoice = fill_tag_we ? f_voice : ld_voice;
+	wire [TAG_W-1:0] tag_wdata = fill_tag_we ? f_tag : ld_tag;
+	wire tag_wvalid = fill_tag_we ? 1'b1 : ld_valid;
+	wire tag_wslot = fill_tag_we ? f_slot : ld_slot;
 	assign ld_ram_we = ld_we && ld_ready;
 	assign waddr = fill_we ? {f_voice, f_slot, f_word}
 	                       : {ld_voice, ld_slot, ld_word};
@@ -234,7 +281,8 @@ module mixer_line_cache #(
 			f_word <= 3'd0;
 			f_timer <= 16'd0;
 			miss_count <= 16'd0;
-			tag_valid <= 0;
+			valid0 <= 0;
+			valid1 <= 0;
 		end else begin
 			fill_timeout <= 1'b0;
 
@@ -285,17 +333,20 @@ module mixer_line_cache #(
 
 			/* a fill starts by killing the valid bit: no stale hit while the
 			   8 words are being overwritten (the tag is written at the end) */
-			if (popped)
-				tag_valid[{p_voice, p_slot}] <= 1'b0;
+			if (popped) begin
+				if (p_slot) valid1[p_voice] <= 1'b0;
+				else        valid0[p_voice] <= 1'b0;
+			end
 
 			/* tag/valid: written when the last word of the burst lands */
-			if (ld_tag_we && ld_ready) begin
-				tag_ram[{ld_voice, ld_slot}] <= ld_tag;
-				tag_valid[{ld_voice, ld_slot}] <= ld_valid;
-			end
-			if (fst == F_DATA && mem_valid && f_word == 3'd7) begin
-				tag_ram[{f_voice, f_slot}] <= f_tag;
-				tag_valid[{f_voice, f_slot}] <= 1'b1;
+			if (tag_we) begin
+				if (tag_wslot) begin
+					tag_ram1[tag_wvoice] <= tag_wdata;
+					valid1[tag_wvoice] <= tag_wvalid;
+				end else begin
+					tag_ram0[tag_wvoice] <= tag_wdata;
+					valid0[tag_wvoice] <= tag_wvalid;
+				end
 			end
 
 			/* enqueue: a demand miss outranks a prefetch; the slot is free when
@@ -332,7 +383,7 @@ module mixer_line_cache #(
 
 			if (clr_stats)
 				miss_count <= 16'd0;
-			else if (req && !hit && miss_count != 16'hFFFF)
+			else if (demand_fill && miss_count != 16'hFFFF)
 				miss_count <= miss_count + 1'b1;
 		end
 	end
