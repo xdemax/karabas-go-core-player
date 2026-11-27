@@ -143,7 +143,7 @@ int main(void)
   xm_hw_seek[0] = 1;
   xm_hw_build(0, w);
   CHECK(w[0] == 0x10000u, "decimated W0 %08x", w[0]);
-  CHECK(w[1] == 0x40000u, "decimated W1 %08x", w[1]);
+  CHECK(w[1] == 0x4000u, "decimated W1 %08x", w[1]);
   CHECK((w[3] >> 16) == (120000u >> 2), "decimated loop end %08x", w[3]);
   CHECK((w[3] & 0xFFFFu) == (80000u >> 2), "decimated loop start %08x", w[3]);
   CHECK((w[4] >> 16) == (200000u >> 2), "decimated len %08x", w[4]);

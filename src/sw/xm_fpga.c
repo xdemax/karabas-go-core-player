@@ -666,7 +666,9 @@ static void xm_hw_build(int i, uint32_t *w)
 
   if (ch->smp >= 0 && ch->smp < X.nsmp) k = X.smp[ch->smp].hw_shift;
   len = ch->len >> k; ls = ch->loop >> k; le = ch->end >> k;
-  step = ch->step << k;
+  /* the arena copy has 1/2^k frames for the same duration: advance 1/2^k
+     decimated frames per output frame to keep the pitch and the tempo */
+  step = (ch->step + (k ? (1u << (k - 1)) : 0u)) >> k;
 
   if (len > 0xFFFFu) len = 0xFFFFu;
   if (ls > len) ls = len;
