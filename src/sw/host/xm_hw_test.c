@@ -157,7 +157,7 @@ int main(void)
     }
 
     setup_module(); X.smp[0].ltype = 2;
-    CHECK(compat() == 0 && xm_hw_reason == 1, "r1 ltype=%u", xm_hw_reason);
+    CHECK(compat() == 1, "ltype 2 must run as a forward loop, r%u", xm_hw_reason);
 
     setup_module(); X.smp[0].stereo = 1;
     CHECK(compat() == 0 && xm_hw_reason == 2, "r2 stereo=%u", xm_hw_reason);
@@ -171,7 +171,7 @@ int main(void)
     CHECK(compat() == 0 && xm_hw_reason == 4, "r4 window=%u", xm_hw_reason);
 
     setup_module(); X.smp[0].data = sdram + 0x1001;
-    CHECK(compat() == 0 && xm_hw_reason == 4, "r4 odd=%u", xm_hw_reason);
+    CHECK(compat() == 1, "an odd source byte address is copied to the aligned arena, r%u", xm_hw_reason);
 
     // no room for the expanded arena
     setup_module();

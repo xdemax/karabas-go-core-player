@@ -611,7 +611,13 @@ static void xm_hw_commit_word(int voice, int word, uint32_t val)
   MIX_IDX = (uint32_t)(voice * 8 + word);
   MIX_DATA = val;
   MIX_COMMIT = 1;
+#ifdef XM_HOST_TRACE
+  /* the host trace (src/sw/host/xm_hw_trace.c) has no engine that applies and
+     clears the pending bit, so every commit counts as accepted there */
+  guard = 1;
+#else
   while ((MIX_COMMIT & 1u) && --guard) { }
+#endif
   if (guard) {
     xm_hw_shadow[voice][word] = val;
     xm_hw_have[voice] |= (uint8_t)(1u << word);
@@ -969,14 +975,17 @@ static int xm_hw_compat_expand(void)
     uintptr_t a;
     if (!s->data || !s->len) continue;
     if (s->stereo) { xm_hw_reason = 2; return 0; }
-    if (s->ltype > 1) { xm_hw_reason = 1; return 0; }          /* ping-pong */
+    /* ltype 2 (bidirectional) is played as a forward loop, exactly like the
+       software mixer below, so it is not a reason to fall back */
     if (s->len > 0xFFFFu) { xm_hw_reason = 3; return 0; }
     /* a one-shot has no loop: its loop_start/loop+llen fields are irrelevant
        and must not force a fallback */
     if (s->llen && (s->loop > 0xFFFFu ||
                     s->loop + s->llen > 0xFFFFu)) { xm_hw_reason = 3; return 0; }
     a = (uintptr_t)s->data;
-    if ((a & 1u) || a < SDRAM_BASE ||
+    /* the source bytes may be odd: they are read byte by byte and copied to an
+       aligned 16-bit arena, so only the window matters here */
+    if (a < SDRAM_BASE ||
         a + s->len > SDRAM_BASE + SDRAM_FILE_MAX) { xm_hw_reason = 4; return 0; }
     need += (s->len * 2u + 7u) & ~7u;
   }
