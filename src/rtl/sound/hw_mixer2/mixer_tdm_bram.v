@@ -19,7 +19,8 @@
                                        MAC = s * {1'b0, gain[15:7]}, so 0x8000
                                        means the full 0x10000 scale
    3: { loop_end[15:0], loop_start[15:0] }
-   4: { len[15:0], 12'b0, flags[3:0] } flags: 0 active, 1 8-bit, 2 loop, 3 done
+   4: { len[15:0], 11'b0, flags[4:0] } flags: 0 active, 1 8-bit, 2 loop, 3 done,
+      4 ping-pong (loop reflects at both ends instead of wrapping)
    5: { ramp_len[5:0], delta_r[12:0], delta_l[12:0] } ramp_len = frames left
    6: { target_l[15:0], target_r[15:0] }  stored Q7.8, used at ramp end
    7: base[23:0]  SDRAM address of the sample in 16-bit samples (M3b-1b)
@@ -47,6 +48,15 @@
  USE_EXT_SAMPLES=0 keeps the internal RAM and the old timing for the golden/MMIO
  tests; in that mode the cs_* outputs stay inactive and cs_data/cs_valid are
  ignored.
+
+ M3c: ping-pong loops (flags[4]). Direction is the sign of step. After
+ pos_next the position is reflected while it is outside [loop_start, loop_end):
+ pos = 2*bound - pos - 1 and step = -step, at most 7 reflections per frame (the
+ same budget as the forward/reverse wrap and the golden model). The reflection
+ is computed in 34 bits (2*(65535<<16) does not fit in 32) and stored back into
+ the 33-bit pos_t. A changed step is written back to word 1 in S_WRS; that is
+ the only extra state write. The cache direction flag cs_bwd follows the
+ reflected sign automatically, because it is driven by step[31].
 */
 module mixer_tdm_bram #(
 	parameter VOICES          = 32,
@@ -102,7 +112,8 @@ module mixer_tdm_bram #(
 	                 S_FW2 = 4'd8, S_F2 = 4'd9, S_CALC = 5'd10, S_NORM = 5'd11,
 	                 S_MUL = 5'd12, S_MAC = 5'd13, S_WR = 5'd14,
 	                 S_NEXT = 5'd16, S_OUT = 5'd17, S_WRG = 5'd18, S_WRR = 5'd19,
-	                 S_WRT = 5'd20, S_WRF = 5'd21, S_FW1 = 5'd22, S_FW2B = 5'd23;
+	                 S_WRT = 5'd20, S_WRF = 5'd21, S_FW1 = 5'd22, S_FW2B = 5'd23,
+	                 S_WRS = 5'd24;
 
 	// ---- voice state BRAM ---------------------------------------------------
 	reg [31:0] state_ram [0:(1 << STATE_AW) - 1];
@@ -169,7 +180,7 @@ module mixer_tdm_bram #(
 	reg [15:0] gl, gr;
 	reg [15:0] loop_s, loop_e;
 	reg [15:0] len;
-	reg [3:0] flags;
+	reg [4:0] flags;
 	reg [EXT_AW-1:0] sbase;         /* word 7: sample address in SDRAM */
 	reg signed [12:0] ramp_dl, ramp_dr;
 	reg [5:0] ramp_len;
@@ -183,9 +194,11 @@ module mixer_tdm_bram #(
 	reg signed [32:0] pos_t;
 	reg [2:0] norm_i;
 	reg tick_d;
+	reg step_chg;                   /* a reflection flipped step: write word 1 */
 
 	reg [15:0] idx;
 	reg signed [15:0] s0, s1;
+	reg s1_hold;                    /* ping-pong top edge: s1 = s0 */
 	reg signed [17:0] s;
 	reg signed [16:0] diff;
 	reg [15:0] frac;
@@ -206,9 +219,16 @@ module mixer_tdm_bram #(
 	wire signed [32:0] loop_len_pos = $signed({1'b0, (loop_e - loop_s), 16'd0});
 	wire signed [32:0] len_pos = $signed({1'b0, len, 16'd0});
 	wire lp_ok = flags[2] && (loop_e > loop_s);
+	wire pp_ok = lp_ok && flags[4];
 	wire [16:0] idx_p1 = {1'b0, idx} + 1'b1;
 	wire signed [16:0] diff_w = s1 - s0;
 	wire signed [33:0] lerp_p = diff_w * $signed({1'b0, (frac >> 1)});
+
+	/* ping-pong reflection: 2*bound - pos - 1, in 34 bits so that
+	   2*(65535<<16) does not overflow; the result goes back into pos_t[32:0] */
+	wire signed [33:0] pos_t34 = $signed({pos_t[32], pos_t});
+	wire signed [33:0] refl_e = $signed({1'b0, loop_e, 17'd0}) - pos_t34 - 34'sd1;
+	wire signed [33:0] refl_s = $signed({1'b0, loop_s, 17'd0}) - pos_t34 - 34'sd1;
 
 	/* ---- external sample (line cache) port -------------------------------- */
 	/* pos/idx are the state of the voice during the fetch states, so the request
@@ -257,6 +277,8 @@ module mixer_tdm_bram #(
 			ramp_dl <= 0; ramp_dr <= 0; ramp_len <= 0;
 			ext_wait <= 4'd0;
 			sbase <= 0;
+			s1_hold <= 1'b0;
+			step_chg <= 1'b0;
 		end else begin
 			eng_we <= 1'b0;
 			tick_d <= tick;
@@ -312,7 +334,7 @@ module mixer_tdm_bram #(
 								len <= l;
 								if (loop_e > l) loop_e <= l;
 							end
-							flags <= state_rdata[3:0];
+							flags <= state_rdata[4:0];
 						end
 						3'd5: begin
 							ramp_dl <= state_rdata[12:0];
@@ -365,8 +387,13 @@ module mixer_tdm_bram #(
 
 				S_F1: begin
 					s0 <= smp_rdata;
+					/* ping-pong top edge: fastmix slow_frame takes s1 = s0
+					   (not loop_start) when pos+1 reaches loop_end */
+					s1_hold <= pp_ok && (idx_p1 >= loop_e);
 					if (!USE_EXT_SAMPLES) begin
-						if (lp_ok && idx_p1 >= loop_e)
+						if (pp_ok && idx_p1 >= loop_e)
+							smp_raddr <= idx[SAMPLE_AW-1:0];        /* s1 = s0 */
+						else if (lp_ok && idx_p1 >= loop_e)
 							smp_raddr <= loop_s[SAMPLE_AW-1:0];
 						else if (!lp_ok && idx_p1 >= len)
 							smp_raddr <= idx[SAMPLE_AW-1:0];    /* last sample: s1 = s0 */
@@ -388,7 +415,7 @@ module mixer_tdm_bram #(
 				end
 
 				S_F2: begin
-					s1 <= smp_rdata;
+					s1 <= s1_hold ? s0 : smp_rdata;
 					frac <= pos[15:0];
 					st <= S_CALC;
 				end
@@ -399,6 +426,7 @@ module mixer_tdm_bram #(
 					end_pending <= (!lp_ok && (pos_next >= len_pos || pos_next < 0));
 					pos_t <= pos_next;
 					norm_i <= 3'd0;
+					step_chg <= 1'b0;
 					if (!lp_ok && pos_next >= len_pos) pos_t <= len_pos;
 					if (!lp_ok && pos_next < 0) pos_t <= 33'sd0;
 
@@ -430,11 +458,25 @@ module mixer_tdm_bram #(
 				S_NORM: begin
 					/* several subtracts, so |step| > loop length stays inside the loop
 					   (up to 7x the loop length, the golden model mirrors this limit) */
-					if (lp_ok && pos_t >= loop_end_pos && norm_i != 3'd7) begin
+					if (pp_ok && pos_t >= loop_end_pos && norm_i != 3'd7) begin
+						/* ping-pong: reflect at loop_end, flip the direction */
+						pos_t <= refl_e[32:0];
+						step <= -step;
+						step_chg <= 1'b1;
+						norm_i <= norm_i + 1'b1;
+						st <= S_NORM;
+					end else if (pp_ok && pos_t < loop_start_pos && norm_i != 3'd7) begin
+						/* ping-pong: reflect at loop_start */
+						pos_t <= refl_s[32:0];
+						step <= -step;
+						step_chg <= 1'b1;
+						norm_i <= norm_i + 1'b1;
+						st <= S_NORM;
+					end else if (!pp_ok && lp_ok && pos_t >= loop_end_pos && norm_i != 3'd7) begin
 						pos_t <= pos_t - loop_len_pos;
 						norm_i <= norm_i + 1'b1;
 						st <= S_NORM;
-					end else if (lp_ok && step[31] && pos_t < loop_start_pos && norm_i != 3'd7) begin
+					end else if (!pp_ok && lp_ok && step[31] && pos_t < loop_start_pos && norm_i != 3'd7) begin
 						pos_t <= pos_t + loop_len_pos;
 						norm_i <= norm_i + 1'b1;
 						st <= S_NORM;
@@ -457,6 +499,14 @@ module mixer_tdm_bram #(
 					eng_we <= 1'b1;
 					eng_waddr <= base;
 					eng_wdata <= pos;
+					st <= step_chg ? S_WRS : S_WRG;
+				end
+
+				S_WRS: begin
+					/* a ping-pong reflection flipped the direction */
+					eng_we <= 1'b1;
+					eng_waddr <= base + 3'd1;
+					eng_wdata <= step;
 					st <= S_WRG;
 				end
 
@@ -484,7 +534,7 @@ module mixer_tdm_bram #(
 				S_WRF: begin
 					eng_we <= 1'b1;
 					eng_waddr <= base + 3'd4;
-					eng_wdata <= {len, 12'd0, flags};
+					eng_wdata <= {len, 11'd0, flags};
 					st <= S_NEXT;
 				end
 

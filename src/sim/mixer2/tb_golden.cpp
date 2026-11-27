@@ -38,7 +38,7 @@ struct G {
   int32_t step;
   uint16_t gl, gr;                 /* stored Q7.8, gain >> 1 */
   uint16_t len, ls, le;
-  int loop, active;
+  int loop, active, pp;
   uint16_t tl, tr;                 /* ramp target, stored Q7.8 */
   int16_t dl, dr;                  /* per-frame delta, stored Q7.8 */
   uint8_t rlen;                    /* frames left in the ramp */
@@ -57,8 +57,12 @@ static void golden_frame(G *g, int n, int *ol, int *or_){
     int idx  = (int)(v.pos >> 16);
     int frac = (int)(v.pos & 0xffff);
     int lp   = v.loop && (v.le > v.ls);
+    int pp   = lp && v.pp;
     int nx   = idx + 1;
-    if(lp){ if(nx >= v.le) nx = v.ls; }
+    /* ping-pong at the last forward frame: fastmix slow_frame takes s1 = s0,
+       a plain forward loop reads loop_start */
+    if(pp){ if(nx >= v.le) nx = idx; }
+    else if(lp){ if(nx >= v.le) nx = v.ls; }
     else if(nx >= v.len) nx = idx;
     int s = smp_at(idx) + (int)(((int64_t)(smp_at(nx) - smp_at(idx)) * (frac >> 1)) >> 15);
 
@@ -78,7 +82,17 @@ static void golden_frame(G *g, int n, int *ol, int *or_){
     acc_r += (int64_t)s * (int64_t)(gr8 >> 7);
 
     int64_t p = (int64_t)v.pos + v.step;
-    if(lp){
+    if(pp){
+      /* reflect at both bounds, up to 7 times, flipping the direction (step
+         sign) exactly like the RTL; 2*bound - pos - 1 in 64-bit */
+      int64_t S=(int64_t)v.ls<<16, E=(int64_t)v.le<<16;
+      int k=0;
+      while(k<7){
+        if(p>=E){ p = 2*E - p - 1; v.step = -v.step; k++; }
+        else if(p<S){ p = 2*S - p - 1; v.step = -v.step; k++; }
+        else break;
+      }
+    } else if(lp){
       int64_t S=(int64_t)v.ls<<16, E=(int64_t)v.le<<16, L=E-S;
       int k=0;
       for(; k<7 && p>=E; k++) p -= L;               /* the RTL allows 7 folds */
@@ -101,7 +115,7 @@ static G mk(uint32_t pos, int32_t step, int gl_eff, int gr_eff,
   if(le > len) le = len;
   g.pos=pos; g.step=step;
   g.gl=(uint16_t)(gl_eff>>1); g.gr=(uint16_t)(gr_eff>>1);   /* Q7.8 storage */
-  g.len=len; g.ls=ls; g.le=le; g.loop=loop; g.active=1;
+  g.len=len; g.ls=ls; g.le=le; g.loop=loop; g.active=1; g.pp=0;
   g.tl=g.gl; g.tr=g.gr; g.dl=0; g.dr=0; g.rlen=0;
   return g;
 }
@@ -124,7 +138,7 @@ static void program(int voice, const G &g){
   cfg(voice*8+1, (uint32_t)g.step);
   cfg(voice*8+2, (uint32_t)g.gl | ((uint32_t)g.gr<<16));
   cfg(voice*8+3, (uint32_t)g.ls | ((uint32_t)g.le<<16));
-  cfg(voice*8+4, ((uint32_t)g.len<<16) | (uint32_t)((g.active?1u:0u) | (g.loop?4u:0u)));
+  cfg(voice*8+4, ((uint32_t)g.len<<16) | (uint32_t)((g.active?1u:0u) | (g.loop?4u:0u) | (g.pp?16u:0u)));
   cfg(voice*8+5, ((uint32_t)(g.rlen&0x3f)<<26) |
                  ((uint32_t)((uint16_t)g.dr&0x1fff)<<13) |
                  (uint32_t)((uint16_t)g.dl&0x1fff));
@@ -241,7 +255,40 @@ int main(int argc,char**argv){
       fails += run_case(name, v, nv, 70);
     }
   }
-  printf("fails=%d frames=%u\n", fails, (unsigned)d->frames);
+  unsigned legacy_frames = (unsigned)d->frames;
+  printf("fails=%d frames=%u\n", fails, legacy_frames);
+
+  /* ---- M3c: ping-pong loops (word4 bit 4) ------------------------------- */
+  int ppfails = 0;
+  {   /* forward, fractional step, reflections at both ends; plus a ramp so
+         the extra step write shares the frame with the gain/ramp writes */
+    G v[2];
+    v[0]=mk((10u<<16)+0x3000, (3<<16)/2, 0x5000, 0x3000, 64, 8, 24, 1);
+    v[0].pp=1;
+    ramp(v[0], 0x8000, 0x1000, 10);
+    v[1]=mk(0, 1<<16, 0x2000, 0x2000, 40, 0, 0, 0);
+    ppfails += run_case("pp_fwd_frac", v, 2, 120);
+  }
+  {   /* reverse, fractional step: reflection at loop_start first */
+    G v[2];
+    v[0]=mk((20u<<16)+0x1000, -(1<<16) - (1<<14), 0x4000, 0x6000, 48, 8, 24, 1);
+    v[0].pp=1;
+    v[1]=mk((4u<<16)+0x8000, (1<<16)/2, 0x3000, 0x3000, 32, 4, 20, 1);
+    v[1].pp=1;
+    ppfails += run_case("pp_rev_frac", v, 2, 120);
+  }
+  {   /* |step| > loop length: several reflections inside one frame */
+    G v[2];
+    v[0]=mk((10u<<16), 3*(16<<16) + (1<<15), 0x6000, 0x2000, 64, 8, 24, 1);
+    v[0].pp=1;
+    v[1]=mk((14u<<16)+0x4000, -(2*(16<<16) + (1<<15)), 0x2000, 0x6000, 64, 8, 24, 1);
+    v[1].pp=1;
+    ppfails += run_case("pp_multireflect", v, 2, 80);
+  }
+  printf("pp_fails=%d pp_frames=%u total_frames=%u\n",
+         ppfails, (unsigned)d->frames - legacy_frames, (unsigned)d->frames);
+
+  fails += ppfails;
   d->final();
   return fails?1:0;
 }

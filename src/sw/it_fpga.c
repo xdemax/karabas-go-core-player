@@ -143,14 +143,15 @@ static void it_hw_build(int i, uint32_t *w)
   fm_voice_t *f = &it_pl.fm[i];
   int active = (f->flags & FM_ACTIVE) && f->data;
   uint32_t len = f->length, ls = f->loop_start, le = f->loop_end;
-  int loop, vol, pan, ramp, rl = 0;
+  int loop, pp, vol, pan, ramp, rl = 0;
   int32_t tl, tr, cur_l, cur_r, dl = 0, dr = 0;
   uint32_t tl8, tr8;
 
   if (len > 0xFFFFu) len = 0xFFFFu;
   if (le > len) le = len;
   loop = (f->flags & FM_LOOP) && le > ls;
-
+  /* ping-pong is a loop mode: the RTL reflects at both loop bounds */
+  pp = loop && (f->flags & FM_PINGPONG);
   /* fastmix gain formula, then the mixer's Q7.8 storage (gain >> 1) */
   vol = f->volume; pan = f->pan;
   if (vol < 0) vol = 0; else if (vol > 256) vol = 256;
@@ -191,7 +192,7 @@ static void it_hw_build(int i, uint32_t *w)
   w[1] = f->step;
   w[2] = ((uint32_t)(cur_r & 0xFFFF) << 16) | (uint32_t)(cur_l & 0xFFFF);
   w[3] = (le << 16) | ls;
-  w[4] = (len << 16) | (active ? 1u : 0u) | (loop ? 4u : 0u);
+  w[4] = (len << 16) | (active ? 1u : 0u) | (loop ? 4u : 0u) | (pp ? 16u : 0u);
   w[5] = ((uint32_t)(rl & 0x3F) << 26) |
          ((uint32_t)(dr & 0x1FFF) << 13) | (uint32_t)(dl & 0x1FFF);
   w[6] = (tl8 << 16) | tr8;
@@ -387,7 +388,6 @@ static int it_hw_compatible(const it_module_t *m)
     if (s->bits != 16) return 0;
     if (s->channels != 1) return 0;
     if (s->length > 0xFFFFu) return 0;
-    if (s->loop_mode == IT_LOOP_PINGPONG || s->sus_mode == IT_LOOP_PINGPONG) return 0;
     a = (uintptr_t)s->pcm;
     if ((a & 1u) || a < SDRAM_BASE) return 0;
     /* base + length must stay inside the 24-bit sample address space (the top
