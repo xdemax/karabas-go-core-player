@@ -6,6 +6,15 @@ uint16_t audio_drop(void) { return (uint16_t) (MMIO(0x78) & 0xFFFF); }
 uint16_t audio_under(void) { return (uint16_t) (MMIO(0x7c) & 0xFFFF); }
 void audio_reset_stats(void) { MMIO(0x78) = 1; }
 
+/* Reset the hardware voice mixer before any format starts: a mute alone can
+   leave its FSM in S_OUT, and the next song then cannot commit state. The
+   write is ignored when the bitstream has HW_MIXER=0. */
+void audio_hw_mixer_reset(void) {
+  MIX_CTRL = 2;                          /* bit 1: core + cache + arbiter */
+  { uint32_t t0 = R_US; while ((uint32_t) (R_US - t0) < 1000u) { } }
+  MIX_CTRL = 0;
+}
+
 static uint32_t nwritten;
 static int aud_hz = 48000;
 void audio_note_written(int n) { if (n > 0) nwritten += (uint32_t) n; }

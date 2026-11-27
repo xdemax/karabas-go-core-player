@@ -5,6 +5,7 @@
 #include "fmt.h"
 #include "analysis.h"
 #include "mixer.h"
+#include "audio.h"
 #include "fpga.h"
 #include "playlist.h"
 
@@ -129,6 +130,7 @@ void fmt_stop(void) {
   mixer_reset();
   for (unsigned i = 0; i < NENG; i++)
     if (engines[i]->stop) engines[i]->stop();
+  audio_hw_mixer_reset();                /* every format starts from a clean mixer */
 }
 
 const char *fmt_title(void) {

@@ -775,6 +775,17 @@ end else begin : g_mixer
 	wire        sd_start = d_req & d_sd & ~sd_go;
 	/* one write per access: the acknowledged cycle must not repeat it */
 	wire        mix_cs = io_mix & d_req & d_io & ~io_rpc & ~cpu_reset & ~io_ack;
+	/* MIX_CTRL bit 1: reset the whole mixer (core, cache, arbiter). A mute
+	   alone can leave the FSM in S_OUT waiting for out_ready; a new song then
+	   can neither commit state nor run the wipe scan. */
+	reg  [4:0]  mix_rst_cnt = 5'd0;
+	wire        mix_rst_we = mix_cs & d_we & (io_off[4:2] == 3'd4) & d_dat_o[1];
+	wire        mix_soft_reset = (mix_rst_cnt != 5'd0);
+	always @(posedge clk) begin
+		if (cpu_reset) mix_rst_cnt <= 5'd0;
+		else if (mix_rst_we) mix_rst_cnt <= 5'd16;
+		else if (mix_rst_cnt != 5'd0) mix_rst_cnt <= mix_rst_cnt - 1'b1;
+	end
 
 	assign cpu_req = sd_start & ~cpu_grant;
 
@@ -819,7 +830,7 @@ end else begin : g_mixer
 		.BURST(MIX_BURST), .BURST_CLOCKS(28), .CPU_MAX_STALL(256),
 		.WATCHDOG_CLOCKS(2048)
 	) mixer (
-		.clk(clk), .reset(cpu_reset | halted), .tick(aud_tick & mix_en),
+		.clk(clk), .reset(cpu_reset | halted | mix_soft_reset), .tick(aud_tick & mix_en),
 		.sel(mix_cs),
 		.we(d_we), .addr(io_off[4:2]), .wdat(d_dat_o), .rdat(mix_rdat),
 		.ld_we(mix_ld_we), .ld_voice(ld_v), .ld_slot(ld_sl),

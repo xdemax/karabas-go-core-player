@@ -52,7 +52,7 @@ static int volume_setting = 64;
 static int osd_raw = -1;
 static char mix_msg[40];
 static int log_enabled;
-static char dbg_all[48];
+static char dbg_all[64];
 
 static uint32_t mix_t0, mix_w0;
 

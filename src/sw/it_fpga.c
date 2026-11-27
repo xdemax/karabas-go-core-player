@@ -49,7 +49,7 @@ static char *dbg_u(char *q, uint32_t v)
   return q;
 }
 
-static char it_dbg[48];
+static char it_dbg[64];
 static uint32_t it_dbg_us, it_dbg_cycles, it_dbg_pcycles, it_dbg_ocycles, it_dbg_cps;
 static int it_dbg_voices, it_dbg_alloc;
 
@@ -93,6 +93,7 @@ static int it_dbg_voices, it_dbg_alloc;
 #define IT_HW_POLL   1024        /* commit-pending poll bound (one per word)  */
 
 static int      it_hw;                      /* this song runs on the mixer     */
+static uint8_t  it_hw_reason;               /* why use_hw is 0 (diagnostics)   */
 static int      it_hw_ready;                /* mixer programmed and enabled    */
 static uint32_t it_hw_shadow[IT_HW_VOICES][8];
 static uint8_t  it_hw_have[IT_HW_VOICES];   /* bit k: word k is really there   */
@@ -108,6 +109,18 @@ static uint32_t it_hw_frac16;               /* Q16 remainder of a tick length  *
 static uint32_t it_hw_frames;               /* frames of the tick being played */
 static int      it_hw_tick_open;
 static uint16_t it_hw_commits;              /* words committed in the last tick */
+
+/* Let the engine finish the frame it is in. Clearing MIX_CTRL while the core
+   sits in S_OUT removes out_ready and the core would wait there forever: the
+   next song could neither commit state nor run the wipe scan. */
+static int it_hw_wait_idle(void)
+{
+  /* the FIFO holds 8192 frames (~170 ms at 48 kHz): if S_OUT waits for room,
+     the engine can stay busy longer than a few milliseconds */
+  for (int i = 0; i < 2000000; i++)
+    if (!(MIX_STATUS & 1u)) return 1;
+  return 0;
+}
 
 static void it_hw_wait_clear(void)
 {
@@ -240,12 +253,24 @@ static void it_hw_commit_voice(int i, const uint32_t *w)
 static void it_hw_commit(void)
 {
   uint32_t w[8];
-  it_hw_commits = 0;
-  for (int i = 0; i < IT_HW_VOICES; i++) {
-    it_hw_build(i, w);
-    it_hw_commit_voice(i, w);
-    it_hw_act[i] = (uint8_t)(w[4] & 1u);
+  int total = 0, pass;
+  for (pass = 0; pass < 2; pass++) {
+    it_hw_commits = 0;
+    for (int i = 0; i < IT_HW_VOICES; i++) {
+      it_hw_build(i, w);
+      it_hw_commit_voice(i, w);
+      it_hw_act[i] = (uint8_t)(w[4] & 1u);
+    }
+    total += it_hw_commits;
+    /* the mixer's commit slot can lose a word when a new commit arrives while
+       the previous one is pending. A lost word leaves a voice half-programmed
+       (silent), and its shadow says it is there, so it is never resent. Clear
+       the sticky bit and re-commit every word once. */
+    if (!(MIX_STATUS & 8u)) break;
+    MIX_ENGINE = 1;
+    for (int i = 0; i < IT_HW_VOICES; i++) it_hw_have[i] = 0;
   }
+  it_hw_commits = (uint16_t)(total > 0xFFFF ? 0xFFFF : total);
 }
 
 /* one tracker tick: close the previous one, run the sequencer, commit, schedule */
@@ -333,6 +358,14 @@ static int it_hw_probe(void)
 static void it_hw_setup(void)
 {
   int v;
+  /* MIX_CTRL bit 1: reset the core, cache and arbiter before a new song. A
+     mute alone does not reset an FSM stuck in S_OUT (no out_ready), and the
+     next song could neither commit state nor run the wipe scan. */
+  MIX_CTRL = 2;
+  {
+    uint32_t t0 = R_US;
+    while ((uint32_t) (R_US - t0) < 1000u) { }   /* the reset pulse is 16 clocks */
+  }
   MIX_CTRL = 0;
   it_hw_wait_clear();
   MIX_ENGINE = 1;                        /* clear frames/dropped/sticky bits   */
@@ -344,7 +377,8 @@ static void it_hw_setup(void)
     it_hw_gen[v] = 0;
     it_hw_gl[v] = it_hw_gr[v] = 0;
     for (int k = 0; k < 8; k++) it_hw_shadow[v][k] = 0;
-    it_hw_commit_word(v, 4, 0);          /* the RTL scan does this too        */
+    /* no word 4 commit here: MIX_CTRL 0 armed the RTL scan, which already
+       wipes every active bit; 32 extra commits only made the slot collide */
   }
   it_hw_ready = 1;
   MIX_CTRL = 1;
@@ -356,7 +390,7 @@ static void it_hw_stop(void)
 {
   if (!it_hw_ready) return;
   it_hw_ready = 0;
-  MIX_CTRL = 0;                          /* mute + the RTL clears the table    */
+  MIX_CTRL = 0;                          /* mute; the next setup resets the core */
   R_IRQ_CTRL = 0;
   R_IRQ_STAT = 1;
 }
@@ -415,22 +449,25 @@ static int it_hw_expand8(it_module_t *m, it_arena_t *pcm)
   return 1;
 }
 
-/* is the whole module playable by the FPGA mixer? (all-or-nothing fallback) */
+/* is the whole module playable by the FPGA mixer? (all-or-nothing fallback)
+   the reason code is shown in the debug line: 1 bits, 2 channels, 3 length,
+   4 address, 5 boundary */
 static int it_hw_compatible(const it_module_t *m)
 {
   int i;
+  it_hw_reason = 0;
   for (i = 0; i < m->smpnum; i++) {
     const it_sample_t *s = &m->smp[i];
     uintptr_t a;
     if (!s->pcm || !s->length) continue;
-    if (s->bits != 16) return 0;
-    if (s->channels != 1) return 0;
-    if (s->length > 0xFFFFu) return 0;
+    if (s->bits != 16) { it_hw_reason = 1; return 0; }
+    if (s->channels != 1) { it_hw_reason = 2; return 0; }
+    if (s->length > 0xFFFFu) { it_hw_reason = 3; return 0; }
     a = (uintptr_t)s->pcm;
-    if ((a & 1u) || a < SDRAM_BASE) return 0;
+    if ((a & 1u) || a < SDRAM_BASE) { it_hw_reason = 4; return 0; }
     /* base + length must stay inside the 24-bit sample address space (the top
        boundary is reserved: base+len would wrap to 0, i.e. "no limit") */
-    if (a + (uintptr_t)s->length * 2u >= SDRAM_BASE + SDRAM_FILE_MAX) return 0;
+    if (a + (uintptr_t)s->length * 2u >= SDRAM_BASE + SDRAM_FILE_MAX) { it_hw_reason = 5; return 0; }
   }
   return 1;
 }
@@ -469,6 +506,8 @@ static void it_hw_pause(int on)
 {
   if (!it_hw || !it_hw_ready) return;
   if (on) {
+    MIX_CTRL = 1;
+    it_hw_wait_idle();
     MIX_CTRL = 0;
   } else {
     int v, k;
@@ -594,7 +633,8 @@ int it_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress
   it_player_cfg_default(&cfg);
 #if IT_HW_MIX
   it_hw_expand8(&it_mod, &pcm);         /* no-op unless an 8-bit sample exists */
-  int use_hw = it_hw_compatible(&it_mod) && it_hw_probe();
+  int use_hw = it_hw_compatible(&it_mod);
+  if (use_hw && !it_hw_probe()) { it_hw_reason = 6; use_hw = 0; }
 #else
   int use_hw = 0;
 #endif
@@ -759,6 +799,10 @@ void it_fpga_service(void) {
       it_dbg_alloc = it_pl.nv_hi;
       {
         char *q = it_dbg;
+#if IT_HW_MIX
+        *q++ = it_hw ? 'H' : 'S';
+        *q++ = ' ';
+#endif
         q = dbg_u(q, (uint32_t) it_dbg_voices);
         *q++ = '/';
         q = dbg_u(q, (uint32_t) it_dbg_alloc);
@@ -773,6 +817,8 @@ void it_fpga_service(void) {
           *q++ = ' '; *q++ = 'h'; q = dbg_u(q, it_hw_commits);
           *q++ = ' '; *q++ = 'd'; q = dbg_u(q, (st >> 8) & 0xFFFFu);
           if (st & 0x78u) { *q++ = ' '; *q++ = 't'; q = dbg_u(q, (st >> 3) & 0xFu); }
+        } else if (it_hw_reason) {
+          *q++ = ' '; *q++ = 'r'; q = dbg_u(q, it_hw_reason);
         }
 #endif
         *q = 0;

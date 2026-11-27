@@ -14,3 +14,4 @@ int audio_rate(void);                     // the measured drain rate (48000 if t
 uint16_t audio_drop(void);                // writes attempted while the FIFO was full
 uint16_t audio_under(void);               // audio ticks with an empty FIFO
 void audio_reset_stats(void);
+void audio_hw_mixer_reset(void);          // soft-reset the TDM mixer (0xF0 bit 1)
