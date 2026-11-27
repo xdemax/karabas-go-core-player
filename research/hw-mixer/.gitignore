@@ -1,0 +1,6 @@
+/obj_dir/
+/tools/it_hw_compare
+/tools/it_hw_compare_debug
+/tools/same_state
+*.wav
+*.o

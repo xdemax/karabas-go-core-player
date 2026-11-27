@@ -1,0 +1,15 @@
+same_state, 10 s, 48 kHz, out_gain=112, volume 64/64
+4.09K.it              frames=479040 corr=1.000000 rms_sw=2924.9 rms_hw=2924.9 diff=2.8
+Leo_eml.it            frames=479999 corr=0.999995 rms_sw=1166.9 rms_hw=1167.6 diff=3.9
+SingDifferent.IT      frames=479062 corr=0.999986 rms_sw=474.6  rms_hw=474.6  diff=2.5
+chip_summer_2048.it   frames=479136 corr=0.999931 rms_sw=442.8  rms_hw=445.7  diff=5.9
+GRD_TanDan.it         frames=479354 corr=0.998114 rms_sw=89.6   rms_hw=90.3   diff=5.6
+
+it_hw_compare, 20 s, chip_summer_2048.it (full driver + C model)
+frames=959136 corr=0.99979 diff_rms=11.4 rms_sw=441.2 rms_hw=441.6
+
+Voice capacity (Verilator, USE_EXT_SAMPLES=0)
+32 slots:  8/16/32 active = 538/690/994 cycles
+64 slots:  32/64 active    = 1378/1986
+128 slots: 32/64/128       = 2146/2754/3970
+budget 1562.5 cycles/frame at 75 MHz / 48 kHz
