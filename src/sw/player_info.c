@@ -107,6 +107,8 @@ void info_note(int ch, int note, int ins, int vol)
   notes[note_wr].note = (uint8_t)note;
   notes[note_wr].ins = (uint8_t)ins;
   notes[note_wr].vol = (uint8_t)vol;
+  notes[note_wr].cmd = 0;
+  notes[note_wr].par = 0;
   notes[note_wr].ms = info_now_ms();
   note_wr = (note_wr + 1) % INFO_NOTE_RING;
   if (note_n < INFO_NOTE_RING) note_n++;

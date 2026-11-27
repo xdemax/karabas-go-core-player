@@ -438,7 +438,7 @@ generate for (gs = 0; gs < 16; gs = gs + 1) begin : g_sdr
     assign SDR_DQ[gs] = sdr_dq_oe_n[gs] ? 1'bz : sdr_dq_o[gs];
 end endgenerate
 
-menu_soc soc (
+menu_soc #(.HW_MIXER(1)) soc (
     .clk(clk_cpu), .reset(reset_cpu),
     .ld_kind(ld_kind), .ld_start(ld_start), .ld_size(ld_size), .ld_ext(ld_ext[31:0]),
     .ld_active(ld_active), .ld_end(ld_end), .ld_addr(ld_addr), .ld_data(ld_data),

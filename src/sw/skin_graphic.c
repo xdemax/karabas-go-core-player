@@ -53,7 +53,7 @@ static uint8_t c_bg, c_panel, c_head, c_sel, c_accent, c_line, c_vu, c_hot, c_sp
 static ramp_t r_text, r_dim, r_accent, r_ptext, r_pdim, r_paccent, r_pyellow, r_pgreen;
 
 static int last_sel = -1, last_top = -1, last_now = -1, last_paused = -1, last_font_step = -1;
-static int load_x = -1, load_phase;
+static int load_x = -1;
 static char last_path[FS_PATH_MAX];
 static int marq_off, marq_dir = 1;
 static uint32_t marq_t;
@@ -62,7 +62,7 @@ static int disp_ch[32], disp_bands[SP_BARS];
 static int peak_bands[SP_BARS], cap_lo[SP_BARS], cap_hi[SP_BARS], peak_hold[SP_BARS];
 static int spec_off;
 static int chan_off;
-static uint32_t last_elapsed = 0xFFFFFFFFu;
+static uint32_t last_elapsed = 0xFFFFFFFFu, last_total = 0xFFFFFFFFu;
 static char last_title[40], last_format[8], last_status[32], last_mix[40], last_meta[48], last_warn[48];
 
 static void col_init(void) {
@@ -274,9 +274,8 @@ static void draw_player_static(const player_view_t *v) {
   chan_off = 0;
   last_prog = -1;
   load_x = -1;
-  load_phase = 0;
   disp_vu_l = disp_vu_r = 0;
-  last_elapsed = 0xFFFFFFFFu;
+  last_elapsed = last_total = 0xFFFFFFFFu;
   last_paused = -1;
 
   if (!v->now) {
@@ -392,28 +391,49 @@ static void update_info(const player_view_t *v) {
   gfx_text_left(&f20, PX, 536, b, w[0] ? r_pyellow : r_pdim);
 }
 
+static int load_msg, load_dots;
+static uint32_t load_msg_us;
+
 static void update_progress(const player_view_t *v) {
-  if (v->loading && v->total_pos && v->cur >= v->total_pos) {
-    /* Bytes are in (100%) but the module is still being parsed: a percentage bar
-     * would sit full, so run an indeterminate segment instead. */
-    int seg = PW / 4, span = PW - seg;
-    if (span < 1) span = 1;
-    load_phase += 6;
-    int t = load_phase % (2 * span);
-    int x = t < span ? t : 2 * span - t;
-    if (load_x >= 0) gfx_fill(PX + load_x, 114, seg, 6, c_bg);
-    gfx_fill(PX + x, 114, seg, 6, c_accent);
-    load_x = x;
+  /* Loading has two text phases; the usual playback bar appears only after the
+     module is ready. No fake bars while the file is copied or parsed. */
+  if (v->loading) {
+    int msg = (v->total_pos && v->cur >= v->total_pos) ? 2 : 1;  /* 1 loading, 2 processing */
+    uint32_t now = R_US;
+    int dots = (int) (((now - load_msg_us) / 300000u) & 3u);
+    if (msg != load_msg || dots != load_dots) {
+      char b[24], *q = b;
+      const char *s = msg == 2 ? "processing" : "loading";
+      while (*s) *q++ = *s++;
+      for (int i = 0; i < dots; i++) *q++ = '.';
+      *q = 0;
+      if (msg != load_msg) load_msg_us = now;
+      load_msg = msg;
+      load_dots = dots;
+      gfx_fill(PX, 110, PW, 18, c_panel);
+      gfx_text_center(&f20, PX + PW / 2, 119, b, msg == 2 ? r_paccent : r_pdim);
+    }
+    if (load_x >= 0) { gfx_fill(PX + load_x, 114, PW / 4, 6, c_panel); load_x = -1; }
     last_prog = -1;
     return;
   }
-  if (load_x >= 0) { gfx_fill(PX + load_x, 114, PW / 4, 6, c_bg); load_x = -1; }
+  if (load_msg) {
+    gfx_fill(PX, 110, PW, 18, c_panel);
+    gfx_fill(PX, 114, PW, 6, c_bg);
+    load_msg = 0;
+    last_prog = -1;
+  }
+  if (load_x >= 0) { gfx_fill(PX + load_x, 114, PW / 4, 6, c_panel); load_x = -1; }
   int nw = (v->has_pos && v->total_pos) ? (int) ((uint64_t) PW * v->cur / v->total_pos) : 0;
   if (nw < 0) nw = 0;
   if (nw > PW) nw = PW;
   int old = last_prog < 0 ? 0 : last_prog;
-  if (nw > old) gfx_fill(PX + old, 114, nw - old, 6, c_accent);
-  else if (nw < old) gfx_fill(PX + nw, 114, old - nw, 6, c_bg);
+  if (nw != old || last_prog < 0) {
+    /* redraw the whole base: a partial clear left the panel colour to the right
+       of the old fill, so a backward seek looked like the black bar shrank */
+    gfx_fill(PX, 114, PW, 6, c_bg);
+    if (nw > 0) gfx_fill(PX, 114, nw, 6, c_accent);
+  }
   last_prog = nw;
 }
 
@@ -521,47 +541,78 @@ static void update_tracker(const player_view_t *v) {
   static const char *nm[12] = { "C-", "C#", "D-", "D#", "E-", "F-",
                                 "F#", "G-", "G#", "A-", "A#", "B-" };
   info_note_t ev[INFO_NOTE_RING];
+  info_note_t rows[12][4];
+  uint32_t rms[12];
+  int has[12][4];
+  int nr = 0;
   int n = v->channels;
   if (n < 1) n = 1;
   if (n > 4) n = 4;
 
-  gfx_fill(SP_X - 4, SP_BASE - SP_H - 2, SP_W + 8, SP_H + 4, c_panel);
-  for (int g = 1; g <= 3; g++)
-    gfx_fill(SP_X, SP_BASE - SP_H * g / 4, SP_W, 1, c_grid);
-  for (int c = 1; c < n; c++)
-    gfx_fill(SP_X + c * SP_W / n, SP_BASE - SP_H, 1, SP_H, c_grid);
-  gfx_fill(SP_X, SP_BASE + 1, SP_W, 1, c_line);
-
   int cnt = info_notes(ev, INFO_NOTE_RING);
-  uint32_t now = info_now_ms();
-  int cw = SP_W / n;
   for (int i = 0; i < cnt; i++) {
-    uint32_t age = now - ev[i].ms;
-    if (age > 4000u) continue;
+    if (nr == 0 || ev[i].ms - rms[nr - 1] > 20u) {
+      if (nr == 12) {
+        for (int r = 1; r < 12; r++) {
+          memcpy(rows[r - 1], rows[r], sizeof rows[0]);
+          memcpy(has[r - 1], has[r], sizeof has[0]);
+          rms[r - 1] = rms[r];
+        }
+        nr = 11;
+      }
+      memset(rows[nr], 0, sizeof rows[nr]);
+      memset(has[nr], 0, sizeof has[nr]);
+      rms[nr] = ev[i].ms;
+      nr++;
+    }
     int ch = ev[i].ch;
-    if (ch < 0 || ch >= n) continue;
-    int y = SP_BASE - SP_H + (int)(age * (uint32_t)SP_H / 4000u);
-    int h = 10;
-    if (y + h > SP_BASE) h = SP_BASE - y;
-    if (h < 3) continue;
-    int x = SP_X + ch * cw;
-    int col = (ch == 0) ? c_vu : (ch == 1) ? c_yellow : (ch == 2) ? c_red : c_line;
-    gfx_fill(x + 2, y, cw - 4, h, col);
-    if (cw >= 18 && h >= 8) {
-      char b[8];
-      int note = ev[i].note;
+    if (ch >= 0 && ch < n) {
+      rows[nr - 1][ch] = ev[i];
+      has[nr - 1][ch] = 1;
+    }
+  }
+
+  gfx_fill(SP_X - 4, SP_BASE - SP_H - 2, SP_W + 8, SP_H + 4, c_panel);
+  if (!nr) {
+    gfx_text_center(&f20, SP_X + SP_W / 2, SP_BASE - SP_H / 2, "no notes", r_pdim);
+    return;
+  }
+
+  int cw = SP_W / n;
+  int line = 13;
+  for (int r = 0; r < nr; r++) {
+    int y = SP_BASE - (nr - r) * line + line / 2;
+    if (y < SP_BASE - SP_H + line / 2) continue;
+    for (int ch = 0; ch < n; ch++) {
+      char b[12];
+      int k = 0;
+      if (!has[r][ch]) continue;
+      int note = rows[r][ch].note;
       int oct = note / 12 - 1;
-      int r = note % 12;
       if (oct < 0) oct = 0;
-      b[0] = nm[r][0]; b[1] = nm[r][1];
-      b[2] = (char)('0' + (oct % 10)); b[3] = 0;
-      gfx_text_left(&f20, x + 3, y + 1, b, c_panel);
+      int q = note % 12;
+      b[k++] = nm[q][0]; b[k++] = nm[q][1];
+      b[k++] = (char) ('0' + (oct % 10));
+      b[k++] = ' ';
+      unsigned ins = rows[r][ch].ins;
+      b[k++] = "0123456789ABCDEF"[(ins >> 4) & 15];
+      b[k++] = "0123456789ABCDEF"[ins & 15];
+      if (rows[r][ch].cmd || rows[r][ch].par) {
+        static const char hx[] = "0123456789ABCDEF";
+        b[k++] = ' ';
+        b[k++] = hx[(rows[r][ch].cmd >> 4) & 15];
+        b[k++] = hx[rows[r][ch].cmd & 15];
+        b[k++] = hx[(rows[r][ch].par >> 4) & 15];
+        b[k++] = hx[rows[r][ch].par & 15];
+      }
+      b[k] = 0;
+      gfx_text_left(&f20, SP_X + ch * cw + 2, y, b, r_text);
     }
   }
 }
 
 static void update_spectrum(const player_view_t *v) {
-  if (v->spectrum_style == 3) {         /* the 4th analyzer mode: tracker notes */
+  if (v->spectrum_style == 3 && v->channels <= 4) {   /* 4th mode: 1..4 channels */
     update_tracker(v);
     return;
   }
@@ -783,10 +834,11 @@ static void update_player_dynamic(const player_view_t *v, int force) {
   update_spectrum(v);
   const char *wnow = v->warning ? v->warning : "";
   int warn_changed = strcmp(wnow, last_warn) != 0;
-  if (force || v->elapsed != last_elapsed || warn_changed) {
+  if (force || v->elapsed != last_elapsed || v->total != last_total || warn_changed) {
     update_time(v);
     update_info(v);
     last_elapsed = v->elapsed;
+    last_total = v->total;
   } else if (v->paused != last_paused) {
     update_info(v);
   }

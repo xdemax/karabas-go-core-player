@@ -121,6 +121,8 @@ static void view_fill(int audio) {
   }
 
   view_ch = fi.channels;
+  if (view_ch > 4 && spec_style == 3) spec_style = 0;
+  V.spectrum_style = spec_style;
   V.channels = fi.channels;
   V.samples = fi.samples;
   V.order = fi.order;
@@ -334,10 +336,13 @@ static void key(key_ev_t *e) {
     case K_HOME: br.sel = 0; nav = 1; break;
     case K_END: br.sel = br.nent ? br.nent - 1 : 0; nav = 1; break;
     case K_A: {
-      spec_style = (spec_style + 1) % 4;
-      static const char *nm[4] = { "analyzer: LED", "analyzer: solid", "analyzer: mirror",
-                                   "analyzer: tracker notes" };
-      status(nm[spec_style]);
+      {
+        int modes = (view_ch > 4) ? 3 : 4;
+        spec_style = (spec_style + 1) % modes;
+        static const char *nm[4] = { "analyzer: LED", "analyzer: solid", "analyzer: mirror",
+                                     "analyzer: tracker notes" };
+        status(nm[spec_style]);
+      }
       draw_view();
       return;
     }

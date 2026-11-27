@@ -29,7 +29,7 @@ void info_mem_get(uint32_t *file_addr, uint32_t *file_size,
 /* note events for the tracker view */
 #define INFO_NOTE_RING 64
 typedef struct {
-  uint8_t  ch, note, ins, vol;
+  uint8_t  ch, note, ins, vol, cmd, par;
   uint32_t ms;
 } info_note_t;
 void info_note(int ch, int note, int ins, int vol);
