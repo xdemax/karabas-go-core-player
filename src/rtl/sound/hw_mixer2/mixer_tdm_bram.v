@@ -160,6 +160,7 @@ module mixer_tdm_bram #(
 
 
 
+
 	always @(posedge clk) begin
 		if (reset) begin
 			st <= S_IDLE;
@@ -291,6 +292,16 @@ module mixer_tdm_bram #(
 					if (!lp_ok && pos_next < 0) pos_t <= 33'sd0;
 
 					/* fastmix order: gain += delta before the MAC of this frame */
+					if (ramp_len != 6'd0) begin
+						gl_use <= gl_add[15:0];
+						gr_use <= gr_add[15:0];
+						gl <= (ramp_len == 6'd1) ? tl : gl_add[15:0];
+						gr <= (ramp_len == 6'd1) ? tr : gr_add[15:0];
+						ramp_len <= ramp_len - 1'b1;
+					end else begin
+						gl_use <= gl;
+						gr_use <= gr;
+					end
 
 					st <= S_MUL;
 				end
