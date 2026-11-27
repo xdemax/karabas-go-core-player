@@ -73,5 +73,6 @@ void fpga_audio(fmt_audio_t *o);
 int fpga_get_volume(void);
 int fpga_set_volume(int v);
 int fpga_pause(int on);
+int fpga_seek(int32_t delta_s);
 
 extern const play_engine_t fpga_engine;

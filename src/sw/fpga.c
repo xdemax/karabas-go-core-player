@@ -131,6 +131,11 @@ int fpga_set_volume(int v) {
   return v;
 }
 
+int fpga_seek(int32_t delta_s) {
+  if (it_fpga_active()) return it_fpga_seek(delta_s);
+  return -1;
+}
+
 int fpga_pause(int on) {
   if (fpga_xm_active()) return fpga_xm_pause(on);
   if (fpga_mod_active()) return fpga_mod_pause(on);
@@ -156,4 +161,5 @@ const char *fpga_warning(void) {
 
 const play_engine_t fpga_engine = { "FPGA", e_init, e_stop, e_ver, e_err, fpga_service, fpga_active,
                                     fpga_title, fpga_position, fpga_info, fpga_audio,
-                                    fpga_get_volume, fpga_set_volume, fpga_pause, fpga_warning };
+                                    fpga_get_volume, fpga_set_volume, fpga_pause, fpga_warning,
+                                    fpga_seek };

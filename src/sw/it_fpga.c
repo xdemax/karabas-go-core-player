@@ -7,7 +7,7 @@
 #include "mmio.h"
 #include "audio.h"
 #include "mixer.h"
-#include "analysis.h"
+#include "player_info.h"
 #include "src.h"
 #include "resample.h"
 
@@ -27,12 +27,10 @@ static int it_volume = 64;
 static char it_err[48];
 static int16_t it_out[IT_OUT_CHUNK * 2];
 static uint32_t it_mixrate;
-static uint32_t it_total_ms;      /* real song length, computed once at load */
-static uint32_t it_elapsed_ms;    /* wall-clock playback time, for the progress bar */
 static uint32_t it_elapsed_rem;
+static it_player_cfg_t it_cfg;
+static uint16_t it_note_gen[FMT_CHANNELS];
 static rs_t rs;
-static int32_t it_last_l, it_last_r, it_peak_l, it_peak_r;
-static uint8_t it_vu[FMT_CHANNELS];
 static int16_t it_rb[IT_RING_SIZE * 2];  /* ring buffer of 48 kHz output frames */
 static int it_rb_wr;                      /* write position in ring buffer */
 static int it_rb_n;                       /* number of frames in ring buffer */
@@ -495,11 +493,9 @@ static void it_hw_service(void)
       if (x->out_vol > iv) iv = x->out_vol;
     }
     if (iv > 256) iv = 256;
-    it_last_l = it_last_r = iv << 7;
-    if (it_last_l > it_peak_l) it_peak_l = it_last_l;
-    if (it_last_r > it_peak_r) it_peak_r = it_last_r;
+    info_level(iv << 7, iv << 7);
   }
-  it_elapsed_ms = it_hw_elapsed_us / 1000u;
+  info_track_ms(it_hw_elapsed_us / 1000u, info_total_ms());
 }
 
 static void it_hw_pause(int on)
@@ -548,8 +544,8 @@ static void it_release(void) {
   it_active = it_ended = it_paused = 0;
   it_file = 0;
   it_file_size = it_file_used = 0;
-  memset(it_vu, 0, sizeof(it_vu));
-  it_last_l = it_last_r = it_peak_l = it_peak_r = 0;
+  info_audio_reset();
+  memset(it_note_gen, 0, sizeof(it_note_gen));
   memset(&rs, 0, sizeof(rs));
   it_rb_wr = 0;
   it_rb_n = 0;
@@ -626,6 +622,8 @@ int it_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress
   it_diag_t diag;
   int rc = it_load(buf, size, &meta, &pcm, IT_LOAD_NOZEROCOPY, &diag, &it_mod);
   if (rc != IT_OK) { it_error(it_err_str(rc)); return -1; }
+  info_mem((uint32_t) (uintptr_t) buf, size,
+           (uint32_t) (uintptr_t) pcm_base, (uint32_t) pcm.used);
 
   #define IT_CH_LIMIT 64
 
@@ -647,10 +645,10 @@ int it_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress
   // Calibrated against libopenmpt (openmpt123) on En-trance.it: RMS within 10 % of the
   // reference and no clipping. 256 was 2.6x too hot and clipped (audible distortion).
   cfg.out_gain = 112;
-  it_player_init(&it_pl, &it_mod, &cfg);
-  it_total_ms = it_probe_duration(&it_pl, it_mixrate);
-  it_player_init(&it_pl, &it_mod, &cfg);   /* undo the probe */
-  it_elapsed_ms = 0;
+  it_cfg = cfg;
+  it_player_init(&it_pl, &it_mod, &it_cfg);
+  info_track_ms(0, it_probe_duration(&it_pl, it_mixrate));
+  it_player_init(&it_pl, &it_mod, &it_cfg);   /* undo the probe */
   it_elapsed_rem = 0;
 #if IT_HW_MIX
   it_hw = use_hw;
@@ -678,6 +676,61 @@ int it_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress
   it_ended = 0;
   it_paused = 0;
   it_error("");
+  return 0;
+}
+
+int it_fpga_seek(int32_t delta_s) {
+  if (!it_active) return -1;
+  uint32_t total = info_total_ms();
+  int64_t target = (int64_t)info_elapsed_ms() + (int64_t)delta_s * 1000;
+  if (target < 0) target = 0;
+  if (total && target > (int64_t)total) target = total;
+  uint32_t rate = it_mixrate ? it_mixrate : 48000u;
+  uint64_t tframes = (uint64_t)target * rate / 1000u;
+
+  /* Re-run the sequencer and the voice positions to the target tick. Positions
+     must advance exactly as the mixer would, or the seek lands on a stale pos. */
+  it_player_init(&it_pl, &it_mod, &it_cfg);
+  uint32_t frac16 = 0, frames = 1;
+  uint64_t played = 0;
+  int open = 0;
+  while (played < tframes && !it_pl.finished) {
+    if (open) {
+      for (int i = 0; i < it_pl.nv_hi; i++)
+        if (it_pl.fm[i].flags & FM_ACTIVE) fm_voice_advance(&it_pl.fm[i], (int)frames);
+    }
+    it_player_tick(&it_pl);
+    frac16 += it_pl.tick_len_q16;
+    frames = frac16 >> 16; frac16 &= 0xFFFFu;
+    if (frames < 1) frames = 1;
+    played += frames;
+    open = 1;
+  }
+  uint32_t elapsed = (uint32_t)((uint64_t)played * 1000u / rate);
+#if IT_HW_MIX
+  if (it_hw) {
+    it_hw_setup();
+    it_hw_frames = frames;
+    it_hw_tick_open = 1;
+    for (int i = 0; i < IT_HW_VOICES; i++) it_hw_seek[i] = 1;
+    it_hw_commit();
+    it_hw_elapsed_us = elapsed * 1000u;
+    it_hw_last_us = R_US;
+    it_hw_next_us = R_US;
+    it_hw_frac_us = 0;
+    it_hw_frac16 = 0;
+    if (it_paused) it_hw_pause(1);
+  } else
+#endif
+  {
+    it_rb_n = 0;
+    it_rb_wr = 0;
+    it_elapsed_rem = 0;
+    rs_init(&rs, rate);
+  }
+  info_track_ms(elapsed, total);
+  it_ended = 0;
+  it_active = 1;
   return 0;
 }
 
@@ -728,13 +781,6 @@ void it_fpga_service(void) {
       if (nout >= 1) {
         int32_t ol = out_tmp[0][0];
         int32_t or = out_tmp[0][1];
-        int32_t al = ol < 0 ? -ol : ol;
-        int32_t ar = or < 0 ? -or : or;
-        if (al > it_peak_l) it_peak_l = al;
-        if (ar > it_peak_r) it_peak_r = ar;
-        it_last_l = ol;
-        it_last_r = or;
-
         /* Store first output frame in ring buffer */
         if (it_rb_n < IT_RING_SIZE) {
           int idx = (it_rb_wr * 2) % (IT_RING_SIZE * 2);
@@ -748,13 +794,6 @@ void it_fpga_service(void) {
       if (nout >= 2) {
         int32_t ol = out_tmp[1][0];
         int32_t or = out_tmp[1][1];
-        int32_t al = ol < 0 ? -ol : ol;
-        int32_t ar = or < 0 ? -or : or;
-        if (al > it_peak_l) it_peak_l = al;
-        if (ar > it_peak_r) it_peak_r = ar;
-        it_last_l = ol;
-        it_last_r = or;
-
         /* Store second output frame in ring buffer */
         if (it_rb_n < IT_RING_SIZE) {
           int idx = (it_rb_wr * 2) % (IT_RING_SIZE * 2);
@@ -777,7 +816,7 @@ void it_fpga_service(void) {
     /* Update elapsed time based on frames fed to resampler (at mixrate) */
     {
       uint32_t rem = it_elapsed_rem + (uint32_t) ((uint64_t) frames_fed_to_rs * 1000u);
-      it_elapsed_ms += rem / (it_mixrate ? it_mixrate : 48000u);
+      info_track_ms(info_elapsed_ms() + rem / (it_mixrate ? it_mixrate : 48000u), info_total_ms());
       it_elapsed_rem = rem % (it_mixrate ? it_mixrate : 48000u);
     }
   }
@@ -828,8 +867,8 @@ void it_fpga_service(void) {
     }
   }
 #endif
-  if (!it_pl.finished && it_total_ms && it_elapsed_ms > it_total_ms
-      && it_elapsed_ms - it_total_ms > 1500u) {   /* no overflow on a long total */
+  if (!it_pl.finished && info_total_ms() && info_elapsed_ms() > info_total_ms()
+      && info_elapsed_ms() - info_total_ms() > 1500u) {   /* no overflow on a long total */
     it_active = 0;
     it_ended = 1;
   }
@@ -841,14 +880,20 @@ void it_fpga_service(void) {
   /* the song is over: mute the FPGA mixer (and let its scan wipe the table) */
   if (!it_active && it_hw) it_hw_stop();
 #endif
-  for (int c = 0; c < FMT_CHANNELS; c++) it_vu[c] = 0;
+  for (int i = 0; i < it_pl.nv_hi; i++) {
+    const it_voice_t *x = &it_pl.vox[i];
+    if (x->host >= FMT_CHANNELS) continue;
+    if (x->state == IT_VS_FREE) continue;
+    if (x->gen != it_note_gen[x->host]) {
+      it_note_gen[x->host] = x->gen;
+      info_note(x->host, x->note, x->inst, x->out_vol);
+    }
+  }
+  info_channel_reset();
   for (int i = 0; i < it_pl.nv_hi; i++) {
     const it_voice_t *x = &it_pl.vox[i];
     if (x->state == IT_VS_FREE || x->state == IT_VS_DYING || x->out_vol <= 0) continue;
-    if (x->host < FMT_CHANNELS) {
-      int val = x->out_vol > 255 ? 255 : x->out_vol;
-      if (val > it_vu[x->host]) it_vu[x->host] = (uint8_t)val;
-    }
+    info_channel(x->host, x->out_vol);
   }
 }
 
@@ -869,12 +914,12 @@ int it_fpga_position(uint32_t *cur, uint32_t *total) {
   if (!it_active) return 0;
   /* Both in seconds: the bar and the remaining time are then monotonic even when the
    * song jumps between orders. */
-  uint32_t c = it_elapsed_ms / 1000u, t = it_total_ms / 1000u;
+  uint32_t c = info_pos_cur(), t = info_pos_total();
   if (!t) t = 1;
   if (c > t) c = t;
   *cur = c;
   *total = t;
-  return 1;
+  return 2;                                  /* both are seconds */
 }
 
 void it_fpga_info(fmt_info_t *o) {
@@ -891,13 +936,7 @@ void it_fpga_info(fmt_info_t *o) {
 }
 
 void it_fpga_audio(fmt_audio_t *o) {
-  o->level_l = it_last_l;
-  o->level_r = it_last_r;
-  o->peak_l = it_peak_l;
-  o->peak_r = it_peak_r;
-  memcpy(o->vu, it_vu, sizeof(o->vu));
-  it_peak_l = it_peak_r = 0;
-  analysis_bands(o->bands, FMT_BANDS);   // IT never asked for the bands: the spectrum stayed flat
+  info_audio_get(o);
   o->volume = it_volume;
   o->paused = it_paused;
 }

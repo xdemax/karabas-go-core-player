@@ -4,6 +4,7 @@
 #include <string.h>
 #include "stm_fpga.h"
 #include "mixer.h"
+#include "player_info.h"
 #include "audio.h"
 #include "analysis.h"
 #include "mmio.h"
@@ -132,6 +133,7 @@ static void stm_note_on(stm_module_t *m, int ch, int note, int ins, int vol) {
     uint32_t c2spd = (v->smp > 0 && v->smp < STM_SAMPLES) ? m->smp[v->smp].c2spd : 8363;
     /* C-2 is 24; the period helper is in C-4=48 units */
     v->note = (uint32_t) note;
+    info_note(ch, note + 12, ins, v->vol);
     v->c2spd = c2spd;
     v->pos = 0;
     v->per = v->per_target = v->per_base = stm_period_at(note + 24, c2spd);

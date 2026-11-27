@@ -7,6 +7,7 @@
 #include "audio.h"
 #include "mixer.h"
 #include "analysis.h"
+#include "player_info.h"
 #include "mmio.h"
 #include "ay/ay_engine.h"
 #include "ay/ay_emu.h"
@@ -449,12 +450,51 @@ void pt3_info(fmt_info_t *o) {
   o->size = pt3_size;
 }
 
+/* AY tone period -> approximate MIDI note (1.7734 MHz / 16). Used only for the
+   tracker-note view; the AY engine itself stays period-based. */
+static const uint16_t ay_period[96] = {
+  4095,4095,4095,4095,4095,4095,4095,4095,4095,4095,4095,4095,
+  4095,4095,4095,4095,4095,4095,4095,4095,4095,4030,3804,3591,
+  3389,3199,3019,2850,2690,2539,2397,2262,2135,2015,1902,1795,
+  1695,1599,1510,1425,1345,1270,1198,1131,1068,1008,951,898,
+  847,800,755,712,673,635,599,566,534,504,476,449,
+  424,400,377,356,336,317,300,283,267,252,238,224,
+  212,200,189,178,168,159,150,141,133,126,119,112,
+  106,100,94,89,84,79,75,71,67,63,59,56
+};
+static int ay_note_of(unsigned p) {
+  int best = 0, bd = 1 << 30;
+  if (!p) return -1;
+  for (int n = 21; n < 96; n++) {
+    int d = (int)p - (int)ay_period[n];
+    if (d < 0) d = -d;
+    if (d < bd) { bd = d; best = n; }
+  }
+  return best;
+}
+
+static uint16_t ay_last_per[6];
+static uint8_t  ay_last_vol[6];
+
 static void refresh_vu(void) {
   const uint8_t *r0 = ayp_regs(0);
   const uint8_t *r1 = ayp_regs(1);
-  for (int c = 0; c < 3; c++) {
-    vu[c] = (uint8_t) ((r0[8 + c] & 15) * 16);
-    vu[3 + c] = nchips > 1 ? (uint8_t) ((r1[8 + c] & 15) * 16) : 0;
+  for (int c = 0; c < 6; c++) {
+    const uint8_t *r = c < 3 ? r0 : r1;
+    int k = c < 3 ? c : c - 3;
+    if (c >= 3 && nchips <= 1) { vu[c] = 0; continue; }
+    unsigned per = ((unsigned)(r[1 + 2 * k] & 15) << 8) | r[2 * k];
+    unsigned v = (r[8 + k] & 15) * 16;
+    vu[c] = (uint8_t)v;
+    int note = ay_note_of(per);
+    if (v && note >= 0 && (per != ay_last_per[c] || (!ay_last_vol[c] && v))) {
+      ay_last_per[c] = (uint16_t)per;
+      ay_last_vol[c] = (uint8_t)v;
+      info_note(c, note, 0, (int)v);
+    } else if (!v) {
+      ay_last_per[c] = 0;
+      ay_last_vol[c] = 0;
+    }
   }
 }
 

@@ -191,6 +191,12 @@ const char *fmt_error(void) {
   return "";
 }
 
+int fmt_seek(int32_t delta_s) {
+  for (unsigned i = 0; i < NENG; i++)
+    if (engines[i]->seek && engines[i]->active()) return engines[i]->seek(delta_s);
+  return -1;
+}
+
 const char *fmt_warning(void) {
   for (unsigned i = 0; i < NENG; i++) {
     if (engines[i]->warning) {

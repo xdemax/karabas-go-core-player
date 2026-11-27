@@ -5,6 +5,7 @@
 #include "fpga.h"
 #include "audio.h"
 #include "mixer.h"
+#include "player_info.h"
 #include "mmio.h"
 #include "analysis.h"
 #include "fastmix.h"
@@ -311,6 +312,7 @@ static void parse_row(void) {
       ch->keyoff = 1;
     } else if (note >= 1 && note <= 96) {
       ch->note = note;
+      info_note(c, note - 1, ch->inst + 1, ch->vol);
       reset_env(ch);
       if (is_tone) {
         ch->target_step = ch->step;       // the new note is the target

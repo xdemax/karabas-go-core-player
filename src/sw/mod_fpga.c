@@ -5,6 +5,7 @@
 #include "fpga.h"
 #include "audio.h"
 #include "mixer.h"
+#include "player_info.h"
 #include "analysis.h"
 #include "fastmix.h"
 #include "mmio.h"
@@ -142,6 +143,7 @@ static void parse_row(void) {
         ch->pos = 0;
         ch->active = ch->data && ch->len ? 1 : 0;
         ch->vib_pos = 0;
+        if (ch->active) info_note(c, ch->note + 36, ch->inst, ch->vol);
       }
     }
 

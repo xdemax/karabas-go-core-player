@@ -17,6 +17,7 @@
 #include "fmt.h"
 #include "fpga.h"
 #include "plog.h"
+#include "player_info.h"
 #include "src.h"
 #include "audio.h"
 #include "spi.h"
@@ -34,8 +35,7 @@ static int play_ctx;
 static int np_on;
 static char np_fmt[8], np_title[48];
 static char fmt_list[224];
-static uint32_t np_start, np_cur, np_total, np_us;
-static int np_pos_sec;
+static uint32_t np_start, np_us;
 #ifndef SPEC_STYLE
 #define SPEC_STYLE 0
 #endif
@@ -87,11 +87,11 @@ static void view_fill(int audio) {
   V.warning = fmt_warning();
   V.skin = skin_name();
   V.elapsed = np_on ? (uint32_t) ((R_US - np_start) / 1000000u) : 0;
-  V.cur = np_cur;
-  V.total_pos = np_total;
-  V.has_pos = (np_total != 0);
-  V.total = np_pos_sec ? np_total
-            : (V.has_pos && np_cur) ? (uint32_t) ((uint64_t) V.elapsed * np_total / np_cur) : 0;
+  V.cur = info_pos_cur();
+  V.total_pos = info_pos_total();
+  V.has_pos = info_has_pos();
+  V.total = info_pos_seconds() ? V.total_pos
+            : (V.has_pos && V.cur) ? (uint32_t) ((uint64_t) V.elapsed * V.total_pos / V.cur) : 0;
 
   V.engine = fmt_engine_name();
   V.version = fmt_engine_version();
@@ -110,7 +110,7 @@ static void view_fill(int audio) {
   V.font_step = font_step;
   V.aud_rate = (uint32_t) audio_rate();
   V.size = (br.sel >= 0 && br.sel < br.nent) ? br.ent[br.sel].size : 0;
-  V.loading = (np_on && !playing) ? 1 : 0;
+  V.loading = np_on ? info_loading() : 0;
   V.error = msg;
 
   if (!audio) {
@@ -193,12 +193,12 @@ static void np_copy(const fmt_module_t *m, const char *name) {
 }
 
 static void np_begin(const fmt_module_t *m, const char *name) {
-  np_on = 1; np_start = R_US; np_cur = np_total = np_us = 0; np_pos_sec = 0;
+  np_on = 1; np_start = R_US; np_us = 0; info_begin();
   np_copy(m, name);
 }
 
 static void np_set(const fmt_module_t *m, const char *name) {
-  np_on = 1; np_start = R_US; np_cur = np_total = np_us = 0; np_pos_sec = 0;
+  np_on = 1; np_start = R_US; np_us = 0; info_begin();
   np_copy(m, name);
 }
 
@@ -211,7 +211,7 @@ static void playing_status(const fmt_module_t *m, int sd1, const char *name) {
 }
 
 static void progress(uint32_t done, uint32_t total) {
-  np_cur = done; np_total = total;
+  info_load(done, total);
   if (np_on) {
     view_fill(1);
     skin_current()->progress(&V);
@@ -257,7 +257,7 @@ static int play_selected(void) {
   if (rc == 0) {
     char lp[FS_PATH_MAX];
     { char *q = str_cpy(lp, full); (void) q; }
-    playing = 1; audio_reset_stats();
+    playing = 1; info_loaded(); audio_reset_stats();
     fmt_pause(0);                    /* a new track always starts playing */
     fmt_set_volume(volume_setting);
     mix_t0 = R_US; mix_w0 = audio_written(); mix_msg[0] = 0;
@@ -324,14 +324,19 @@ static void key(key_ev_t *e) {
     case K_UP: if (br.sel > 0) br.sel--; nav = 1; break;
     case K_DOWN: if (br.sel + 1 < br.nent) br.sel++; nav = 1; break;
     case K_LEFT:
+      if (playing && e->shift && fmt_seek(-5) == 0) { status("seek -5 s"); update_view(); return; }
+      /* fall through: not playing or seek unsupported */
     case K_PGUP: br.sel -= ROWS; if (br.sel < 0) br.sel = 0; nav = 1; break;
     case K_RIGHT:
+      if (playing && e->shift && fmt_seek(+5) == 0) { status("seek +5 s"); update_view(); return; }
+      /* fall through: not playing or seek unsupported */
     case K_PGDN: br.sel += ROWS; if (br.sel >= br.nent) br.sel = br.nent ? br.nent - 1 : 0; nav = 1; break;
     case K_HOME: br.sel = 0; nav = 1; break;
     case K_END: br.sel = br.nent ? br.nent - 1 : 0; nav = 1; break;
     case K_A: {
-      spec_style = (spec_style + 1) % 3;
-      static const char *nm[3] = { "analyzer: LED", "analyzer: solid", "analyzer: mirror" };
+      spec_style = (spec_style + 1) % 4;
+      static const char *nm[4] = { "analyzer: LED", "analyzer: solid", "analyzer: mirror",
+                                   "analyzer: tracker notes" };
       status(nm[spec_style]);
       draw_view();
       return;
@@ -371,7 +376,7 @@ static void key(key_ev_t *e) {
       }
       return;
     case K_ESC:
-      if (playing) { fmt_stop(); playing = 0; playing_sd1 = 0; np_on = 0; status("stopped"); draw_view(); }
+      if (playing) { fmt_stop(); playing = 0; playing_sd1 = 0; np_on = 0; info_reset(); status("stopped"); draw_view(); }
       return;
     case K_BKSP: {
       int n = browser_up(&br, keep, playing ? fmt_service : NULL);
@@ -435,7 +440,7 @@ void player_run(void) {
   str_cpy(np_fmt, "mod");
   str_cpy(np_title, "BrillSmurf");
   np_start = R_US - 84000000u;
-  np_cur = 40; np_total = 100; np_pos_sec = 0;
+  info_track_s(40, 100, 0);
   draw_view();
   update_view();          // the live 200 ms refresh must keep the list
   return;
@@ -473,7 +478,7 @@ void player_run(void) {
         { const char *d = it_fpga_debug(); if (!d || !d[0]) d = fpga_xm_debug(); if (d && d[0]) { plog_str(d); plog_str(" "); } }
         plog_str("mix="); plog_num(wr);
         plog_str(" u=");   plog_num(audio_under());
-        plog_str(" pos="); plog_num(np_cur);
+        plog_str(" pos="); plog_num(info_pos_cur());
         plog_str("\r\n");
         plog_flush();
       }
@@ -492,7 +497,7 @@ void player_run(void) {
       np_us = R_US;
       uint32_t c, t;
       int r = fmt_position(&c, &t);
-      if (r) { np_cur = c; np_total = t; np_pos_sec = (r == 2); }
+      if (r) info_track_s(c, t, r == 2);
       update_view();
     } else if (!np_on && br.nent && (uint32_t) (R_US - list_t) >= 50000u) {
       // Keep the long selected name moving while the player is idle.

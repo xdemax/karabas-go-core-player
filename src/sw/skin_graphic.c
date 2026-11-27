@@ -5,6 +5,7 @@
 #include "ui_skin.h"
 #include "ui.h"
 #include "gfx.h"
+#include "player_info.h"
 #include "fonts.h"
 
 #define HDR_H   48
@@ -516,7 +517,54 @@ static void update_spectrum_alt(const player_view_t *v);
 
 static int spec_style_prev = -1;
 
+static void update_tracker(const player_view_t *v) {
+  static const char *nm[12] = { "C-", "C#", "D-", "D#", "E-", "F-",
+                                "F#", "G-", "G#", "A-", "A#", "B-" };
+  info_note_t ev[INFO_NOTE_RING];
+  int n = v->channels;
+  if (n < 1) n = 1;
+  if (n > 4) n = 4;
+
+  gfx_fill(SP_X - 4, SP_BASE - SP_H - 2, SP_W + 8, SP_H + 4, c_panel);
+  for (int g = 1; g <= 3; g++)
+    gfx_fill(SP_X, SP_BASE - SP_H * g / 4, SP_W, 1, c_grid);
+  for (int c = 1; c < n; c++)
+    gfx_fill(SP_X + c * SP_W / n, SP_BASE - SP_H, 1, SP_H, c_grid);
+  gfx_fill(SP_X, SP_BASE + 1, SP_W, 1, c_line);
+
+  int cnt = info_notes(ev, INFO_NOTE_RING);
+  uint32_t now = info_now_ms();
+  int cw = SP_W / n;
+  for (int i = 0; i < cnt; i++) {
+    uint32_t age = now - ev[i].ms;
+    if (age > 4000u) continue;
+    int ch = ev[i].ch;
+    if (ch < 0 || ch >= n) continue;
+    int y = SP_BASE - SP_H + (int)(age * (uint32_t)SP_H / 4000u);
+    int h = 10;
+    if (y + h > SP_BASE) h = SP_BASE - y;
+    if (h < 3) continue;
+    int x = SP_X + ch * cw;
+    int col = (ch == 0) ? c_vu : (ch == 1) ? c_yellow : (ch == 2) ? c_red : c_line;
+    gfx_fill(x + 2, y, cw - 4, h, col);
+    if (cw >= 18 && h >= 8) {
+      char b[8];
+      int note = ev[i].note;
+      int oct = note / 12 - 1;
+      int r = note % 12;
+      if (oct < 0) oct = 0;
+      b[0] = nm[r][0]; b[1] = nm[r][1];
+      b[2] = (char)('0' + (oct % 10)); b[3] = 0;
+      gfx_text_left(&f20, x + 3, y + 1, b, c_panel);
+    }
+  }
+}
+
 static void update_spectrum(const player_view_t *v) {
+  if (v->spectrum_style == 3) {         /* the 4th analyzer mode: tracker notes */
+    update_tracker(v);
+    return;
+  }
   if (!v->spectrum) {
     if (!spec_off) {
       spec_off = 1;

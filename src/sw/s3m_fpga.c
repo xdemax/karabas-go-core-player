@@ -5,6 +5,7 @@
 #include "mmio.h"
 #include "audio.h"
 #include "mixer.h"
+#include "player_info.h"
 #include "analysis.h"
 
 #define S3M_META_BYTES  (32u * 1024u)
@@ -427,6 +428,7 @@ static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
   if (note > 0 && note < 254) {
     uint32_t c2spd = (v->smp >= 0 && v->smp < 99) ? m->smp[v->smp].c2spd : 8363;
     v->note = note;
+    info_note(ch, ((note >> 4) & 15) * 12 + (note & 15), instr, v->vol);
     v->c2spd = c2spd;
     v->pos = 0;
     v->per = v->per_target = v->per_base = s3m_period_for(note, c2spd);
