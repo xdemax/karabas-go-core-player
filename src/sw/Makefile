@@ -42,6 +42,10 @@ endif
 CFLAGS := -DPLAYER_BUILD=\"$(BUILD_ID)\" -Ifatfs -Imikmod -Imikmod/include -Ihelix -DHELIX_STATIC -DNO_DEPACKERS $(FM_ALU_CFLAGS) $(FM_HW_CFLAGS) $(CFLAGS_DIAG) -march=rv32im -mabi=ilp32 -O3 -flto -g -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -fno-tree-loop-distribute-patterns -Wall
 CXXFLAGS := $(CFLAGS) -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -fno-unwind-tables
 B      := build
+# The build id embeds ALU/HW_MIX/DIAG and the git revision: all objects depend on
+# it, so switching a flag (or committing) rebuilds instead of reusing stale .o.
+CFG    := $(B)/.build_id
+$(shell mkdir -p $(B); echo '$(BUILD_ID)' > $(CFG).tmp; if ! cmp -s $(CFG).tmp $(CFG); then mv $(CFG).tmp $(CFG); else rm -f $(CFG).tmp; fi)
 
 all: ../roms/player.bin
 
@@ -74,6 +78,7 @@ HELIX_SRCS := helix/mp3dec.c helix/mp3tabs.c helix/bitstream.c helix/buffers.c h
               helix/huffman.c helix/imdct.c helix/scalfact.c helix/stproc.c helix/subband.c \
               helix/dqchan.c helix/dct32.c helix/hufftabs.c helix/polyphase.c helix/trigtabs.c
 OBJS   := $(B)/crt0.o $(addprefix $(B)/,$(SRCS:.c=.o)) $(addprefix $(B)/,$(MIKMOD_SRCS:.c=.o)) $(addprefix $(B)/,$(HELIX_SRCS:.c=.o)) $(B)/ay_players.o $(B)/ay/ay_engine.o
+$(OBJS): $(CFG)
 $(B)/player.o: ../core.json
 $(B)/player.elf: $(OBJS) link.ld
 	$(CROSS)gcc $(CFLAGS) -nostdlib -nostartfiles -T link.ld -Wl,--gc-sections -o $@ $(OBJS) -lc_nano -lm -lgcc

@@ -286,7 +286,16 @@ wire io_ld  = (io_off[11:8] == 4'h1) && (io_off[7:4] == 4'h0);
 /* cache load port: one command in flight, held until the cache's ld_ready.
    The voice field and the tag follow MIXER_VOICES / the 24-bit sample address
    (tag = addr[23:5], 19 bits), so the loader does not need a 32-voice constant. */
-localparam MIX_VOICE_AW = (MIXER_VOICES <= 1) ? 1 : $clog2(MIXER_VOICES);
+function integer mix_clog2;
+	input integer v;
+	integer i;
+	begin
+		mix_clog2 = 0;
+		for (i = v - 1; i > 0; i = i >> 1) mix_clog2 = mix_clog2 + 1;
+	end
+endfunction
+
+localparam MIX_VOICE_AW = (MIXER_VOICES <= 1) ? 1 : mix_clog2(MIXER_VOICES);
 localparam MIX_TAG_W    = 24 - 5;                 // addr[23:5] of the AW=24 mixer
 localparam MIX_WORD_W   = 3;
 reg        ld_cmd_wr = 1'b0;                 // one clock: a command was written
