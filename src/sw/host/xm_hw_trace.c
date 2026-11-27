@@ -122,8 +122,9 @@ int main(int argc, char **argv)
     return 1;
   }
   if (!xm_hw) {
-    /* r1 loop type, r2 stereo, r3 length > 65535, r4 address, r5 boundary,
-       r6 no arena, r7 channels > 32, r8 no mixer window */
+    /* r1 loop type (unused: bidirectional loops play as forward loops),
+       r2 stereo, r3 a loop that would collapse under decimation, r4 address,
+       r5 boundary, r6 no arena, r7 channels > 32, r8 no mixer window */
     fprintf(stderr, "fallback to software, reason r%d\n", xm_hw_reason);
     return 3;
   }

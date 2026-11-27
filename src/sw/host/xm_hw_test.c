@@ -185,9 +185,19 @@ int main(void)
     CHECK(compat() == 0 && xm_hw_reason == 2, "r2 stereo=%u", xm_hw_reason);
 
     // a sample over 65535 frames is decimated by a power of two, not rejected
-    setup_module(); X.smp[0].len = 70000;
+    setup_module(); X.size = 0x20000; X.smp[0].len = 70000;
+    ((uint8_t *) X.smp[0].data)[0] = (uint8_t) 100;
+    ((uint8_t *) X.smp[0].data)[1] = (uint8_t) 20;
+    ((uint8_t *) X.smp[0].data)[2] = (uint8_t) -100;
+    ((uint8_t *) X.smp[0].data)[3] = (uint8_t) -20;
     CHECK(compat() == 1, "a 70000-frame sample must be decimated, r%u", xm_hw_reason);
     CHECK(X.smp[0].hw_shift == 1, "70000 -> shift 1, got %u", X.smp[0].hw_shift);
+    CHECK(X.smp[0].hw_data[0] == (60 << 8), "box average 1 %d", X.smp[0].hw_data[0]);
+    CHECK(X.smp[0].hw_data[1] == (-60 << 8), "box average 2 %d", X.smp[0].hw_data[1]);
+
+    setup_module(); X.size = 0x60000; X.smp[0].len = 300000;
+    CHECK(compat() == 1, "a 300000-frame sample must be decimated, r%u", xm_hw_reason);
+    CHECK(X.smp[0].hw_shift == 3, "300000 -> shift 3, got %u", X.smp[0].hw_shift);
 
     setup_module(); X.smp[0].len = 200000;
     CHECK(compat() == 1, "a 200000-frame sample must be decimated, r%u", xm_hw_reason);

@@ -68,6 +68,7 @@ typedef struct {
   int nsmp;
   xchan_t ch[XM_CH];
   int order, row, tick, speed, bpm, tleft, spt;
+  uint32_t tickq;                 // Q16 remainder of the tick length
   int jump, brk, brow;
   int gvol;
   int active, ended;
@@ -512,6 +513,19 @@ static void apply_tick(void) {
   }
 }
 
+/* one tick in Q16 output frames: 2.5 * rate / BPM. The remainder is carried to
+ * the next tick: truncating it made the software tempo drift (~0.06 % at 32 kHz)
+ * while the hardware path accumulated it, so the two never stayed in phase. */
+static void tick_arm(void) {
+  uint32_t bpm = X.bpm ? (uint32_t) X.bpm : 125u;
+  uint32_t q = (uint32_t) ((((uint64_t) 120000u * (uint64_t) X.rate) << 16) /
+                           (48000ull * bpm));
+  X.tickq += q;
+  X.tleft = (int) (X.tickq >> 16);
+  X.tickq &= 0xFFFFu;
+  if (X.tleft < 1) X.tleft = 1;
+}
+
 static void next_tick(void) {
   if (X.tick + 1 >= X.speed) {
     next_row();
@@ -519,7 +533,7 @@ static void next_tick(void) {
     X.tick++;
     apply_tick();
   }
-  X.tleft = X.spt;
+  tick_arm();
 }
 
 
@@ -559,10 +573,12 @@ static char *dbg_u(char *q, uint32_t v)
  * (lgain = mix_vol * (255 - pan), og = the software master gain).
  *
  * A module falls back to the old fastmix path as a whole unless every sample
- * is mono, forward-loop (or one-shot), <= 65535 frames, and its expanded copy
- * fits in the SDRAM arena. 16-bit XM samples are already compacted to 8-bit by
- * the parser, so the expansion is the same (int8 << 8) for both; that is
- * exactly the precision the software mixer uses.
+ * is mono, forward-loop (or one-shot), and its expanded copy fits in the SDRAM
+ * arena. Samples longer than 65535 frames are decimated by a power of two (box
+ * filter) and the voice step is divided by the same factor, so the pitch and
+ * the length in time stay the same. 16-bit XM samples are already compacted to
+ * 8-bit by the parser, so the expansion is the same (int8 << 8) for both; that
+ * is exactly the precision the software mixer uses.
  */
 #if IT_HW_MIX
 #define XM_HW_VOICES 32
@@ -665,7 +681,15 @@ static void xm_hw_build(int i, uint32_t *w)
   int32_t tl, tr, cur_l, cur_r, dl = 0, dr = 0;
 
   if (ch->smp >= 0 && ch->smp < X.nsmp) k = X.smp[ch->smp].hw_shift;
-  len = ch->len >> k; ls = ch->loop >> k; le = ch->end >> k;
+  /* the arena holds ceil(len / 2^k) frames: the last one must stay playable */
+  len = (ch->len + (k ? ((1u << k) - 1u) : 0u)) >> k;
+  ls = ch->loop >> k;
+  le = (ch->end + (k ? ((1u << k) - 1u) : 0u)) >> k;
+  if (k && ch->llen) {
+    /* the loop period is rounded in decimated frames, not shifted twice */
+    uint32_t w = 1u << k;
+    le = ls + ((ch->llen + w / 2u) >> k);
+  }
   /* the arena copy has 1/2^k frames for the same duration: advance 1/2^k
      decimated frames per output frame to keep the pitch and the tempo */
   step = (ch->step + (k ? (1u << (k - 1)) : 0u)) >> k;
@@ -766,17 +790,33 @@ static void xm_hw_advance(int frames)
     p = (uint64_t)ch->pos + (uint64_t)ch->step * (uint32_t)frames;
     idx = (uint32_t)(p >> 16);
     end = ch->end ? ch->end : ch->len;
-    if (idx >= end) {
-      if (!ch->llen) {
-        ch->active = 0;                 /* the FPGA reports done itself */
+    {
+      int k = 0;
+      uint32_t llen_w = ch->llen, loop_w = ch->loop;
+      if (ch->smp >= 0 && ch->smp < X.nsmp) k = X.smp[ch->smp].hw_shift;
+      if (k && ch->llen) {
+        /* the RTL wraps at the decimated loop start/end; mirror that */
+        uint32_t w = 1u << k;
+        uint32_t ls = ch->loop >> k;
+        uint32_t le = ls + ((ch->llen + w / 2u) >> k);
+        uint32_t end_eff = le << k;
+        if (end_eff > ch->len) end_eff = ch->len;
+        llen_w = (le - ls) << k;
+        loop_w = ls << k;
+        end = end_eff;
+      }
+      if (idx >= end) {
+        if (!llen_w) {
+          ch->active = 0;               /* the FPGA reports done itself */
+        } else {
+          uint32_t over = idx - end;
+          if (over >= llen_w) over %= llen_w;
+          p = ((uint64_t)(loop_w + over) << 16) | (p & 0xFFFFu);
+          ch->pos = (uint32_t)p;
+        }
       } else {
-        uint32_t over = idx - end;
-        if (over >= ch->llen) over %= ch->llen;
-        p = ((uint64_t)(ch->loop + over) << 16) | (p & 0xFFFFu);
         ch->pos = (uint32_t)p;
       }
-    } else {
-      ch->pos = (uint32_t)p;
     }
   }
 }
@@ -964,8 +1004,8 @@ static void xm_hw_pause(int on)
 /* The whole XM file lives in the SDRAM; expanded 16-bit samples go into the
  * free window after it. All-or-nothing: on a single incompatible sample the
  * module keeps the software path and the reason is shown in xm_dbg.
- * 1 loop type, 2 stereo, 3 length, 4 address, 5 boundary, 6 no arena,
- * 7 channels, 8 no mixer window. */
+ * 1 loop type, 2 stereo, 3 length (a loop that would collapse), 4 address,
+ * 5 boundary, 6 no arena, 7 channels, 8 no mixer window. */
 static int xm_hw_compat_expand(void)
 {
   uint32_t need = 0, used, cur;
@@ -1044,7 +1084,11 @@ static int xm_hw_compat_expand(void)
           uint32_t idx = base + t;
           sum += (int)(int8_t)s->data[idx < s->len ? idx : s->len - 1u];
         }
-        dst[j] = (int16_t)((sum / (int)w) << 8);
+        {
+          int half = (int)w / 2;
+          int avg = (sum >= 0) ? (sum + half) / (int)w : (sum - half) / (int)w;
+          dst[j] = (int16_t)(avg << 8);
+        }
       }
     }
     s->hw_data = dst;
@@ -1498,6 +1542,7 @@ static int parse_xm(uint32_t size) {
   if (!X.speed) X.speed = 6;
   if (!X.bpm) X.bpm = 125;
   X.spt = (int)(((uint64_t)120000 * X.rate) / (48000ull * X.bpm));
+  X.tickq = 0;
   X.tleft = X.spt;
   X.jump = -1; X.brk = 0; X.brow = 0;
   X.gvol = 64;
