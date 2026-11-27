@@ -9,6 +9,7 @@
                     bit3 commit_lost (sticky, cleared by 0xF4),
                     bit4 fill_timeout (sticky), bit5 aud_timeout (sticky),
                     bit6 cpu_timeout (sticky) - the three cleared by 0xF4 too,
+                    bit7 clear_busy (the reset/disable scan is clearing W4),
                     bits 23:8 dropped
    3 0xEC W commit (write 1): copy the shadow to the state word when the engine is idle,
                               R bit0 commit pending
@@ -25,6 +26,16 @@
  FIFO until the host has committed the state and enabled it. `enabled` follows
  ctrl_en, so the SoC can keep the engine ticks and the FIFO writes off while it
  is 0 (the player of today stays exactly as it is).
+
+ M3b-1b, guaranteed mute: after reset (once reset is deasserted and the engine is
+ idle) and on every 1 -> 0 of ctrl_en the register file scans all voices and
+ writes word 4 = 0, i.e. clears len/flags/active. The scan takes one voice per
+ idle window (it never clobbers a frame in progress) and `enabled` stays 0 while
+ it runs, so no stale voice can start. A commit that arrives during the scan stays
+ in the pending slot and is applied after it (a second one may overwrite it,
+ commit_lost then says so). Status bit 7 (0xE8) reports the scan, and the host
+ must wait for it before committing a fresh voice table. A 0->1 of ctrl_en does
+ not clear (the host commits the state first and then enables it).
 
  clr_stats (0xF4 bit0) is also driven out: the cache's miss counter and the sticky
  watchdog bits of the cache and the SDRAM arbiter are cleared by the same write.
@@ -97,7 +108,11 @@ module mixer_mmio #(
 	reg ctrl_en;
 	reg eng_clr;
 
-	assign enabled   = ctrl_en;
+	/* M3b-1b: clear the stale voice table (word 4 of every voice). */
+	reg                scan;
+	reg [VOICE_AW-1:0] scan_v;
+
+	assign enabled   = ctrl_en && !scan;
 	assign clr_stats = eng_clr;
 
 	reg cfg_we;
@@ -154,6 +169,8 @@ module mixer_mmio #(
 			idx_pend <= 0;
 			shadow_pend <= 0;
 			ctrl_en <= 1'b0;
+			scan <= 1'b1;            /* the BRAM is not reset: wipe word 4 first */
+			scan_v <= 0;
 		end else begin
 			if (sel && we) begin
 				case (addr)
@@ -167,7 +184,16 @@ module mixer_mmio #(
 						idx_pend <= idx;
 						shadow_pend <= shadow;
 					end
-					3'd4: ctrl_en <= wdat[0];
+					3'd4: begin
+						ctrl_en <= wdat[0];
+						/* 1 -> 0: the mixer is muted from now on, wipe the voice table
+						   so that a later enable cannot resurrect a stale voice */
+						if (ctrl_en && !wdat[0]) begin
+							scan <= 1'b1;
+							scan_v <= 0;
+							pending <= 1'b0;
+						end
+					end
 					3'd5: begin
 						eng_clr <= 1'b1;
 						commit_lost <= 1'b0;
@@ -176,10 +202,18 @@ module mixer_mmio #(
 				endcase
 			end
 
-			/* the pending word is applied as soon as the engine is idle; the engine
-			   registers the address one cycle later, so the RAM write lands before the
-			   first state read of the next frame */
-			if (pending && !core_busy) begin
+			if (scan) begin
+				/* one word per idle window: never clobber a frame in progress; a
+				   commit that arrives now stays pending (and may be lost if the
+				   host ignores bit 7, commit_lost then says so) */
+				if (!core_busy) begin
+					cfg_we <= 1'b1;
+					cfg_addr <= {scan_v, 3'b100};
+					cfg_data <= 32'd0;
+					if (scan_v == VOICES - 1) scan <= 1'b0;
+					else scan_v <= scan_v + 1'b1;
+				end
+			end else if (pending && !core_busy) begin
 				cfg_we <= 1'b1;
 				cfg_addr <= idx_pend;      /* the values captured at the commit, not the live ones */
 				cfg_data <= shadow_pend;
@@ -193,7 +227,7 @@ module mixer_mmio #(
 		case (addr)
 			3'd0: rdat = idx;
 			3'd1: rdat = shadow;
-			3'd2: rdat = {8'd0, core_dropped, 4'd0, cpu_timeout, aud_timeout,
+			3'd2: rdat = {8'd0, core_dropped, scan, cpu_timeout, aud_timeout,
 			              fill_timeout, commit_lost,
 			              core_live_flags[3], pending, core_busy};
 			3'd3: rdat = {31'd0, pending};

@@ -1,4 +1,7 @@
 // Impulse Tracker modules: "IMPM" at offset 0. New full IT parser/replayer + fastmix.
+// With the IT_HW_MIX build flag (sw/Makefile HW_MIX=1, bitstream HW_MIXER=1) the
+// same player is mixed by the FPGA and this file does not change: the choice is
+// inside it_fpga_start()/it_fpga_service() and falls back to fastmix as a whole.
 #include <string.h>
 #include "../fmt.h"
 #include "../it_fpga.h"

@@ -566,6 +566,13 @@ static void advance_voice(fm_voice_t *v, int n)
 
 /* ------------------------------------------------------------------ */
 
+int fm_voice_advance(fm_voice_t *v, int n)
+{
+  if (!(v->flags & FM_ACTIVE)) return 0;
+  advance_voice(v, n);
+  return (v->flags & FM_ACTIVE) != 0;
+}
+
 static void mix_voice(fm_voice_t *v, int32_t *a, int n)
 {
   int32_t vol = v->volume, pan = v->pan;

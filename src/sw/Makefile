@@ -22,13 +22,24 @@ else
 FM_ALU_TAG := N
 FM_ALU_CFLAGS :=
 endif
-BUILD_ID := $(FM_ALU_TAG)$(BUILD_BASE)-$(GITREV)$(FM_DIAG_TAG)
+# Hardware voice mixer for the IT player (docs/HW_MIXER_RESEARCH.md 5h):
+# needs a bitstream built with HW_MIXER=1 in menu_soc. OFF by default: the
+# default build is the fastmix path (A/B). `make HW_MIX=1` switches it on.
+HW_MIX     ?= 0
+ifeq ($(HW_MIX),1)
+FM_HW_TAG := H
+FM_HW_CFLAGS := -DIT_HW_MIX=1
+else
+FM_HW_TAG :=
+FM_HW_CFLAGS :=
+endif
+BUILD_ID := $(FM_ALU_TAG)$(FM_HW_TAG)$(BUILD_BASE)-$(GITREV)$(FM_DIAG_TAG)
 ifeq ($(DIAG),1)
 CFLAGS_DIAG := -DIT_PROFILE
 else
 CFLAGS_DIAG :=
 endif
-CFLAGS := -DPLAYER_BUILD=\"$(BUILD_ID)\" -Ifatfs -Imikmod -Imikmod/include -Ihelix -DHELIX_STATIC -DNO_DEPACKERS $(FM_ALU_CFLAGS) $(CFLAGS_DIAG) -march=rv32im -mabi=ilp32 -O3 -flto -g -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -fno-tree-loop-distribute-patterns -Wall
+CFLAGS := -DPLAYER_BUILD=\"$(BUILD_ID)\" -Ifatfs -Imikmod -Imikmod/include -Ihelix -DHELIX_STATIC -DNO_DEPACKERS $(FM_ALU_CFLAGS) $(FM_HW_CFLAGS) $(CFLAGS_DIAG) -march=rv32im -mabi=ilp32 -O3 -flto -g -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -fno-tree-loop-distribute-patterns -Wall
 CXXFLAGS := $(CFLAGS) -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -fno-unwind-tables
 B      := build
 

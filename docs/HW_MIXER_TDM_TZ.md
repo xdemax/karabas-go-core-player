@@ -56,7 +56,9 @@ voice_state (BRAM, VOICES × 32 Б, double-buffer)
 Слово состояния M2d (8 слов, `STATE_AW=9`, индекс = `{voice, word[2:0]}`):
 `W0 pos | W1 step | W2 gains | W3 {loop_end[15:0], loop_start[15:0]} |
 W4 {len[15:0], flags[3:0]} | W5 {ramp_len[5:0], delta_r[12:0], delta_l[12:0]} |
-W6 {target_l[15:0], target_r[15:0]} | W7 резерв`.
+W6 {target_l[15:0], target_r[15:0]} | W7 base[23:0]` (M3b-1b: адрес сэмпла в
+SDRAM в 16-битных словах; ядро читает его раз на голос и кадр и выдаёт в кэш
+`base + idx`, а также `base + len/loop_*`).
 
 Рампа: **target + ramp_len**, а не 8-битный dgain — как в stage-1. Порядок взят
 буквально из `fastmix.c` и зафиксирован golden-тестом:
@@ -151,7 +153,7 @@ Live pos и `done` читаются вторым портом BRAM (word 4) и i
 
  | адрес | операция |
  |---|---|
- | 0xE8 | bit4 sticky fill timeout, bit5 sticky audio timeout, bit6 sticky CPU timeout арбитра |
+ | 0xE8 | bit4 sticky fill timeout, bit5 sticky audio timeout, bit6 sticky CPU timeout арбитра, bit7 clear_busy (идёт скан очистки word 4) |
  | 0xF0 | bit0 enable **0 после reset** (state BRAM не сбрасывается: до commit+enable микшер молчит) |
  | 0xF4 | bit0 дополнительно снимает sticky-биты 0xE8[6:4] и `miss_count` кэша |
  | 0x100 | W слово линии кэша |
@@ -159,6 +161,13 @@ Live pos и `done` читаются вторым портом BRAM (word 4) и i
  | 0x108 | R `{busy, ready}` порта загрузки линии (`ld_*`) |
  | 0xB4 | W/R IRQ: bit0 enable, bit1 источник (0 — тик 48 кГц / поле 23..8, 1 — FIFO < 1024 свободных) |
  | 0xB8 | W/R IRQ статус: bit0 pending (W1C), это externalInterrupt CPU |
+
+ M3b-1b: после reset и на каждом спаде `ctrl_en` (1→0) RTL сам сканирует таблицу
+ голосов и пишет `word4=0` всем VOICES голосам (по одному за окно простоя
+ движка), `enabled`=0 пока скан идёт. Драйвер должен дождаться `0xE8[7]=0` перед
+ тем, как коммитить новую таблицу; enable (0→1) намеренно ничего не чистит —
+ сначала коммит состояния, потом включение. Так «забытый» голос из прошлой
+ сессии не зазвучит ни после reset, ни после выключения микшера.
 
 ## 6. Точность
 

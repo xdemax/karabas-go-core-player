@@ -26,23 +26,23 @@ static void check(const char *what, long got, long want) {
 }
 
 // ---- sample table and SDRAM model ----------------------------------------
-static const int SMP_MAX = 4096;
 static const int LINE_WORDS = 8;
 static const int LAT = 4;
-static uint16_t smp[SMP_MAX];
 
+/* Sample data lives at its absolute SDRAM sample address (base + local index),
+   so a wrong base in the RTL reads different data and the golden check fails. */
 static int16_t sample_val(uint32_t n) {
   if (n < 2) return 0;                 /* the first frame is a cold miss */
   return (int16_t)(int)(6000.0 * sin((double)n * 0.031) +
                         2000.0 * sin((double)n * 0.37));
 }
 
-static int16_t smp_at(uint32_t n) { return (int16_t)smp[n & (SMP_MAX - 1)]; }
+static int16_t smp_at(uint32_t n) { return sample_val(n); }
 
 /* word w holds samples 2w and 2w+1 (little endian) */
 static uint32_t word_data(uint32_t w) {
-  return (uint32_t)smp[(w * 2) & (SMP_MAX - 1)] |
-         ((uint32_t)smp[(w * 2 + 1) & (SMP_MAX - 1)] << 16);
+  return (uint32_t)(uint16_t)sample_val(w * 2) |
+         ((uint32_t)(uint16_t)sample_val(w * 2 + 1) << 16);
 }
 static uint32_t line_word(uint32_t line, int w) {
   return word_data(line * (uint32_t)LINE_WORDS + (uint32_t)w);
@@ -52,6 +52,7 @@ struct MemModel {
   int state = 0;                       // 0 idle, 1 latency, 2 streaming
   int lat = 0, beat = 0, len = 0;
   uint32_t addr = 0;
+  int we = 0;
   int grant = 0, valid = 0;
   uint32_t rdata = 0;
   int batches = 0;
@@ -66,7 +67,7 @@ static void mem_eval() {
     if (d->mem_req && !mm.dead) mm.grant = 1;
   } else if (mm.state == 2) {
     mm.valid = 1;
-    mm.rdata = word_data(mm.addr + (uint32_t)mm.beat);
+    mm.rdata = mm.we ? 0 : word_data(mm.addr + (uint32_t)mm.beat);
   }
 }
 
@@ -75,7 +76,9 @@ static void mem_seq() {
     mm.state = 1;
     mm.lat = LAT;
     mm.beat = 0;
-    mm.len = LINE_WORDS;               /* the cache asks for one line only */
+    mm.we = d->mem_we;
+    /* an audio line fill is one CTI 010 burst of 8 words, a CPU access is one word */
+    mm.len = d->mem_burst ? LINE_WORDS : 1;
     mm.addr = d->mem_addr;
     mm.batches++;
   } else if (mm.state == 1) {
@@ -175,6 +178,27 @@ static void wait_idle() {
   for (int i = 0; i < 4000 && d->busy; i++) tick();
 }
 
+static void tick_pulse(void) { d->tick = 1; tick(); d->tick = 0; tick(); }
+
+/* ---- CPU master of the arbiter (M3b-1b) -------------------------------- */
+/* One word (burst=0) or an 8-word CTI 010 burst read; returns the words seen. */
+static int cpu_read(uint32_t waddr, uint32_t *out, int n, int burst, int *cti) {
+  int got = 0, seen_cti = -1;
+  d->cpu_req = 1; d->cpu_we = 0; d->cpu_burst = burst ? 1 : 0;
+  d->cpu_addr = waddr; d->cpu_wdata = 0; d->cpu_sel = 0xF;
+  for (int i = 0; i < 4000 && got < n; i++) {
+    tick();
+    if (d->mem_grant) seen_cti = (int)d->mem_cti;
+    if (d->cpu_grant) d->cpu_req = 0;
+    if (d->cpu_rvalid) out[got++] = d->cpu_rdata;
+    if (d->cpu_reject) break;
+  }
+  d->cpu_req = 0;
+  d->cpu_burst = 0;
+  if (cti) *cti = seen_cti;
+  return got;
+}
+
 // ---- golden model (same as tb_golden.cpp) --------------------------------
 struct G {
   uint32_t pos;
@@ -185,6 +209,7 @@ struct G {
   uint16_t tl, tr;
   int16_t dl, dr;
   uint8_t rlen;
+  uint32_t base;                      /* SDRAM sample address (word 7) */
 };
 
 static void golden_frame(G *g, int n, int *ol, int *or_) {
@@ -192,14 +217,15 @@ static void golden_frame(G *g, int n, int *ol, int *or_) {
   for (int i = 0; i < n; i++) {
     if (!g[i].active) continue;
     G &v = g[i];
-    int idx = (int)(v.pos >> 16);
+    int li = (int)(v.pos >> 16);
     int frac = (int)(v.pos & 0xffff);
     int lp = v.loop && (v.le > v.ls);
-    int nx = idx + 1;
+    int nx = li + 1;
     if (lp) { if (nx >= v.le) nx = v.ls; }
-    else if (nx >= v.len) nx = idx;
-    int s = smp_at(idx) +
-            (int)(((int64_t)(smp_at(nx) - smp_at(idx)) * (frac >> 1)) >> 15);
+    else if (nx >= v.len) nx = li;
+    int s0 = smp_at(v.base + (uint32_t)li);
+    int s1 = smp_at(v.base + (uint32_t)nx);
+    int s = s0 + (int)(((int64_t)(s1 - s0) * (frac >> 1)) >> 15);
 
     int gl8 = v.gl, gr8 = v.gr;
     if (v.rlen) {
@@ -234,12 +260,13 @@ static void golden_frame(G *g, int n, int *ol, int *or_) {
 }
 
 static G mk(uint32_t pos, int32_t step, int gl_eff, int gr_eff,
-            uint16_t len, uint16_t ls, uint16_t le, int loop) {
+            uint16_t len, uint16_t ls, uint16_t le, int loop, uint32_t base = 0) {
   G g;
   g.pos = pos; g.step = step;
   g.gl = (uint16_t)(gl_eff >> 1); g.gr = (uint16_t)(gr_eff >> 1);
   g.len = len; g.ls = ls; g.le = le; g.loop = loop; g.active = 1;
   g.tl = g.gl; g.tr = g.gr; g.dl = 0; g.dr = 0; g.rlen = 0;
+  g.base = base;
   return g;
 }
 
@@ -254,31 +281,40 @@ static void program(int voice, const G &g) {
                       ((uint32_t)((uint16_t)g.dr & 0x1fff) << 13) |
                       (uint32_t)((uint16_t)g.dl & 0x1fff));
   setw(voice * 8 + 6, ((uint32_t)g.tl << 16) | (uint32_t)g.tr);
+  setw(voice * 8 + 7, g.base);
 }
 
 static void reset_dut() {
   d->reset = 1; d->tick = 0; d->sel = 0; d->we = 0; d->addr = 0;
   d->wdat = 0; d->out_ready = 0; d->ld_we = 0; d->ld_tag_we = 0;
   d->ld_valid = 0; d->clr_stats = 0;
+  d->cpu_req = 0; d->cpu_we = 0; d->cpu_burst = 0; d->cpu_addr = 0;
+  d->cpu_wdata = 0; d->cpu_sel = 0xF;
   d->mem_grant = 0; d->mem_valid = 0; d->mem_rdata = 0;
   mem_reset();
   seen_fill_timeout = 0;
   tick(); tick();
   d->reset = 0;
   tick();
+  /* the RTL wipes word 4 of every voice after reset (status bit 7); a commit
+     before that would be overwritten by the scan */
+  for (int i = 0; i < 1000 && (rd(2) & 0x80); i++) tick();
   /* ctrl_en is 0 after reset: the host enables the output first */
   wr(4, 1);
   clear_voices();
+}
+
+static void ld_two_lines(int voice, uint32_t base) {
+  uint32_t nb = base + 16u;
+  ld_line(voice, (int)((base >> 4) & 1u), base >> 5);
+  ld_line(voice, (int)((nb >> 4) & 1u), nb >> 5);
 }
 
 static int run_case(const char *name, G *v, int nv, int nframes, int preload) {
   reset_dut();
   for (int i = 0; i < nv; i++) {
     program(i, v[i]);
-    if (preload) {
-      ld_line(i, 0, 0);           /* samples 0..15 */
-      ld_line(i, 1, 0);           /* samples 16..31 */
-    }
+    if (preload) ld_two_lines(i, v[i].base);
   }
   wait_idle();
 
@@ -308,7 +344,6 @@ int main(int argc, char **argv) {
   ctx.commandArgs(argc, argv);
   d = new Vmixer_with_cache(&ctx);
 
-  for (int i = 0; i < SMP_MAX; i++) smp[i] = (uint16_t)sample_val((uint32_t)i);
   srand(1234);
 
   /* ---- 1: cold forward start through SDRAM fills ------------------------ */
@@ -474,8 +509,85 @@ int main(int argc, char **argv) {
     mm.dead = 0;
     mem_reset();
     d->reset = 1; tick(); tick(); d->reset = 0; tick();
+    for (int i = 0; i < 1000 && (rd(2) & 0x80); i++) tick();
     wr(4, 1);
     clear_voices();
+  }
+
+  /* ---- 8: samples in different SDRAM regions (base, word 7) ------------
+     Three voices at base 0, 0x10000 and 0x20000 samples, two lines each
+     preloaded at the right absolute tag/slot. A dropped or truncated base
+     reads different data (sample_val is a function of the absolute address),
+     so the golden comparison catches it. This is the chip_summer-like case:
+     several voices from different parts of the 32 MB window, loops, one
+     reverse voice. */
+  {
+    G v[3];
+    v[0] = mk(0, 1 << 16, 0x4000, 0x2000, 32, 0, 16, 1, 0x00000u);
+    v[1] = mk((4u << 16) + 0x8000, 1 << 16, 0x3000, 0x5000, 32, 4, 20, 1, 0x10000u);
+    v[2] = mk(8u << 16, -(1 << 16), 0x6000, 0x6000, 32, 0, 24, 1, 0x20000u);
+    int b0 = mm.batches;
+    run_case("base_regions", v, 3, 24, 1);
+    check("base_regions: preloaded, no burst", mm.batches - b0, 0);
+    check("base_regions: no misses", d->miss_count, 0);
+    check("base_regions: 24 frames accepted", (long)d->frames, 24);
+  }
+
+  /* ---- 9: the CPU reads through the arbiter -----------------------------
+     An 8-word burst is exactly one CTI 010 transaction; a single word is
+     CTI 000. The data must be the SDRAM content at the word address. */
+  {
+    G v[1];
+    v[0] = mk(0, 1 << 16, 0x4000, 0x2000, 32, 0, 0, 0);
+    reset_dut();
+    program(0, v[0]);
+    wait_idle();
+
+    uint32_t got[8] = {0};
+    int cti = -1;
+    int n = cpu_read(0x4000u, got, 8, 1, &cti);
+    check("cpu_burst: 8 words", n, 8);
+    check("cpu_burst: CTI 010", cti, 2);
+    int ok = 1;
+    for (int i = 0; i < 8; i++)
+      if (got[i] != word_data(0x4000u + (uint32_t)i)) ok = 0;
+    check("cpu_burst: data", ok, 1);
+
+    uint32_t one = 0;
+    cti = -1;
+    n = cpu_read(0x2000u, &one, 1, 0, &cti);
+    check("cpu_single: 1 word", n, 1);
+    check("cpu_single: CTI 000", cti, 0);
+    check("cpu_single: data", one == word_data(0x2000u) ? 1 : 0, 1);
+
+    /* the arbiter is back to idle and the mixer still produces frames */
+    wait_idle();
+    int l = 0, r = 0;
+    check("cpu_burst: frame after CPU traffic", frame(&l, &r, 0), 0);
+  }
+
+  /* ---- 10: a mixer frame blocked by the FIFO is counted, not lost -------
+     The engine holds the frame in S_OUT while out_ready is 0; every further
+     tick is counted in `dropped` (status 0xE8 bits 23:8). Releasing the FIFO
+     delivers exactly that one frame. */
+  {
+    G v[1];
+    v[0] = mk(16u << 16, 1 << 16, 0x4000, 0x2000, 64, 0, 0, 0);
+    reset_dut();
+    program(0, v[0]);
+    ld_two_lines(0, 0);
+    wait_idle();
+    d->clr_stats = 1; tick(); d->clr_stats = 0; tick();
+
+    tick_pulse();
+    for (int i = 0; i < 4000 && !d->out_valid; i++) tick();
+    check("dropped: frame waits for the FIFO", d->out_valid, 1);
+    int d0 = (int)d->dropped;
+    tick_pulse(); tick_pulse(); tick_pulse();
+    check("dropped: counted while blocked", d->dropped - d0 >= 1, 1);
+    d->out_ready = 1; tick(); d->out_ready = 0;
+    check("dropped: the held frame is not lost", (long)d->frames, 1);
+    check("dropped: out_valid cleared", d->out_valid, 0);
   }
 
   d->final();

@@ -283,14 +283,19 @@ wire        mix_ld_ready_w;                  // ld_ready of the cache (0 with HW
 wire io_mix = (io_off[11:8] == 4'h0) && (io_off[7:5] == 3'b111);
 wire io_ld  = (io_off[11:8] == 4'h1) && (io_off[7:4] == 4'h0);
 
-/* cache load port: one command in flight, held until the cache's ld_ready */
+/* cache load port: one command in flight, held until the cache's ld_ready.
+   The voice field and the tag follow MIXER_VOICES / the 24-bit sample address
+   (tag = addr[23:5], 19 bits), so the loader does not need a 32-voice constant. */
+localparam MIX_VOICE_AW = (MIXER_VOICES <= 1) ? 1 : $clog2(MIXER_VOICES);
+localparam MIX_TAG_W    = 24 - 5;                 // addr[23:5] of the AW=24 mixer
+localparam MIX_WORD_W   = 3;
 reg        ld_cmd_wr = 1'b0;                 // one clock: a command was written
 reg        ld_go = 1'b0;                     // a transfer is driving the cache's ld_* port
 reg        ld_is_tag = 1'b0;
 reg        ld_sl = 1'b0;
-reg [4:0]  ld_v = 5'd0;
-reg [2:0]  ld_w = 3'd0;
-reg [18:0] ld_tg = 19'd0;
+reg [MIX_VOICE_AW-1:0] ld_v = 0;
+reg [MIX_WORD_W-1:0]  ld_w = 3'd0;
+reg [MIX_TAG_W-1:0]   ld_tg = 0;
 reg        ld_val = 1'b0;
 reg [31:0] ld_dt = 32'd0;                    // the word of the pending transfer
 reg [31:0] ld_data_sh = 32'd0;               // 0x100: the data shadow
@@ -298,7 +303,7 @@ reg [31:0] ld_addr_sh = 32'd0;               // 0x104: the last command
 wire       mix_ld_rdy = (HW_MIXER != 0) ? mix_ld_ready_w : 1'b1;
 wire       mix_ld_we = ld_go && ~ld_is_tag && mix_ld_rdy;
 wire       mix_ld_tag_we = ld_go && ld_is_tag && mix_ld_rdy;
-wire [18:0] mix_ld_tag = ld_tg;
+wire [MIX_TAG_W-1:0] mix_ld_tag = ld_tg;
 
 /* the SDRAM path: the CPU alone (HW_MIXER=0) or the arbiter's memory port */
 wire        sd_cyc, sd_stb, sd_we;
@@ -827,9 +832,14 @@ end else begin : g_mixer
 		.out_ready(mix_out_ready), .busy(), .frames(), .dropped()
 	);
 
-	/* one frame per 48 kHz tick, into the shared FIFO, one writer at a time */
+	/* One frame per 48 kHz tick, into the shared FIFO, one writer at a time:
+	   the mixer writes only while neither the SID nor the AY owns the output.
+	   It does not lose the frame on a conflict, it stalls in its S_OUT state
+	   (out_ready=0) and the core counts every tick it could not deliver in
+	   `dropped` (mixer status 0xE8 bits 23:8), so a conflict is visible and the
+	   SID/AY paths are untouched. */
 	assign mix_out_ready = mix_en && !aud_full && !halted && !aud_we &&
-	                       !(aud_tick && sid_active);
+	                       !sid_active && !ay_active;
 
 	/* ---- the cache load port (M3b-1b): one command, held until ld_ready ---- */
 	always @(posedge clk) begin
@@ -837,18 +847,18 @@ end else begin : g_mixer
 			ld_go <= 1'b0;
 			ld_is_tag <= 1'b0;
 			ld_sl <= 1'b0;
-			ld_v <= 5'd0;
+			ld_v <= {MIX_VOICE_AW{1'b0}};
 			ld_w <= 3'd0;
-			ld_tg <= 19'd0;
+			ld_tg <= {MIX_TAG_W{1'b0}};
 			ld_val <= 1'b0;
 			ld_dt <= 32'd0;
 		end else if (ld_cmd_wr) begin
 			ld_go <= 1'b1;
 			ld_is_tag <= ld_addr_sh[9];
 			ld_sl <= ld_addr_sh[5];
-			ld_v <= ld_addr_sh[4:0];
+			ld_v <= ld_addr_sh[MIX_VOICE_AW-1:0];
 			ld_w <= ld_addr_sh[8:6];
-			ld_tg <= ld_addr_sh[30:12];
+			ld_tg <= ld_addr_sh[30:12];      /* addr[23:5] of the 24-bit sample address */
 			ld_val <= ld_addr_sh[10];
 			ld_dt <= ld_data_sh;
 		end else if (ld_go && mix_ld_rdy) begin
@@ -939,6 +949,11 @@ always @(posedge clk) begin
 		ms_cnt <= 17'd0;
 		us <= 32'd0;
 		us_div <= 7'd0;
+		/* the IRQ configuration is part of the CPU-visible state: reset it with
+		   the CPU so a restarted program cannot inherit an enabled interrupt */
+		irq_en <= 1'b0;
+		irq_src <= 1'b0;
+		irq_div <= 16'd0;
 	end else begin
 		cycles <= cycles + 32'd1;
 		if (ms_cnt == MS_DIV - 17'd1) begin ms_cnt <= 17'd0; ms <= ms + 32'd1; end

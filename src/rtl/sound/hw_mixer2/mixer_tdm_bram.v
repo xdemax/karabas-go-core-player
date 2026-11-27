@@ -22,10 +22,16 @@
    4: { len[15:0], 12'b0, flags[3:0] } flags: 0 active, 1 8-bit, 2 loop, 3 done
    5: { ramp_len[5:0], delta_r[12:0], delta_l[12:0] } ramp_len = frames left
    6: { target_l[15:0], target_r[15:0] }  stored Q7.8, used at ramp end
-   7: reserved
+   7: base[23:0]  SDRAM address of the sample in 16-bit samples (M3b-1b)
 
  A second read port serves the MMIO window (live pos of the selected voice via the
  idle port A, live flags via port B), so the engine keeps its own port.
+
+ M3b-1b: word 7 is the 24-bit base address of the voice's sample in SDRAM (in
+ 16-bit samples). With USE_EXT_SAMPLES=1 every address handed to the cache is
+ absolute: cs_addr = base + index, and cs_len/cs_loop_* are base + offset, so the
+ prefetch guard works with absolute addresses. The base is read once per voice
+ and frame (two extra clocks per voice), the internal-RAM mode ignores it.
 
  M3b-0: USE_EXT_SAMPLES=1 replaces the internal sample RAM with the line-cache
  read port cs_req/cs_voice/cs_addr/cs_bwd and cs_len/loop_s/loop_e out, with
@@ -164,6 +170,7 @@ module mixer_tdm_bram #(
 	reg [15:0] loop_s, loop_e;
 	reg [15:0] len;
 	reg [3:0] flags;
+	reg [EXT_AW-1:0] sbase;         /* word 7: sample address in SDRAM */
 	reg signed [12:0] ramp_dl, ramp_dr;
 	reg [5:0] ramp_len;
 	reg [15:0] tl, tr;              /* ramp target, stored Q7.8 */
@@ -208,11 +215,14 @@ module mixer_tdm_bram #(
 	   is combinational: S_FETCH asks for the sample at pos, S_F1 for its successor.
 	   Both are exactly one BRAM wait slot long, which is the cache's 2-clock
 	   latency (data is sampled in S_F1/S_F2). */
-	wire [EXT_AW-1:0] ext_len    = {{(EXT_AW-16){1'b0}}, len};
-	wire [EXT_AW-1:0] ext_loop_s = {{(EXT_AW-16){1'b0}}, loop_s};
-	wire [EXT_AW-1:0] ext_loop_e = {{(EXT_AW-16){1'b0}}, loop_e};
-	wire [EXT_AW-1:0] ext_idx    = {{(EXT_AW-16){1'b0}}, idx};
-	wire [EXT_AW-1:0] ext_fetch  = {{(EXT_AW-16){1'b0}}, pos[31:16]};
+	/* M3b-1b: absolute addresses = base (word 7) + the local index. The internal
+	   sample RAM addresses only SAMPLE_AW bits, so there the base is forced to 0. */
+	wire [EXT_AW-1:0] ext_sbase = USE_EXT_SAMPLES ? sbase : {EXT_AW{1'b0}};
+	wire [EXT_AW-1:0] ext_len    = ext_sbase + {{(EXT_AW-16){1'b0}}, len};
+	wire [EXT_AW-1:0] ext_loop_s = ext_sbase + {{(EXT_AW-16){1'b0}}, loop_s};
+	wire [EXT_AW-1:0] ext_loop_e = ext_sbase + {{(EXT_AW-16){1'b0}}, loop_e};
+	wire [EXT_AW-1:0] ext_idx    = ext_sbase + {{(EXT_AW-16){1'b0}}, idx};
+	wire [EXT_AW-1:0] ext_fetch  = ext_sbase + {{(EXT_AW-16){1'b0}}, pos[31:16]};
 	wire [EXT_AW-1:0] ext_next   = (lp_ok && idx_p1 >= loop_e) ? ext_loop_s :
 	                              (!lp_ok && idx_p1 >= len)    ? ext_idx :
 	                                                             ext_idx + 1'b1;
@@ -246,6 +256,7 @@ module mixer_tdm_bram #(
 			tl <= 0; tr <= 0;
 			ramp_dl <= 0; ramp_dr <= 0; ramp_len <= 0;
 			ext_wait <= 4'd0;
+			sbase <= 0;
 		end else begin
 			eng_we <= 1'b0;
 			tick_d <= tick;
@@ -309,7 +320,8 @@ module mixer_tdm_bram #(
 							ramp_len <= state_rdata[31:26];
 						end
 						3'd6: {tl, tr} <= state_rdata;
-						default: ;          /* word 7 is reserved */
+						3'd7: sbase <= state_rdata[EXT_AW-1:0];
+						default: ;
 					endcase
 					if (rd == 3'd4) begin
 						if (!state_rdata[0]) st <= S_NEXT;   /* done/inactive: skip the voice */
@@ -318,6 +330,9 @@ module mixer_tdm_bram #(
 							st <= S_DEC2;
 						end
 					end else if (rd == 3'd6) begin
+						state_raddr <= base + 3'd7;          /* base word, then fetch */
+						st <= S_DEC2;
+					end else if (rd == 3'd7) begin
 						st <= S_FETCH;
 					end else begin
 						state_raddr <= base + rd + 1'b1;
