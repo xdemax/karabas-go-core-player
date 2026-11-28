@@ -23,7 +23,7 @@
 #include "spi.h"
 
 #define ROWS ui_list_rows()
-#define HEAVY_CHANNELS 32       // up to 32 channels the meters run (an32 has 32; the HW path is cheap)
+#define HEAVY_CHANNELS 64       // up to 64 channels: two rows of 32 half-height bars
 
 static browser_t br;
 static char msg[64] = "ready";
@@ -200,8 +200,11 @@ static void np_begin(const fmt_module_t *m, const char *name) {
   np_copy(m, name);
 }
 
+/* No info_begin() here: this runs after the engine has started and already
+ * published the track length (the IT duration probe). Resetting it here made
+ * every IT track show 0:01 and a full progress bar. */
 static void np_set(const fmt_module_t *m, const char *name) {
-  np_on = 1; np_start = R_US; np_us = 0; info_begin();
+  np_on = 1; np_start = R_US; np_us = 0;
   np_copy(m, name);
 }
 
