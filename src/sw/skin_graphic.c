@@ -58,7 +58,7 @@ static char last_path[FS_PATH_MAX];
 static int marq_off, marq_dir = 1;
 static uint32_t marq_t;
 static int last_prog = -1, disp_vu_l, disp_vu_r;
-static int disp_ch[32], disp_bands[SP_BARS];
+static int disp_ch[FMT_CHANNELS], disp_bands[SP_BARS];
 static int peak_bands[SP_BARS], cap_lo[SP_BARS], cap_hi[SP_BARS], peak_hold[SP_BARS];
 static int spec_off;
 static int chan_off;
@@ -236,19 +236,32 @@ static void draw_spectrum_grid(void) {
   gfx_fill(SP_X, SP_BASE + 1, SP_W, 1, c_line);
 }
 
+/* up to 32 channels in one row; 64 in two rows of 32 with half-height bars
+   (the panel area is the same: y 202..254) */
+static void chan_geom(int n, int *rows, int *per, int *h, int *base0) {
+  *rows = (n > 32) ? 2 : 1;
+  *per = (*rows == 2) ? 32 : n;
+  *h = (*rows == 2) ? 24 : 52;
+  *base0 = (*rows == 2) ? 226 : 254;
+}
+
 static void draw_channels_tracks(const player_view_t *v) {
   int n = v->channels;
+  int rows, per, h, base0;
   if (n < 0) n = 0;
-  if (n > 32) n = 32;
+  if (n > FMT_CHANNELS) n = FMT_CHANNELS;
   if (!n) return;
+  chan_geom(n, &rows, &per, &h, &base0);
   int bw = 8, gap = 2;
-  int total = n * bw + (n - 1) * gap;
-  if (total > PW) { bw = 5; gap = 1; total = n * bw + (n - 1) * gap; }
-  int x0 = PX + (PW - total) / 2;
-  int base = 254, h = 52;
-  for (int c = 0; c < n; c++) {
-    int bx = x0 + c * (bw + gap);
-    gfx_fill(bx, base - h, bw, h, c_grid);
+  if (per * bw + (per - 1) * gap > PW) { bw = 5; gap = 1; }
+  for (int r = 0; r < rows; r++) {
+    int cnt = n - r * per;
+    if (cnt > per) cnt = per;
+    int total = cnt * bw + (cnt - 1) * gap;
+    int x0 = PX + (PW - total) / 2;
+    int base = base0 + r * 28;
+    for (int c = 0; c < cnt; c++)
+      gfx_fill(x0 + c * (bw + gap), base - h, bw, h, c_grid);
   }
 }
 
@@ -263,7 +276,7 @@ static void draw_player_static(const player_view_t *v) {
   gfx_fill(RIGHT_X, BODY_Y, RIGHT_W, BODY_H, c_panel);
   gfx_fill(RIGHT_X - 1, BODY_Y, 1, BODY_H, c_line);
 
-  for (int i = 0; i < 32; i++) disp_ch[i] = 0;
+  for (int i = 0; i < FMT_CHANNELS; i++) disp_ch[i] = 0;
   for (int i = 0; i < SP_BARS; i++) {
     disp_bands[i] = 0;
     peak_bands[i] = 0;
@@ -476,26 +489,33 @@ static void update_channels(const player_view_t *v) {
     draw_channels_tracks(v);
   }
   int n = v->channels;
+  int rows, per, h, base0;
   if (n < 0) n = 0;
-  if (n > 32) n = 32;
+  if (n > FMT_CHANNELS) n = FMT_CHANNELS;
   if (!n) return;
+  chan_geom(n, &rows, &per, &h, &base0);
   int bw = 8, gap = 2;
-  int total = n * bw + (n - 1) * gap;
-  if (total > PW) { bw = 5; gap = 1; total = n * bw + (n - 1) * gap; }
+  if (per * bw + (per - 1) * gap > PW) { bw = 5; gap = 1; }
+  for (int r = 0; r < rows; r++) {
+  int cnt = n - r * per;
+  if (cnt > per) cnt = per;
+  int total = cnt * bw + (cnt - 1) * gap;
   int x0 = PX + (PW - total) / 2;
-  int base = 254, h = 52;
-  for (int c = 0; c < n; c++) {
+  int base = base0 + r * 28;
+  for (int c = 0; c < cnt; c++) {
+    int cc = r * per + c;
     int bx = x0 + c * (bw + gap);
-    int t = v->vu[c];
-    int old = disp_ch[c];
+    int t = v->vu[cc];
+    int old = disp_ch[cc];
     int nv = old;
     if (t > nv) nv = t;
     else { nv -= 10; if (nv < t) nv = t; }
-    disp_ch[c] = nv;
+    disp_ch[cc] = nv;
     int oh = h * old / 255;
     int nh = h * nv / 255;
     if (nh > oh) gfx_fill(bx, base - nh, bw, nh - oh, c_vu);
     else if (nh < oh) gfx_fill(bx, base - oh, bw, oh - nh, c_grid);
+  }
   }
 }
 

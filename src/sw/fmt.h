@@ -8,7 +8,7 @@
 typedef void (*play_progress_t)(uint32_t done, uint32_t total);
 
 #define FMT_BANDS 32
-#define FMT_CHANNELS 32
+#define FMT_CHANNELS 64
 
 typedef struct {
   int channels;
