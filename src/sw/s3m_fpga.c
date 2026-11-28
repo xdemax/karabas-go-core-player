@@ -66,6 +66,7 @@ typedef struct {
   int chan_slide;           /* Nxy parameter memory */
   int pan_slide;            /* Pxy parameter memory */
   int offset;               /* Oxx sample offset in 256-frame units */
+  int hi_offset;            /* SAx: high offset in 65536-frame units */
   int offset_set;           /* the next note starts at `offset` */
   uint32_t prev_offset;     /* kST3OffsetWithoutInstrument: offset for later notes */
   int retrig_speed;         /* Qxy: retrigger every y ticks (0 = off) */
@@ -585,13 +586,13 @@ static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
   if (note > 0 && note < 254) {
     uint32_t c2spd = v->c2spd ? v->c2spd : 8363;
     const s3m_sample_t *sm = (v->smp >= 0 && v->smp < 99) ? &m->smp[v->smp] : 0;
-    uint32_t start = 0;
+    uint32_t start = (uint32_t) v->hi_offset << 16;   /* SAx high offset */
     if (v->offset_set) {                     /* Oxx in this cell */
-      start = (uint32_t) v->offset << 8;
+      start += (uint32_t) v->offset << 8;
       v->offset_set = 0;
     } else if (cell_instr <= 0 && v->prev_offset) {
       /* kST3OffsetWithoutInstrument: a note without an instrument recalls it */
-      start = v->prev_offset << 8;
+      start += v->prev_offset << 8;
     }
     if (cell_instr > 0) v->prev_offset = 0;  /* a note with an instrument clears it */
     /* an offset past the sample restarts a looped sample at its loop point;
@@ -1002,10 +1003,23 @@ static void s3m_cell(s3m_module_t *m, int ch, uint8_t note, uint8_t instr,
                     case 0x6: break;                                     /* S6x fine tremolo (tick handler) */
                     case 0x8: v->pan = (par & 0x0F) * 17; v->surround = 0;
                               m->panning[ch] = v->pan; break;               /* S8x pan */
-                    case 0x9: v->pan = 128; v->surround = 1;
-                              m->panning[ch] = v->pan; break;               /* S9x surround */
-                    case 0xA: v->pan = 128; v->surround = 1;
-                              m->panning[ch] = v->pan; break;               /* SAx surround */
+                    /* S9x: sound control.  S90 = surround off, S91 = surround
+                       on with centre panning; other S9 subcommands are MPT
+                       extensions that ST3 does not use. */
+                    case 0x9:
+                      if ((par & 0x0F) == 0) { v->surround = 0; }
+                      else if ((par & 0x0F) == 1) {
+                        v->surround = 1;
+                        v->pan = 128;
+                        m->panning[ch] = v->pan;
+                      }
+                      break;
+                    /* SAx: high sample offset (Snd_fx.cpp:5389-5398), not
+                       surround.  With a note in the same cell it also moves
+                       the position to param << 16 frames. */
+                    case 0xA:
+                      v->hi_offset = par & 0x0F;
+                      break;
                     case 0xC:                                   /* SCx note cut */
                       /* ST3 does not cut a note with SC0 (libopenmpt:5413) */
                       if ((par & 0x0F) == 0) break;

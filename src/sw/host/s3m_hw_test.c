@@ -202,11 +202,23 @@ static void test_effects(void)
   seq_setup(1);
   seq_run(1);
   CHECK(s3m_mod.vox[0].pan == 255, "X80 -> right, got %d", s3m_mod.vox[0].pan);
-  pat_rows[0][3] = 0x13; pat_rows[0][4] = 0xA0;
+  /* S91 is surround (centre + flag); SAx is a high sample offset, not
+     surround (libopenmpt Snd_fx.cpp:5389-5398, 5438-5441). */
+  pat_rows[0][3] = 0x13; pat_rows[0][4] = 0x91;
   seq_setup(1);
   seq_run(1);
   CHECK(s3m_mod.vox[0].pan == 128 && s3m_mod.vox[0].surround,
-        "SAx surround -> centre + flag");
+        "S91 surround -> centre + flag");
+  pat_rows[0][3] = 0x13; pat_rows[0][4] = 0x90;
+  seq_setup(1);
+  seq_run(1);
+  CHECK(!s3m_mod.vox[0].surround, "S90 surround off");
+  pat_rows[0][3] = 0x13; pat_rows[0][4] = 0xA3;
+  seq_setup(1);
+  seq_run(1);
+  CHECK(s3m_mod.vox[0].hi_offset == 3 && !s3m_mod.vox[0].surround,
+        "SAx sets the high offset, not surround (%d/%d)",
+        s3m_mod.vox[0].hi_offset, s3m_mod.vox[0].surround);
 
   // a note takes the channel panning (the old code forced 128 here)
   rows_default(0xFF);
