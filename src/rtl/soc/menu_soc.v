@@ -650,19 +650,28 @@ wire aud_any_we = aud_we || aud_sid_we || aud_mix_we;
 
 /* Output level tap: the peak |mix_l|/|mix_r| with a ~85 ms decay, so the CPU
    (30 Hz UI) reads a real meter value instead of guessing from the voices.
-   Read 0x110 -> {peak_r, peak_l}. No clear needed: it decays by itself. */
+   Read 0x110 -> {peak_r, peak_l}. Two pipeline stages (the frame, then the
+   decayed peak) keep this logic off the mixer's critical paths. */
+reg  [15:0] tap_l, tap_r;
 reg  [15:0] mix_peak_l, mix_peak_r;
-wire [15:0] mix_abs_l = mix_l[15] ? (~mix_l + 16'd1) : mix_l;
-wire [15:0] mix_abs_r = mix_r[15] ? (~mix_r + 16'd1) : mix_r;
-wire [15:0] mix_dec_l = mix_peak_l - (mix_peak_l >> 12);
-wire [15:0] mix_dec_r = mix_peak_r - (mix_peak_r >> 12);
+reg  [15:0] mix_dec_l, mix_dec_r;
+wire [15:0] tap_abs_l = tap_l[15] ? (~tap_l + 16'd1) : tap_l;
+wire [15:0] tap_abs_r = tap_r[15] ? (~tap_r + 16'd1) : tap_r;
 always @(posedge clk) begin
 	if (reset) begin
+		tap_l <= 16'd0;
+		tap_r <= 16'd0;
 		mix_peak_l <= 16'd0;
 		mix_peak_r <= 16'd0;
+		mix_dec_l <= 16'd0;
+		mix_dec_r <= 16'd0;
 	end else if (aud_mix_we) begin
-		mix_peak_l <= (mix_abs_l > mix_dec_l) ? mix_abs_l : mix_dec_l;
-		mix_peak_r <= (mix_abs_r > mix_dec_r) ? mix_abs_r : mix_dec_r;
+		tap_l <= mix_l;
+		tap_r <= mix_r;
+		mix_dec_l <= mix_peak_l - (mix_peak_l >> 12);
+		mix_dec_r <= mix_peak_r - (mix_peak_r >> 12);
+		mix_peak_l <= (tap_abs_l > mix_dec_l) ? tap_abs_l : mix_dec_l;
+		mix_peak_r <= (tap_abs_r > mix_dec_r) ? tap_abs_r : mix_dec_r;
 	end
 end
 wire [31:0] aud_wdat_m = sid_active ? {sid_l, sid_r} :
