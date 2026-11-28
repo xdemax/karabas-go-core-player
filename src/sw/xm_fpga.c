@@ -817,6 +817,33 @@ static void run_effect(xchan_t *c, int tick) {
   if (c->period > 31999) c->period = 31999;      // kFT2Periods clamp
 }
 
+// One XM pattern cell.  Pattern data may be truncated (smaller packed size
+// than rows*channels); libopenmpt then reads zero bytes past the end, i.e.
+// every remaining cell is empty.  We must do the same and still run the
+// channel's per-tick state, otherwise envelopes pause and the previous row's
+// effect keeps running.
+static void read_cell(const uint8_t **pp, const uint8_t *end,
+                      int *note, int *ins, int *vol, int *eff, int *par) {
+  const uint8_t *p = *pp;
+  *note = *ins = *vol = *eff = *par = 0;
+  if (p >= end) return;
+  {
+    uint8_t b = *p++;
+    if (b & 0x80) {
+      if (b & 1) { if (p >= end) { *pp = end; return; } *note = *p++; }
+      if (b & 2) { if (p >= end) { *pp = end; return; } *ins = *p++; }
+      if (b & 4) { if (p >= end) { *pp = end; return; } *vol = *p++; }
+      if (b & 8) { if (p >= end) { *pp = end; return; } *eff = *p++; }
+      if (b & 16) { if (p >= end) { *pp = end; return; } *par = *p++; }
+    } else {
+      if (p + 4 > end) { *pp = end; return; }
+      *note = b; *ins = p[0]; *vol = p[1]; *eff = p[2]; *par = p[3];
+      p += 4;
+    }
+  }
+  *pp = p;
+}
+
 static void parse_row(void) {
   int pat = X.orders[X.order];
   const uint8_t *p, *end;
@@ -829,39 +856,14 @@ static void parse_row(void) {
   if (X.row >= rows) return;
   for (int r = 0; r < X.row; r++) {
     for (int c = 0; c < X.chn; c++) {
-      if (p >= end) return;
-      uint8_t b = *p++;
-      if (b & 0x80) {
-        int n = 0;
-        if (b & 1) n++;
-        if (b & 2) n++;
-        if (b & 4) n++;
-        if (b & 8) n++;
-        if (b & 16) n++;
-        if (p + n > end) return;
-        p += n;
-      } else {
-        if (p + 4 > end) return;
-        p += 4;
-      }
+      int note, inst, vol, eff, par;
+      read_cell(&p, end, &note, &inst, &vol, &eff, &par);
     }
   }
   for (int c = 0; c < X.chn; c++) {
     xchan_t *ch = &X.ch[c];
-    if (p >= end) return;
-    uint8_t b = *p++;
     int note = 0, inst = 0, vol = 0, eff = 0, par = 0;
-    if (b & 0x80) {
-      if (b & 1) { if (p >= end) return; note = *p++; }
-      if (b & 2) { if (p >= end) return; inst = *p++; }
-      if (b & 4) { if (p >= end) return; vol = *p++; }
-      if (b & 8) { if (p >= end) return; eff = *p++; }
-      if (b & 16) { if (p >= end) return; par = *p++; }
-    } else {
-      if (p + 4 > end) return;
-      note = b; inst = p[0]; vol = p[1]; eff = p[2]; par = p[3];
-      p += 4;
-    }
+    read_cell(&p, end, &note, &inst, &vol, &eff, &par);
     ch->eff = (uint8_t) eff;
     ch->par = (uint8_t) par;
     ch->volcol = (uint8_t) vol;
@@ -874,12 +876,12 @@ static void parse_row(void) {
     ch->pend_note = ch->pend_ins = 0;
     ch->retrig_count = 0;
     ch->note_delay = 0;
+    ch->vib_on = (eff == 0x04 || eff == 0x06 || (vol >= 0xB0 && vol <= 0xBF));
+    ch->trem_on = (eff == 0x07);
     if (eff == 0x1D) {
       ch->tremor_count |= 0x80;
       if (par) ch->tremor_param = par;
     }
-    ch->vib_on = (eff == 0x04 || eff == 0x06 || (vol >= 0xB0 && vol <= 0xBF));
-    ch->trem_on = (eff == 0x07);
 
     if (eff == 0x0E && (par >> 4) == 0x0D) {
       int d = par & 15;
