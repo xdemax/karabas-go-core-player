@@ -1673,6 +1673,34 @@ void fpga_xm_audio(fmt_audio_t *o) {
   o->level_r = X.last_r;
   o->peak_l = X.peak_l;
   o->peak_r = X.peak_r;
+#if IT_HW_MIX
+  if (xm_hw) {
+    /* There is no mixer tap: build a plausible spectrum from the voices
+       themselves (pitch from step, level from the Q7.8 gain). It is an
+       estimate, but it moves with the music and costs nothing. */
+    static const uint16_t bnd[33] = {
+      40, 48, 58, 70, 85, 102, 123, 148, 179, 216, 260, 314, 378, 456,
+      550, 663, 800, 965, 1163, 1403, 1692, 2040, 2460, 2967, 3578, 4314,
+      5203, 6274, 7566, 9124, 11002, 13268, 16000
+    };
+    memset(o->bands, 0, FMT_BANDS);
+    for (int c = 0; c < X.chn && c < XM_HW_VOICES; c++) {
+      const xchan_t *ch = &X.ch[c];
+      int g, b;
+      uint32_t hz;
+      if (!ch->active || !ch->hw_data || !ch->step) continue;
+      g = ((int) xm_hw_gl[c] + (int) xm_hw_gr[c]) >> 1;      /* Q7.8 */
+      hz = (uint32_t) (((uint64_t) ch->step * 48000u) >> 16);  /* playback Hz */
+      if (hz < bnd[0]) hz = bnd[0];
+      for (b = 0; b < 32 && hz >= bnd[b + 1]; b++) { }
+      {
+        int add = g >> 5;                    /* a full voice ~ 127 */
+        int v = o->bands[b] + add;
+        o->bands[b] = (uint8_t) (v > 255 ? 255 : v);
+      }
+    }
+  } else
+#endif
   analysis_bands(o->bands, FMT_BANDS);
   memcpy(o->vu, X.vu, sizeof(o->vu));
   o->volume = X.vol;
