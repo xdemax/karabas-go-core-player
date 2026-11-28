@@ -676,6 +676,13 @@ always @(posedge clk) begin
 		mix_dec_r <= mix_peak_r - (mix_peak_r >> 12);
 		mix_peak_l <= (tap_abs_l > mix_dec_l) ? tap_abs_l : mix_dec_l;
 		mix_peak_r <= (tap_abs_r > mix_dec_r) ? tap_abs_r : mix_dec_r;
+	end else if (aud_tick) begin
+		/* no writes (track change, stop, loading): let the peak fall too, or
+		   the meter would hang at the previous track's level */
+		mix_peak_l <= mix_dec_l;
+		mix_peak_r <= mix_dec_r;
+		mix_dec_l <= mix_peak_l - (mix_peak_l >> 12);
+		mix_dec_r <= mix_peak_r - (mix_peak_r >> 12);
 	end
 end
 
