@@ -741,15 +741,21 @@ static void s3m_tick_effects(s3m_module_t *m) {
         if (par & 15) v->vib_depth = (eff == 0x15) ? (par & 15) << 2   /* kST3VibratoMemory */
                                                    : (par & 15) << 2;
       }
-      if (tick) {
+      {
         int amp = s3m_wave_delta(v->vib_wave, v->vib_pos);
         /* Sndmix.cpp:1738: vdelta = -(delta * depth) / (1 << vdepth),
-           vdepth = 6 (Hxy) or 8 (Uxy); depth is stored *4 like the reference. */
-        int32_t d = (((int32_t) amp * v->vib_depth) >> ((eff == 0x15) ? 8 : 6));
+           vdepth = 6 (Hxy) or 8 (Uxy); depth is stored *4 like the reference.
+           DoFreqSlide (Snd_fx.cpp:6326) does `period -= vdelta`, and the
+           reference divides with C truncation towards zero, not an arithmetic
+           shift (a negative delta otherwise lands one period unit lower). */
+        int32_t den = (eff == 0x15) ? 256 : 64;
+        int32_t d = ((int32_t) amp * v->vib_depth) / den;
         int32_t np = (int32_t) v->per + d;
         v->per = np > 0 ? (uint32_t) np : 1;
         s3m_apply_period(v);
-        v->vib_pos += (uint32_t) (v->vib_speed ? v->vib_speed : 1);
+        /* Sndmix.cpp:1667: ST3_SONG_FIRSTTICK applies the delta but does not
+           advance the phase on tick 0 (advancePosition). */
+        if (tick) v->vib_pos += (uint32_t) (v->vib_speed ? v->vib_speed : 1);
       }
     }
     if (eff == 0x09) {                             /* Ixy tremor: on x+1, off y+1 */
@@ -770,10 +776,10 @@ static void s3m_tick_effects(s3m_module_t *m) {
       }
       {
         int amp = s3m_wave_delta(v->trm_wave, v->trm_pos);
-        /* S6x: the same depth formula at 1/4 amplitude (>>2 on the depth) */
-        /* Same scale as the reference (delta +-127, attenuation 1<<6). */
-        trem_add = fine ? (((int32_t) amp * v->trm_dep) >> 8)
-                        : (((int32_t) amp * v->trm_dep) >> 6);
+        /* Same scale as the reference (delta +-127, attenuation 1<<6,
+           Sndmix.cpp:952, C division truncating towards zero). */
+        trem_add = fine ? (((int32_t) amp * v->trm_dep) / 256)
+                        : (((int32_t) amp * v->trm_dep) / 64);
         if (tick) v->trm_pos += (uint32_t) (v->trm_spd ? v->trm_spd : 1);
       }
     }
