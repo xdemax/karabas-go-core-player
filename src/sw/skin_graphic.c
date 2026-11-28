@@ -489,6 +489,8 @@ static void update_meter(int32_t peak, int y, int *disp) {
 
 static uint32_t chan_hit_us[FMT_CHANNELS];   /* the last strong hit of a channel */
 static int chan_flash_h[FMT_CHANNELS];       /* the height of the explosion bar */
+static int chan_cap[FMT_CHANNELS];           /* the falling peak height, px */
+static int chan_cap_drawn[FMT_CHANNELS];     /* where the peak line was drawn */
 
 static void update_channels(const player_view_t *v) {
   if (!v->spectrum) {
@@ -514,21 +516,8 @@ static void update_channels(const player_view_t *v) {
   int dec = decay_units(&dyn_us, 110);      /* time-based, the panel rate varies */
   uint32_t now = R_US;
 
-  /* While a hit ring is alive the whole block is repainted, so the ring can be
-     removed cleanly next frame (a rhythm-game style burst around the bar top). */
-  {
-    static int ring_prev;
-    int live = 0;
-    for (int i = 0; i < n; i++) {
-      uint32_t ph = chan_hit_us[i] ? (now - chan_hit_us[i]) : 0xFFFFFFFFu;
-      if (ph < 240000u) { live = 1; break; }
-    }
-    if (live || ring_prev) {
-      gfx_fill(PX, 202, PW, 58, c_panel);   /* the ring and the bars, no tracks */
-      for (int i = 0; i < FMT_CHANNELS; i++) disp_ch[i] = 0;
-    }
-    ring_prev = live;
-  }
+  /* The bars are redrawn in place: no background tracks, no overlays that need
+     a block repaint. */
   if (per * bw + (per - 1) * gap > PW) { bw = 5; gap = 1; }
   for (int r = 0; r < rows; r++) {
   int cnt = n - r * per;
@@ -580,25 +569,31 @@ static void update_channels(const player_view_t *v) {
     }
     int oh = h * old / 255;
     int nh = h * nv / 255;
-    if (chan_hit_us[cc]) {
-      uint32_t ph = now - chan_hit_us[cc];
-      if (ph < 240000u) {
-        int top = base - nh;
-        int r = 1 + (int) (ph / 55000u);
-        if (top - r < 203) top = 203 + r;      /* keep the ring inside the block */
-        uint8_t gc = (ph < 70000u) ? c_white : (ph < 150000u ? c_gold : c_hot);
-        gfx_fill(bx - r, top - r, bw + 2 * r, 1, gc);
-        gfx_fill(bx - r, top - r, 1, 2 * r, gc);
-        gfx_fill(bx + bw + r - 1, top - r, 1, 2 * r, gc);
-        gfx_fill(bx - r, top + r - 1, bw + 2 * r, 1, gc);
+
+    /* the falling peak: a thin line above the bar that holds, then drops */
+    {
+      int cap = chan_cap[cc];
+      if (nh >= cap) cap = nh;
+      else if (cap > nh) cap--;
+      if (cap < nh) cap = nh;
+      if (cap > h) cap = h;
+      chan_cap[cc] = cap;
+      if (chan_cap_drawn[cc] && chan_cap_drawn[cc] != cap) {
+        int d = chan_cap_drawn[cc];
+        gfx_fill(bx, base - d, bw, 1, (d > nh) ? c_panel : c_bar);
+        chan_cap_drawn[cc] = 0;
+      }
+      if (cap > nh + 1 && cap <= h) {
+        gfx_fill(bx, base - cap, bw, 1, c_white);
+        chan_cap_drawn[cc] = cap;
       }
     }
     if (chan_flash_h[cc]) {
       int cf = chan_flash_h[cc];
-      if (cf > nh) gfx_fill(bx, base - cf, bw, cf - nh, c_grid);
+      if (cf > nh) gfx_fill(bx, base - cf, bw, cf - nh, c_panel);
       chan_flash_h[cc] = 0;
     }
-    if (nh < oh) gfx_fill(bx, base - oh, bw, oh - nh, c_grid);
+    if (nh < oh) gfx_fill(bx, base - oh, bw, oh - nh, c_panel);
     if (force) {
       if (nh > 0) gfx_fill(bx, base - nh, bw, nh, col);
     } else if (nh > oh) {
