@@ -362,13 +362,12 @@ static int s3m_load_samples(const uint8_t *buf, uint32_t size, s3m_module_t *m,
   return 0;
 }
 
-/* MikMod's tables (the engine that plays this file correctly): Amiga periods,
- * vibrato table, rate = 8363*1712/period. Effects work on the period, not on a
- * frequency ratio. */
-static const uint16_t s3m_amiga[24] = {
-  0x6b00,0x6800,0x6500,0x6220,0x5f50,0x5c80,0x5a00,0x5740,
-  0x54d0,0x5260,0x5010,0x4dc0,0x4b90,0x4960,0x4750,0x4540,
-  0x4350,0x4160,0x3f90,0x3dc0,0x3c10,0x3a40,0x38b0,0x3700
+/* ST3's own period table.  MikMod's Amiga periods are up to 0.1% off on some
+ * notes (e.g. 1525 instead of 1524 for D), which is enough to drift the phase
+ * of a tonal sample by several samples per note.  Effects still work on the
+ * period, not on a frequency ratio. */
+static const uint16_t s3m_freqtab[12] = {
+  1712,1616,1524,1440,1356,1280,1208,1140,1076,1016,960,907
 };
 static const uint8_t s3m_vibtab[128] = {
     0,  6, 13, 19, 25, 31, 37, 44, 50, 56, 62, 68, 74, 80, 86, 92,
@@ -429,13 +428,15 @@ static uint32_t s3m_step_from_period(uint32_t per) {
   return step > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t) step;
 }
 
+/* libopenmpt's GetPeriodFromNote for S3M: 8363 * (FreqS3MTable[n%12] << 5) /
+ * (c5 << (n/12 + 1)), one 64-bit division with truncation (muldiv_unsigned).
+ * With c5 == 8363 and C-4 this is 8363*1712/8363 = 1712, the classic value. */
 static uint32_t s3m_period_from_n12(int n12, uint32_t c2spd) {
   if (n12 < 0) n12 = 0;
-  int n2 = n12 * 2;
-  int o = n2 / 24;
-  uint32_t p = s3m_amiga[n2 % 24];
-  uint32_t per = (uint32_t) (((uint64_t) 8363u * p) >> (o > 15 ? 15 : o));
-  per /= (c2spd ? c2spd : 8363u);
+  int o = n12 / 12 + 1;
+  uint64_t num = (uint64_t) 8363u * ((uint32_t) s3m_freqtab[n12 % 12] << 5);
+  uint64_t den = (uint64_t) (c2spd ? c2spd : 8363u) << (o > 15 ? 15 : o);
+  uint32_t per = (uint32_t) (num / den);
   return per ? per : 1;
 }
 
