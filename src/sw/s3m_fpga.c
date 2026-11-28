@@ -1452,13 +1452,18 @@ void s3m_fpga_audio(fmt_audio_t *o) {
   info_channel_reset();
   for (int i = 0; i < FMT_CHANNELS; i++) info_channel(i, s3m_vu[i]);
 #if IT_HW_MIX
-  /* Bands only: the L/R level is the universal DAC tap in player.c. */
-  if (s3m_hw) s3m_hw_analysis();
+  /* Bands only: the L/R level is the universal DAC tap in player.c, so the
+     per-format estimate is left empty when the FPGA mixes. */
+  if (s3m_hw) {
+    s3m_hw_analysis();
+  } else
 #endif
-  o->level_l = s3m_last_l;
-  o->level_r = s3m_last_r;
-  o->peak_l = s3m_peak_l;
-  o->peak_r = s3m_peak_r;
+  {
+    o->level_l = s3m_last_l;
+    o->level_r = s3m_last_r;
+    o->peak_l = s3m_peak_l;
+    o->peak_r = s3m_peak_r;
+  }
   o->volume = s3m_volume;
   o->paused = s3m_paused;
   for (int i = 0; i < FMT_CHANNELS; i++) o->vu[i] = s3m_vu[i];
