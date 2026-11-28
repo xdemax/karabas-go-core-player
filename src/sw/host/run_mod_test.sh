@@ -3,5 +3,5 @@
 set -e
 cd "$(dirname "$0")/.."
 cc -O1 -g -DHOST -Wall -Wno-unused-function -I. -Ifatfs -o host/mod_test \
-   host/mod_test.c mod_fpga.c analysis.c src.c
+   host/mod_test.c mod_fpga.c analysis.c src.c mixer.c player_info.c fastmix.c
 ./host/mod_test

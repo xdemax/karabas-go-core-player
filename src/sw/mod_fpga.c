@@ -39,13 +39,21 @@ typedef struct {
   uint16_t period, target;
   uint8_t note;              // 0..35
   uint8_t vol;               // 0..64
-  uint8_t pan;               // 0 left, 1 right
+  uint8_t vol_out;           // 0..64: vol after tremolo (the mixer uses this)
+  uint8_t pan;               // 0 left .. 255 right
   uint8_t active;
   uint8_t inst;              // 1..31
   uint8_t eff, par;
-  uint8_t vib_pos, vib_speed, vib_depth;
+  uint8_t vib_pos, vib_speed, vib_depth, vib_type;    // E4x
+  uint8_t trem_pos, trem_speed, trem_depth, trem_type; // 7xy, E7x
   uint8_t arp_x, arp_y;
   uint8_t port_speed, porta_up, porta_dn;
+  uint8_t gliss;             // E3x: snap portamento to semitones
+  uint8_t retrig;            // E9x: retrigger interval
+  uint8_t dly_on;            // EDx: the note is waiting for its tick
+  uint16_t dly_period;
+  uint8_t dly_inst;
+  uint8_t fine_up, fine_dn;  // EAx/EBx memory
   int8_t finetune;
 } mod_chan_t;
 
@@ -64,6 +72,10 @@ typedef struct {
   int tick_left, samples_per_tick;
   int pos_jump, pat_break, break_row;
   int loop_row, loop_count, loop_jump;
+  int pat_delay;              // EEx: extra passes over the current row
+  int replaying;              // the row is being replayed by EEx
+  int n_inst;                 // 15 for N.T., else 31
+  int loops;                  // wraps at the end of the order list (restart order)
   int active, ended;
   char err[48];
 } mod_t;
@@ -109,7 +121,7 @@ static int note_of(uint16_t period) {
 }
 
 static void set_sample(mod_chan_t *c, int inst) {
-  if (inst < 1 || inst > 31) return;
+  if (inst < 1 || inst > M.n_inst) return;
   mod_sample_t *s = &M.smp[inst - 1];
   c->data = s->data;
   c->len = s->len;
@@ -118,6 +130,48 @@ static void set_sample(mod_chan_t *c, int inst) {
   c->vol = s->vol;
   c->inst = (uint8_t) inst;
   c->finetune = s->finetune;
+}
+
+/* Start a note (new pitch, sample restarted from its beginning). */
+static void note_start(mod_chan_t *ch, int c, uint16_t period) {
+  ch->period = period;
+  ch->target = 0;
+  ch->note = (uint8_t) note_of(period);
+  ch->pos = 0;
+  ch->active = ch->data && ch->len ? 1 : 0;
+  ch->vib_pos = 0;
+  ch->trem_pos = 0;
+  if (ch->active) info_note(c, ch->note + 36, ch->inst, ch->vol);
+}
+
+/* Nearest semitone from the ProTracker period table (for E3x glissando). */
+static uint16_t snap_period(int per) {
+  int best = periods[0], bd = 0x7FFF;
+  for (int i = 0; i < 36; i++) {
+    int d = periods[i] - per;
+    if (d < 0) d = -d;
+    if (d < bd) { bd = d; best = periods[i]; }
+  }
+  return (uint16_t) best;
+}
+
+/* Vibrato/tremolo waveform value at phase pos (0..63), like ProTracker:
+ * 0 sine, 1 ramp down, 2 square, 3 random (OCP leaves the pitch alone). */
+static int wave_value(uint8_t type, uint8_t pos) {
+  switch (type & 3) {
+    case 1: return 255 - (int) (pos & 63) * 8;
+    case 2: return (pos & 32) ? -255 : 255;
+    case 3: return 0;
+    default: return (pos & 32) ? -(int) vib_tab[pos & 31] : (int) vib_tab[pos & 31];
+  }
+}
+
+/* Scaled waveform offset. The sign is applied after the shift so a negative
+ * amplitude does not round away from zero by one unit. */
+static int wave_delta(uint8_t type, uint8_t pos, int depth, int shift) {
+  int v = wave_value(type, pos);
+  if (v < 0) { v = -v; return -((v * depth) >> shift); }
+  return (v * depth) >> shift;
 }
 
 static void parse_row(void) {
@@ -129,26 +183,74 @@ static void parse_row(void) {
     uint8_t b0 = p[0], b1 = p[1], b2 = p[2], b3 = p[3];
     int inst = (b0 & 0xF0) | (b2 >> 4);
     uint16_t period = (uint16_t) (((b0 & 0x0F) << 8) | b1);
-    ch->eff = b2 & 0x0F;
-    ch->par = b3;
+    int eff = b2 & 0x0F;
+    int ex = b3 >> 4, ey = b3 & 0x0F;
 
-    if (inst) set_sample(ch, inst);
-    if (period) {
-      if (ch->eff == 0x3 || ch->eff == 0x5) {
-        ch->target = period;
-      } else {
-        ch->period = period;
-        ch->target = 0;
-        ch->note = (uint8_t) note_of(period);
-        ch->pos = 0;
-        ch->active = ch->data && ch->len ? 1 : 0;
-        ch->vib_pos = 0;
-        if (ch->active) info_note(c, ch->note + 36, ch->inst, ch->vol);
+    ch->eff = (uint8_t) eff;
+    ch->par = b3;
+    ch->dly_on = 0;
+
+    /* Row-level E commands that must land before the note starts (xmlmod.c maps
+     * Exx to the extended command 36+x, xmplay.c:899-981 applies them there). */
+    if (eff == 0xE) {
+      switch (ex) {
+        case 0x3: ch->gliss = ey ? 1 : 0; break;         /* E3x glissando */
+        case 0x4: ch->vib_type = (uint8_t) (ey & 3); break;   /* E4x vibrato waveform */
+        case 0x5: ch->finetune = (int8_t) (ey < 8 ? ey : ey - 16); break;  /* E5x finetune */
+        case 0x7: ch->trem_type = (uint8_t) (ey & 3); break;  /* E7x tremolo waveform */
+        case 0x8: ch->pan = (uint8_t) (ey * 17); break;  /* E8x panning */
+        case 0x9: ch->retrig = (uint8_t) ey; break;      /* E9x retrigger */
+        case 0xA:                                        /* EAx fine volume slide up */
+          if (ey) ch->fine_up = (uint8_t) ey;
+          { int v = ch->vol + ch->fine_up; if (v > 64) v = 64; ch->vol = (uint8_t) v; }
+          break;
+        case 0xB:                                        /* EBx fine volume slide down */
+          if (ey) ch->fine_dn = (uint8_t) ey;
+          { int v = ch->vol - ch->fine_dn; if (v < 0) v = 0; ch->vol = (uint8_t) v; }
+          break;
+        case 0xC:                                        /* ECx note cut */
+          if (!ey) ch->vol = 0;                          /* EC0 cuts on the row */
+          break;
+        case 0xE:                                        /* EEx pattern delay */
+          /* x extra passes: the row is played once and then x more times
+           * (xmplay.c decrements patdelay on the same tick 0 it is set). */
+          if (!M.pat_delay && !M.replaying) M.pat_delay = ey;
+          break;
+        default: break;                                  /* EFx funk: OCP ignores it */
       }
     }
 
-    switch (ch->eff) {
-      case 0x0: ch->arp_x = b3 >> 4; ch->arp_y = b3 & 0x0F; break;
+    if (eff == 0xE && ex == 0xD && ey) {
+      /* EDx note delay: the sample/note wait for tick x (OCP PlayNote defers
+       * the whole event, instrument included). */
+      ch->dly_on = 1;
+      ch->dly_inst = (uint8_t) inst;
+      ch->dly_period = period;
+    } else {
+      if (inst) set_sample(ch, inst);
+      if (period) {
+        if (eff == 0x3 || eff == 0x5) {
+          ch->target = period;
+        } else {
+          note_start(ch, c, period);
+        }
+      }
+    }
+
+    /* E1x/E2x fine slides run after the note event (xmplay.c applies the
+     * PlayNote first, then the extended command). */
+    if (eff == 0xE && ex == 0x1) {
+      int per = (int) ch->period - ey;
+      if (per < 113) per = 113;
+      ch->period = (uint16_t) per;
+    } else if (eff == 0xE && ex == 0x2) {
+      int per = (int) ch->period + ey;
+      if (per > 1712) per = 1712;
+      ch->period = (uint16_t) per;
+    }
+
+    switch (eff) {
+      case 0x0: ch->arp_x = (uint8_t) ex; ch->arp_y = (uint8_t) ey; break;
       case 0x1: if (b3) ch->porta_up = b3; break;
       case 0x2: if (b3) ch->porta_dn = b3; break;
       case 0x3:
@@ -156,11 +258,15 @@ static void parse_row(void) {
         if (b3) ch->port_speed = b3;
         break;
       case 0x4:
-        if (b3 >> 4) ch->vib_speed = b3 >> 4;
-        if (b3 & 0x0F) ch->vib_depth = b3 & 0x0F;
+        if (ex) ch->vib_speed = (uint8_t) ex;
+        if (ey) ch->vib_depth = (uint8_t) ey;
         break;
       case 0x5: if (period) ch->target = period; break;
       case 0x6: break;                         // vibrato + volume slide (the vibrato state is 4xy)
+      case 0x7:
+        if (ex) ch->trem_speed = (uint8_t) ex;
+        if (ey) ch->trem_depth = (uint8_t) ey;
+        break;
       case 0x9: ch->pos = (uint32_t) b3 << 8 << 16; break;
       case 0xA: break;
       case 0xB: M.pos_jump = b3; break;
@@ -194,6 +300,24 @@ static void apply_tick(void) {
   for (int c = 0; c < M.chn; c++) {
     mod_chan_t *ch = &M.ch[c];
     int per = ch->period;
+    int vout = -1;
+
+    if (ch->eff == 0xE) {
+      int ex = ch->par >> 4, ey = ch->par & 0x0F;
+      if (ex == 0x9 && ey) {                       /* E9x retrigger */
+        if ((M.tick % ey) == 0) {
+          ch->pos = 0;
+          ch->active = ch->data && ch->len ? 1 : 0;
+        }
+      } else if (ex == 0xD && ch->dly_on && M.tick == ey) {
+        if (ch->dly_inst) set_sample(ch, ch->dly_inst);
+        if (ch->dly_period) { note_start(ch, c, ch->dly_period); per = ch->period; }
+        ch->dly_on = 0;
+      } else if (ex == 0xC && ey && M.tick == ey) {
+        ch->vol = 0;                               /* ECx note cut */
+      }
+    }
+
     switch (ch->eff) {
       case 0x0:
         if (M.tick % 3 == 1) {
@@ -226,33 +350,35 @@ static void apply_tick(void) {
         }
         break;
       case 0x4:
+      case 0x6:
         if (M.tick > 0 && ch->vib_depth) {
           ch->vib_pos = (uint8_t) ((ch->vib_pos + ch->vib_speed) & 63);
-          int d = (vib_tab[ch->vib_pos & 31] * ch->vib_depth) >> 7;
-          per += (ch->vib_pos & 32) ? -d : d;
+          int d = wave_delta(ch->vib_type, ch->vib_pos, ch->vib_depth, 7);
+          per += d;
           if (per < 113) per = 113;
           if (per > 1712) per = 1712;
         }
-        break;
-      case 0x5:
-        if (M.tick > 0 && ch->target && ch->port_speed) {
-          if (per < ch->target) { per += ch->port_speed; if (per > ch->target) per = ch->target; }
-          else if (per > ch->target) { per -= ch->port_speed; if (per < ch->target) per = ch->target; }
-          ch->period = (uint16_t) per;
-        }
+        if (ch->eff == 0x4) break;
+        /* 6xy: fall through to the volume slide */
         if (M.tick > 0) {
           int v = ch->vol + (ch->par >> 4) - (ch->par & 0x0F);
           if (v < 0) v = 0; else if (v > 64) v = 64;
           ch->vol = (uint8_t) v;
         }
         break;
-      case 0x6:
-        if (M.tick > 0 && ch->vib_depth) {
-          ch->vib_pos = (uint8_t) ((ch->vib_pos + ch->vib_speed) & 63);
-          int d = (vib_tab[ch->vib_pos & 31] * ch->vib_depth) >> 7;
-          per += (ch->vib_pos & 32) ? -d : d;
-          if (per < 113) per = 113;
-          if (per > 1712) per = 1712;
+      case 0x7:                                    /* tremolo */
+        if (ch->trem_depth) {
+          int d = wave_delta(ch->trem_type, ch->trem_pos, ch->trem_depth, 6);
+          vout = (int) ch->vol + d;
+          if (vout < 0) vout = 0; else if (vout > 64) vout = 64;
+        }
+        if (M.tick > 0) ch->trem_pos = (uint8_t) ((ch->trem_pos + (ch->trem_speed ? ch->trem_speed : 1)) & 63);
+        break;
+      case 0x5:
+        if (M.tick > 0 && ch->target && ch->port_speed) {
+          if (per < ch->target) { per += ch->port_speed; if (per > ch->target) per = ch->target; }
+          else if (per > ch->target) { per -= ch->port_speed; if (per < ch->target) per = ch->target; }
+          ch->period = (uint16_t) per;
         }
         if (M.tick > 0) {
           int v = ch->vol + (ch->par >> 4) - (ch->par & 0x0F);
@@ -269,6 +395,12 @@ static void apply_tick(void) {
         break;
       default: break;
     }
+    /* E3x glissando: the slide itself stays smooth, the played pitch snaps to
+     * the nearest semitone (xmplay.c chGlissando). */
+    if (ch->gliss && (ch->eff == 0x3 || ch->eff == 0x5)) per = snap_period(per);
+    if (vout < 0) vout = ch->vol;
+    if (vout > 64) vout = 64;
+    ch->vol_out = (uint8_t) vout;
     ch->step = step_for((uint16_t) per, ch->finetune);
   }
 }
@@ -294,12 +426,15 @@ static void next_row(void) {
     M.pos_jump = -1;
     M.pat_break = 0;
     M.break_row = 0;
+    /* End of the order list (and any Bxx past it) loops on the restart order,
+     * exactly like xmlmod.c:378 (`if (jumptoord>=nord) jumptoord=loopord`). */
+    if (o < 0 || o >= M.song_len) { o = M.restart; r = 0; M.loops++; }
     M.order = o;
     M.row = r;
-    if (M.order >= M.song_len || M.order < 0) { M.active = 0; M.ended = 1; return; }
     M.loop_row = 0;
     M.loop_count = -1;
     M.loop_jump = 0;
+    M.pat_delay = 0;
   }
   parse_row();
   apply_tick();
@@ -308,7 +443,15 @@ static void next_row(void) {
 static void next_tick(void) {
   if (M.tick + 1 >= M.speed) {
     M.tick = 0;
-    next_row();
+    if (M.pat_delay) {                    /* EEx: replay the row, do not advance */
+      M.pat_delay--;
+      M.replaying = 1;
+      parse_row();
+      M.replaying = 0;
+      apply_tick();
+    } else {
+      next_row();
+    }
   } else {
     M.tick++;
     apply_tick();
@@ -331,7 +474,7 @@ static uint32_t mod_probe_duration(void)
 
   memcpy(&save, &M, sizeof(M));
   memset(seen, 0, sizeof(seen));
-  while (M.active && guard++ < 1000000) {
+  while (M.active && !M.loops && guard++ < 1000000) {
     if (M.order != last) {
       int o = M.order;
       if (o >= 0 && o < 128) {
@@ -366,8 +509,8 @@ static void mix(int n) {
     v->pos = ch->pos >> 16;
     v->frac = ch->pos & 0xFFFF;
     v->step = ch->step;
-    v->volume = ch->vol;
-    v->pan = ch->pan ? 127 : -128;
+    v->volume = ch->vol_out;
+    v->pan = (int32_t) ch->pan - 128;
     v->flags = FM_ACTIVE | FM_8BIT | ((ch->loop_len > 2) ? FM_LOOP : 0);
   }
   fm_mix(fmout, n, fv, M.chn);
@@ -434,7 +577,7 @@ void fpga_mod_service(void) {
 void fpga_mod_info(fmt_info_t *o) {
   o->channels = M.chn;
   int n = 0;
-  for (int i = 0; i < 31; i++) if (M.smp[i].len) n++;
+  for (int i = 0; i < M.n_inst; i++) if (M.smp[i].len) n++;
   o->samples = n;
   o->order = M.order;
   o->pattern = (M.order >= 0 && M.order < 128) ? M.orders[M.order] : 0;
@@ -476,35 +619,43 @@ int fpga_mod_pause(int on) {
 }
 
 static int parse_mod(uint32_t size) {
-  if (size < 1084) { set_error("MOD: too short"); return -1; }
+  if (size < 604) { set_error("MOD: too short"); return -1; }
   const uint8_t *p = M.mod;
   memcpy(M.title, p, 20);
   M.title[20] = 0;
   for (int i = 19; i >= 0 && M.title[i] == ' '; i--) M.title[i] = 0;
 
-  int chn = 0;
+  /* 15-instrument modules (N.T.) keep 15 sample headers: the orders, the
+   * signature and the patterns all move 480 bytes earlier. xmlmod.c:242 reads
+   * only ninst headers and then computes every offset from the file position. */
+  int slots = 31;
   const uint8_t *sig = p + 1080;
+  int chn = 0;
   if (!memcmp(sig, "M.K.", 4) || !memcmp(sig, "M!K!", 4) || !memcmp(sig, "4CHN", 4) ||
       !memcmp(sig, "N.T.", 4) || !memcmp(sig, "FLT4", 4)) chn = 4;
   else if (!memcmp(sig, "6CHN", 4)) chn = 6;
   else if (!memcmp(sig, "8CHN", 4) || !memcmp(sig, "OCTA", 4) || !memcmp(sig, "CD81", 4)) chn = 8;
+  else if (size >= 604 && !memcmp(p + 600, "N.T.", 4)) { slots = 15; chn = 4; sig = p + 600; }
   else { set_error("MOD: unknown signature"); return -1; }
   M.chn = chn;
+  M.n_inst = (!memcmp(sig, "N.T.", 4)) ? 15 : slots;
 
-  M.song_len = p[950];
-  M.restart = p[951];
+  uint32_t hdr = 20u + (uint32_t) slots * 30u;      /* sample headers end here */
+  M.song_len = p[hdr];
+  M.restart = p[hdr + 1];
   if (M.song_len < 1 || M.song_len > 128) M.song_len = 1;
   if (M.restart < 0 || M.restart >= M.song_len) M.restart = 0;
-  for (int i = 0; i < 128; i++) M.orders[i] = p[952 + i];
+  for (int i = 0; i < 128; i++) M.orders[i] = p[hdr + 2 + i];
 
   M.num_pat = 1;
   for (int i = 0; i < M.song_len; i++) if (M.orders[i] + 1 > M.num_pat) M.num_pat = M.orders[i] + 1;
-  M.pat = p + 1084;
-  uint32_t data_off = 1084 + (uint32_t) M.num_pat * 64 * chn * 4;
+  M.pat = p + hdr + 134;                            /* after orders + signature */
+  uint32_t data_off = hdr + 134 + (uint32_t) M.num_pat * 64 * chn * 4;
   if (data_off > size) { set_error("MOD: bad patterns"); return -1; }
 
+  memset(M.smp, 0, sizeof(M.smp));
   uint32_t off = data_off;
-  for (int i = 0; i < 31; i++) {
+  for (int i = 0; i < M.n_inst; i++) {
     const uint8_t *s = p + 20 + i * 30;
     uint32_t len = (uint32_t) be16(s + 22) * 2;          // the MOD header is in words
     uint32_t loop_start = (uint32_t) be16(s + 26) * 2;
@@ -512,6 +663,10 @@ static int parse_mod(uint32_t size) {
     uint8_t vol = s[25] > 64 ? 64 : s[25];
     int8_t ft = (int8_t) (s[24] & 0x0F);
     if (ft >= 8) ft -= 16;
+    /* A file may be truncated mid-sample (TUNE.MOD is 26 bytes short): keep the
+     * bytes that exist instead of refusing the whole module. */
+    if (off >= size) len = 0;
+    else if (len > size - off) len = size - off;
     M.smp[i].finetune = ft;
     M.smp[i].len = len;
     M.smp[i].loop_start = loop_start;
@@ -520,14 +675,13 @@ static int parse_mod(uint32_t size) {
     } else loop_len = 0;
     M.smp[i].loop_len = loop_len;
     M.smp[i].vol = vol;
-    M.smp[i].data = (const int8_t *) (p + off);
+    M.smp[i].data = len ? (const int8_t *) (p + off) : 0;
     off += len;
-    if (off > size) { set_error("MOD: bad sample data"); return -1; }
   }
   M.size = size;
 
   memset(M.ch, 0, sizeof(M.ch));
-  for (int c = 0; c < chn; c++) M.ch[c].pan = ((c & 3) == 0 || (c & 3) == 3) ? 0 : 1;
+  for (int c = 0; c < chn; c++) M.ch[c].pan = ((c & 3) == 0 || (c & 3) == 3) ? 0 : 255;
   M.order = 0;
   M.row = 0;
   M.tick = 0;
@@ -541,6 +695,8 @@ static int parse_mod(uint32_t size) {
   M.loop_row = 0;
   M.loop_count = -1;
   M.loop_jump = 0;
+  M.pat_delay = 0;
+  M.loops = 0;
   M.err[0] = 0;
   parse_row();
   apply_tick();
@@ -591,6 +747,8 @@ const char *fpga_mod_error(void) { return M.err; }
 const char *fpga_mod_title(void) { return M.title; }
 int fpga_mod_position(uint32_t *cur, uint32_t *total) {
   if (!M.active) return 0;
+  /* the song loops on the restart order, so the bar wraps instead of running past 100% */
+  if (mod_total_ms && mod_elapsed_ms >= mod_total_ms) mod_elapsed_ms %= mod_total_ms;
   *cur = mod_elapsed_ms / 1000u;         /* seconds: monotonic even with Bxx/Dxx jumps */
   *total = mod_total_ms / 1000u;
   if (!*total) *total = 1;
