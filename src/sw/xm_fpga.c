@@ -389,6 +389,7 @@ static int pat_rows(void) {
 static void chan_update_vol(xchan_t *ch);
 static void chan_tick(xchan_t *ch, int tick);
 static void tone_porta_initial(xchan_t *c);
+static int tick_len(void);
 
 static void try_volcol_porta(xchan_t *c) {
   if (c->volcol >= 0xF0) {
@@ -777,13 +778,7 @@ static void run_effect(xchan_t *c, int tick) {
       if (first && c->par) {
         if (c->par < 32) X.speed = c->par;
         else X.bpm = c->par;
-        {
-          uint32_t bpm = X.bpm ? (uint32_t) X.bpm : 125u;
-          int spt = (int) (((uint64_t) 120000 * X.rate) / (48000ull * bpm));
-          if (spt < 1) spt = 1;
-          if (spt > 4000) spt = 4000;
-          X.spt = spt;
-        }
+        X.spt = tick_len();
       }
       break;
     case 0x10:
@@ -1089,14 +1084,21 @@ static void apply_tick(void) {
   }
 }
 
-static void tick_arm(void) {
+/* One tick in output frames. libopenmpt's Classic tempo (Sndfile.cpp:1882)
+ * computes muldiv(rate, 5*10000, tempo<<1) and Util::muldiv TRUNCATES
+ * (mptBaseUtils.h:148): FT2 plays an integer number of samples per tick and
+ * never carries the remainder. Carrying it (the old Q16 accumulator) made us
+ * run ~0.9 samples/tick fast: 40 samples/s of drift at 110 BPM. */
+static int tick_len(void) {
   uint32_t bpm = X.bpm ? (uint32_t) X.bpm : 125u;
-  uint32_t q = (uint32_t) ((((uint64_t) 120000u * (uint64_t) X.rate) << 16) /
-                           (48000ull * bpm));
-  X.tickq += q;
-  X.tleft = (int) (X.tickq >> 16);
-  X.tickq &= 0xFFFFu;
-  if (X.tleft < 1) X.tleft = 1;
+  uint32_t spt = (uint32_t) (((uint64_t) X.rate * 5u) / ((uint64_t) bpm * 2u));
+  if (spt < 1) spt = 1;
+  return (int) spt;
+}
+
+static void tick_arm(void) {
+  X.tleft = tick_len();
+  X.tickq = 0;
 }
 
 static void next_tick(void) {
@@ -1399,8 +1401,8 @@ static void xm_hw_advance(int frames)
 /* one tick length in Q16 frames at 48 kHz: 120000 / BPM = 2.5 * 48000 / BPM */
 static uint32_t xm_hw_tick_q(void)
 {
-  uint32_t bpm = X.bpm ? (uint32_t)X.bpm : 125u;
-  return (uint32_t)(((uint64_t)120000u << 16) / bpm);
+  /* the same integer samples-per-tick as the software path */
+  return (uint32_t) tick_len() << 16;
 }
 
 /* close the previous tick, run the sequencer, commit, schedule the next one */
@@ -2276,7 +2278,7 @@ static int parse_xm(uint32_t size) {
   X.order = 0; X.row = 0; X.tick = 0;
   if (!X.speed) X.speed = 6;
   if (!X.bpm) X.bpm = 125;
-  X.spt = (int)(((uint64_t)120000 * X.rate) / (48000ull * X.bpm));
+  X.spt = tick_len();
   X.tickq = 0;
   X.tleft = X.spt;
   X.jump = -1; X.brk = 0; X.brow = 0; X.pdelay = 0;
