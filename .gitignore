@@ -102,3 +102,7 @@ src/sw/host/xm_test
 src/sw/host/xm_hw_test
 src/sim/*/obj_*/
 src/sim/*/*.log
+src/sw/host/render_s3m
+src/sw/host/s3m_hw_test
+src/sw/host/xm_hw_test
+src/sw/host/xm_hw_trace
