@@ -1,55 +1,90 @@
-// The player's own UI settings, kept in /musicplayer.cfg on the card the core owns:
-//   spec=<0..3>   the analyzer style
-//   chan=<0..5>   the channel-bar effect
-//   vol=<0..64>
-// The file is small and rewritten on change; no firmware/RPC dependency.
+// The core's OSD settings, kept by the firmware in /config/<core>.ini on SD1.
+// The firmware only knows the items declared in core.json "osd": volume, spec,
+// chan. The core reads them over RPC_CFG at start and writes them back when the
+// user changes them with the keys (the firmware then saves the INI).
 #include <string.h>
 #include "settings.h"
-#include "fs.h"
+#include "rpc.h"
 
-#define PATH "/musicplayer.cfg"
+#define SECT "player"
 
-static int parse(const char *b, const char *key, int *out) {
-  const char *p = b;
-  size_t kl = strlen(key);
-  while (*p) {
-    const char *e = p;
-    while (*e && *e != '\n') e++;
-    if (!strncmp(p, key, kl)) {
-      int v = 0;
-      const char *q = p + kl;
-      while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0');
-      *out = v;
-      return 1;
-    }
-    p = *e ? e + 1 : e;
+static char *put(char *p, const char *s) {
+  while (s && *s) *p++ = *s++;
+  *p++ = 0;
+  return p;
+}
+
+static char *put_num(char *p, int v) {
+  if (v < 0) v = 0;
+  if (v > 99) v = 99;
+  if (v >= 10) *p++ = (char) ('0' + v / 10);
+  *p++ = (char) ('0' + v % 10);
+  *p = 0;
+  return p + 1;
+}
+
+/* one (found, string) item of the response; the string is bounded by the buffer */
+static int get_value(const uint8_t **q, const uint8_t *end, char *out, int cap) {
+  const uint8_t *s;
+  int n = 0, found;
+  if (*q >= end) return 0;
+  found = *(*q)++;
+  s = *q;
+  while (*q < end && **q) (*q)++;
+  if (*q < end) (*q)++;
+  if (!found || cap <= 1) return found;
+  while (s < *q && *s && n < cap - 1) out[n++] = (char) *s++;
+  out[n] = 0;
+  return found;
+}
+
+int settings_load(int *spec_style, int *chan_style, int *volume) {
+  char req[96], *p = req;
+  uint8_t resp[64];
+  uint16_t rn = 0;
+  char v[8];
+  const uint8_t *q = resp, *end;
+  if (!rpc_enabled()) return -1;
+  p = put(p, "1");
+  p = put(p, SECT); p = put(p, "spec");
+  p = put(p, SECT); p = put(p, "chan");
+  p = put(p, SECT); p = put(p, "volume");
+  if (rpc_call(RPC_CFG, 0, req, (uint16_t) (p - req), resp, sizeof(resp), &rn, 200) != RPC_OK)
+    return -1;
+  end = resp + rn;
+  v[0] = 0;
+  if (get_value(&q, end, v, sizeof v) && v[0]) {
+    int n = 0;
+    for (int i = 0; v[i] >= '0' && v[i] <= '9'; i++) n = n * 10 + (v[i] - '0');
+    if (n >= 0 && n <= 3) *spec_style = n;
+  }
+  v[0] = 0;
+  if (get_value(&q, end, v, sizeof v) && v[0]) {
+    int n = 0;
+    for (int i = 0; v[i] >= '0' && v[i] <= '9'; i++) n = n * 10 + (v[i] - '0');
+    if (n >= 0 && n <= 5) *chan_style = n;
+  }
+  v[0] = 0;
+  if (get_value(&q, end, v, sizeof v) && v[0]) {
+    int n = 0;
+    for (int i = 0; v[i] >= '0' && v[i] <= '9'; i++) n = n * 10 + (v[i] - '0');
+    if (n >= 0 && n <= 64) *volume = n;
   }
   return 0;
 }
 
-int settings_load(int *spec_style, int *chan_style, int *volume) {
-  char b[96];
-  int n = fs_load_file(PATH, b, sizeof(b) - 1);
-  int v;
-  if (n <= 0) return -1;
-  b[n] = 0;
-  if (parse(b, "spec=", &v) && v >= 0 && v <= 3) *spec_style = v;
-  if (parse(b, "chan=", &v) && v >= 0 && v <= 5) *chan_style = v;
-  if (parse(b, "vol=", &v) && v >= 0 && v <= 64) *volume = v;
-  return 0;
-}
-
-static char *put_num(char *p, int v) {
-  if (v > 99) v = 99;
-  if (v >= 10) *p++ = (char) ('0' + v / 10);
-  *p++ = (char) ('0' + v % 10);
-  return p;
-}
-
 int settings_save(int spec_style, int chan_style, int volume) {
-  char b[48], *p = b;
-  memcpy(p, "spec=", 5); p += 5; p = put_num(p, spec_style); *p++ = '\n';
-  memcpy(p, "chan=", 5); p += 5; p = put_num(p, chan_style); *p++ = '\n';
-  memcpy(p, "vol=", 4);  p += 4; p = put_num(p, volume);     *p++ = '\n';
-  return fs_save_file(PATH, b, (uint32_t) (p - b));
+  char req[192], *p = req;
+  uint8_t resp[16];
+  uint16_t rn = 0;
+  int rc;
+  if (!rpc_enabled()) return -1;
+  p = put(p, "1");
+  p = put(p, SECT); p = put(p, "spec");   p = put_num(p, spec_style);
+  p = put(p, SECT); p = put(p, "chan");   p = put_num(p, chan_style);
+  p = put(p, SECT); p = put(p, "volume"); p = put_num(p, volume);
+  rc = rpc_call(RPC_CFG, 1, req, (uint16_t) (p - req), resp, sizeof(resp), &rn, 200);
+  if (rc != RPC_OK) return rc;
+  /* flush the settings to the INI (the firmware does it at once) */
+  return rpc_call(RPC_CFG, 2, "1", 2, resp, sizeof(resp), &rn, 200) == RPC_OK ? 0 : -1;
 }

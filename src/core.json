@@ -51,6 +51,34 @@
                 "56",
                 "64"
             ]
+        },
+        {
+            "type": "S",
+            "name": "Spectrum",
+            "key": "spec",
+            "index": 1,
+            "default": "0",
+            "options": [
+                "LED",
+                "Solid",
+                "Mirror",
+                "Notes"
+            ]
+        },
+        {
+            "type": "S",
+            "name": "Channels",
+            "key": "chan",
+            "index": 2,
+            "default": "0",
+            "options": [
+                "Plain",
+                "Peak",
+                "Flash",
+                "Gradient",
+                "Mirror",
+                "Colour"
+            ]
         }
     ],
     "matrix": {
