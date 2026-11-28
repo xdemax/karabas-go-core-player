@@ -991,14 +991,13 @@ static void update_player_dynamic(const player_view_t *v, int force) {
 
 static void footer_meta(const player_view_t *v, char *out, int n) {
   int i = 0;
-  // When a live diagnostic string exists it wins the footer slot: the build id is long
-  // enough to push it out of the visible area.
-  const char *b = (v->debug && v->debug[0]) ? "" : (v->build ? v->build : "");
+  /* Both are useful: the live diagnostic and the firmware build (so it is
+     always visible which image is flashed). */
+  const char *d = (v->debug && v->debug[0]) ? v->debug : "";
+  const char *b = v->build ? v->build : "";
+  for (; d[0] && i < n - 1; d++) out[i++] = *d;
+  if (d != (v->debug ? v->debug : "") && i < n - 1 && b[0]) out[i++] = ' ';
   for (; b[0] && i < n - 1; b++) out[i++] = *b;
-  if (v->debug && v->debug[0]) {
-    const char *d = v->debug;
-    for (; d[0] && i < n - 1; d++) out[i++] = *d;
-  }
   out[i] = 0;
 }
 
