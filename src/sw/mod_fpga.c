@@ -190,36 +190,7 @@ static void parse_row(void) {
     ch->par = b3;
     ch->dly_on = 0;
 
-    /* Row-level E commands that must land before the note starts (xmlmod.c maps
-     * Exx to the extended command 36+x, xmplay.c:899-981 applies them there). */
-    if (eff == 0xE) {
-      switch (ex) {
-        case 0x3: ch->gliss = ey ? 1 : 0; break;         /* E3x glissando */
-        case 0x4: ch->vib_type = (uint8_t) (ey & 3); break;   /* E4x vibrato waveform */
-        case 0x5: ch->finetune = (int8_t) (ey < 8 ? ey : ey - 16); break;  /* E5x finetune */
-        case 0x7: ch->trem_type = (uint8_t) (ey & 3); break;  /* E7x tremolo waveform */
-        case 0x8: ch->pan = (uint8_t) (ey * 17); break;  /* E8x panning */
-        case 0x9: ch->retrig = (uint8_t) ey; break;      /* E9x retrigger */
-        case 0xA:                                        /* EAx fine volume slide up */
-          if (ey) ch->fine_up = (uint8_t) ey;
-          { int v = ch->vol + ch->fine_up; if (v > 64) v = 64; ch->vol = (uint8_t) v; }
-          break;
-        case 0xB:                                        /* EBx fine volume slide down */
-          if (ey) ch->fine_dn = (uint8_t) ey;
-          { int v = ch->vol - ch->fine_dn; if (v < 0) v = 0; ch->vol = (uint8_t) v; }
-          break;
-        case 0xC:                                        /* ECx note cut */
-          if (!ey) ch->vol = 0;                          /* EC0 cuts on the row */
-          break;
-        case 0xE:                                        /* EEx pattern delay */
-          /* x extra passes: the row is played once and then x more times
-           * (xmplay.c decrements patdelay on the same tick 0 it is set). */
-          if (!M.pat_delay && !M.replaying) M.pat_delay = ey;
-          break;
-        default: break;                                  /* EFx funk: OCP ignores it */
-      }
-    }
-
+    /* EDx has to be known before the note starts: the whole event waits. */
     if (eff == 0xE && ex == 0xD && ey) {
       /* EDx note delay: the sample/note wait for tick x (OCP PlayNote defers
        * the whole event, instrument included). */
@@ -247,6 +218,37 @@ static void parse_row(void) {
       int per = (int) ch->period + ey;
       if (per > 1712) per = 1712;
       ch->period = (uint16_t) per;
+    }
+
+    /* The rest of Exx comes after the note/sample too: set_sample() reloads the
+     * volume and the finetune, which used to swallow EAx/EBx/ECx/E5x on
+     * "note + instrument + Exx" rows (xmplay runs PlayNote first). */
+    if (eff == 0xE) {
+      switch (ex) {
+        case 0x3: ch->gliss = ey ? 1 : 0; break;         /* E3x glissando */
+        case 0x4: ch->vib_type = (uint8_t) (ey & 3); break;   /* E4x vibrato waveform */
+        case 0x5: ch->finetune = (int8_t) (ey < 8 ? ey : ey - 16); break;  /* E5x finetune */
+        case 0x7: ch->trem_type = (uint8_t) (ey & 3); break;  /* E7x tremolo waveform */
+        case 0x8: ch->pan = (uint8_t) (ey * 17); break;  /* E8x panning */
+        case 0x9: ch->retrig = (uint8_t) ey; break;      /* E9x retrigger */
+        case 0xA:                                        /* EAx fine volume slide up */
+          if (ey) ch->fine_up = (uint8_t) ey;
+          { int v = ch->vol + ch->fine_up; if (v > 64) v = 64; ch->vol = (uint8_t) v; }
+          break;
+        case 0xB:                                        /* EBx fine volume slide down */
+          if (ey) ch->fine_dn = (uint8_t) ey;
+          { int v = ch->vol - ch->fine_dn; if (v < 0) v = 0; ch->vol = (uint8_t) v; }
+          break;
+        case 0xC:                                        /* ECx note cut */
+          if (!ey) ch->vol = 0;                          /* EC0 cuts on the row */
+          break;
+        case 0xE:                                        /* EEx pattern delay */
+          /* x extra passes: the row is played once and then x more times
+           * (xmplay.c decrements patdelay on the same tick 0 it is set). */
+          if (!M.pat_delay && !M.replaying) M.pat_delay = ey;
+          break;
+        default: break;                                  /* EFx funk: OCP ignores it */
+      }
     }
 
     switch (eff) {
@@ -555,8 +557,21 @@ static void mix(int n) {
   }
 }
 
+/* A module that reaches the end of its order list jumps to the header restart
+ * order and would play forever. The probe measured one pass, so stop after it
+ * (with a margin), like it_len_loop in it_fpga.c: the bar, the reported length
+ * and the playback then agree and the player can go to the next file. */
+static void mod_check_end(void) {
+  if (M.active && mod_total_ms && mod_elapsed_ms > mod_total_ms + 1500u) {
+    M.active = 0;
+    M.ended = 1;
+  }
+}
+
 void fpga_mod_service(void) {
   if (!M.active || s_paused) return;
+  mod_check_end();
+  if (!M.active) return;
   int free = audio_free();
   while (free > 0 && M.active) {
     int n = free > MIX_CHUNK ? MIX_CHUNK : free;
@@ -572,6 +587,7 @@ void fpga_mod_service(void) {
     }
     if (M.tick_left <= 0) next_tick();
   }
+  mod_check_end();
 }
 
 void fpga_mod_info(fmt_info_t *o) {
@@ -630,13 +646,17 @@ static int parse_mod(uint32_t size) {
    * only ninst headers and then computes every offset from the file position. */
   int slots = 31;
   const uint8_t *sig = p + 1080;
-  int chn = 0;
-  if (!memcmp(sig, "M.K.", 4) || !memcmp(sig, "M!K!", 4) || !memcmp(sig, "4CHN", 4) ||
-      !memcmp(sig, "N.T.", 4) || !memcmp(sig, "FLT4", 4)) chn = 4;
-  else if (!memcmp(sig, "6CHN", 4)) chn = 6;
-  else if (!memcmp(sig, "8CHN", 4) || !memcmp(sig, "OCTA", 4) || !memcmp(sig, "CD81", 4)) chn = 8;
-  else if (size >= 604 && !memcmp(p + 600, "N.T.", 4)) { slots = 15; chn = 4; sig = p + 600; }
-  else { set_error("MOD: unknown signature"); return -1; }
+  int nchan = 0;
+  /* the 31-instrument header is 1084 bytes: a shorter file has no marker there */
+  if (size >= 1084) {
+    if (!memcmp(sig, "M.K.", 4) || !memcmp(sig, "M!K!", 4) || !memcmp(sig, "4CHN", 4) ||
+        !memcmp(sig, "N.T.", 4) || !memcmp(sig, "FLT4", 4)) nchan = 4;
+    else if (!memcmp(sig, "6CHN", 4)) nchan = 6;
+    else if (!memcmp(sig, "8CHN", 4) || !memcmp(sig, "OCTA", 4) || !memcmp(sig, "CD81", 4)) nchan = 8;
+  }
+  if (!nchan && !memcmp(p + 600, "N.T.", 4)) { slots = 15; nchan = 4; sig = p + 600; }
+  if (!nchan) { set_error("MOD: unknown signature"); return -1; }
+  int chn = nchan;
   M.chn = chn;
   M.n_inst = (!memcmp(sig, "N.T.", 4)) ? 15 : slots;
 
@@ -747,9 +767,10 @@ const char *fpga_mod_error(void) { return M.err; }
 const char *fpga_mod_title(void) { return M.title; }
 int fpga_mod_position(uint32_t *cur, uint32_t *total) {
   if (!M.active) return 0;
-  /* the song loops on the restart order, so the bar wraps instead of running past 100% */
-  if (mod_total_ms && mod_elapsed_ms >= mod_total_ms) mod_elapsed_ms %= mod_total_ms;
-  *cur = mod_elapsed_ms / 1000u;         /* seconds: monotonic even with Bxx/Dxx jumps */
+  /* the song restarts at the header restart order; the bar stops at the measured
+   * length instead of running past 100% (the service ends it there) */
+  uint32_t el = mod_elapsed_ms;
+  *cur = (el > mod_total_ms ? mod_total_ms : el) / 1000u;
   *total = mod_total_ms / 1000u;
   if (!*total) *total = 1;
   return 1;

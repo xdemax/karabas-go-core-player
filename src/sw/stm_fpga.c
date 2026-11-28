@@ -291,8 +291,9 @@ int stm_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
   }
 
   uint32_t orders_at = 0x410;
-  /* STM v2.00 keeps 64 order bytes, v2.10+ use 128 (spec: order list at 0x0410). */
-  S.ordersn = (r8(buf, 0x1F, size) == 0) ? 64 : 128;
+  /* STM v2.00..v2.20 keep 64 order bytes, v2.21 uses 128 (gmdlstm.c:146:
+   * `if (hdr.min < 21) ordersn = 64`, spec: order list at 0x0410). */
+  S.ordersn = (r8(buf, 0x1F, size) < 21) ? 64 : 128;
   if (size < orders_at + (uint32_t) S.ordersn) { stm_error("STM: truncated orders"); return -1; }
   memset(S.orders, 99, sizeof S.orders);
   for (int i = 0; i < S.ordersn; i++) S.orders[i] = r8(buf, orders_at + i, size);
