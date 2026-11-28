@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <libopenmpt/libopenmpt.h>
 #include <libopenmpt/libopenmpt_stream_callbacks_file.h>
 
@@ -31,6 +32,10 @@ int main(int argc, char **argv)
                                                mf, NULL, NULL, NULL, NULL, &err, &msg, NULL);
   if (!mod) { fprintf(stderr, "libopenmpt: %d %s\n", err, msg ? msg : ""); return 1; }
   openmpt_module_set_repeat_count(mod, 0);
+  /* Optional: match the player's linear interpolation for A/B runs. */
+  if (getenv("REF_IL"))
+    openmpt_module_set_render_param(mod, OPENMPT_MODULE_RENDER_INTERPOLATIONFILTER_LENGTH,
+                                    atoi(getenv("REF_IL")));
 
   int64_t total = (int64_t)(secs * RATE), done = 0;
   int16_t *buf = malloc(sizeof(int16_t) * 2 * (size_t) total);
