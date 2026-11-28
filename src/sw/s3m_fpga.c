@@ -663,6 +663,10 @@ static void s3m_tick_effects(s3m_module_t *m) {
        copy, so it is reset to the base on every tick, not just on row start -
        this is also what makes the arpeggio -> vibrato order compose. */
     if (v->per_base) v->per = v->per_base;
+    /* The reference recomputes the increment from period and C-5 speed on
+       every tick (Sndmix.cpp:2411).  Our step is cached, so a C-5 change on a
+       portamento row (:1607) used to stay invisible until the next slide. */
+    s3m_apply_period(v);
 
     if (!eff) {
       v->vol_out = (v->cut ? 0 : s3m_clampi(v->vol, 0, 64)) * v->chan_vol / 64;
