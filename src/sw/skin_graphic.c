@@ -570,24 +570,6 @@ static void update_channels(const player_view_t *v) {
     int oh = h * old / 255;
     int nh = h * nv / 255;
 
-    /* the falling peak: a thin line above the bar that holds, then drops */
-    {
-      int cap = chan_cap[cc];
-      if (nh >= cap) cap = nh;
-      else if (cap > nh) cap--;
-      if (cap < nh) cap = nh;
-      if (cap > h) cap = h;
-      chan_cap[cc] = cap;
-      if (chan_cap_drawn[cc] && chan_cap_drawn[cc] != cap) {
-        int d = chan_cap_drawn[cc];
-        gfx_fill(bx, base - d, bw, 1, (d > nh) ? c_panel : c_bar);
-        chan_cap_drawn[cc] = 0;
-      }
-      if (cap > nh + 1 && cap <= h) {
-        gfx_fill(bx, base - cap, bw, 1, c_white);
-        chan_cap_drawn[cc] = cap;
-      }
-    }
     if (chan_flash_h[cc]) {
       int cf = chan_flash_h[cc];
       if (cf > nh) gfx_fill(bx, base - cf, bw, cf - nh, c_panel);
@@ -598,6 +580,25 @@ static void update_channels(const player_view_t *v) {
       if (nh > 0) gfx_fill(bx, base - nh, bw, nh, col);
     } else if (nh > oh) {
       gfx_fill(bx, base - nh, bw, nh - oh, c_bar);
+    }
+
+    /* the falling peak: drawn last, or the level erase would wipe it */
+    {
+      int cap = chan_cap[cc];
+      if (nh >= cap) cap = nh;
+      else if (cap > nh) cap--;
+      if (cap < nh) cap = nh;
+      if (cap > h) cap = h;
+      chan_cap[cc] = cap;
+      if (chan_cap_drawn[cc] && chan_cap_drawn[cc] != cap) {
+        int d = chan_cap_drawn[cc];
+        gfx_fill(bx, base - d, bw, 1, (d > nh + 1) ? c_panel : c_bar);
+        chan_cap_drawn[cc] = 0;
+      }
+      if (cap > nh + 1 && cap <= h) {
+        gfx_fill(bx, base - cap, bw, 1, c_white);
+        chan_cap_drawn[cc] = cap;
+      }
     }
   }
   }
