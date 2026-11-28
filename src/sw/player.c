@@ -40,7 +40,6 @@ static uint32_t np_start, np_us;
 #define SPEC_STYLE 0
 #endif
 static int spec_style = SPEC_STYLE;
-static int chan_style;
 static uint32_t nav_t;
 static int view_ch;
 static int spectrum_on = 1;
@@ -97,7 +96,6 @@ static void view_fill(int audio) {
   fmt_grouped_list(fmt_list, sizeof(fmt_list));
   V.formats = fmt_list;
   V.spectrum_style = spec_style;
-  V.chan_style = chan_style;
   V.warning = fmt_warning();
   V.skin = skin_name();
   V.elapsed = np_on ? (uint32_t) ((R_US - np_start) / 1000000u) : 0;
@@ -137,7 +135,6 @@ static void view_fill(int audio) {
   view_ch = fi.channels;
   if (view_ch > 4 && spec_style == 3) spec_style = 0;
   V.spectrum_style = spec_style;
-  V.chan_style = chan_style;
   V.channels = fi.channels;
   V.samples = fi.samples;
   V.order = fi.order;
@@ -355,14 +352,6 @@ static void key(key_ev_t *e) {
     case K_PGDN: br.sel += ROWS; if (br.sel >= br.nent) br.sel = br.nent ? br.nent - 1 : 0; nav = 1; break;
     case K_HOME: br.sel = 0; nav = 1; break;
     case K_END: br.sel = br.nent ? br.nent - 1 : 0; nav = 1; break;
-    case K_C: {
-      static const char *nm[6] = { "channels: plain", "channels: peak", "channels: flash",
-                                   "channels: gradient", "channels: mirror", "channels: colour" };
-      chan_style = (chan_style + 1) % 6;
-      status(nm[chan_style]);
-      draw_view();
-      return;
-    }
     case K_A: {
       {
         int modes = (view_ch > 4) ? 3 : 4;
@@ -458,10 +447,9 @@ void player_run(void) {
     /* The OSD items of core.json are sent by the firmware as SYS SETVAL: one
        byte per "S" item in R_SW (S0 volume, S1 spec, S2 chan). */
     uint32_t sw = R_SW;
-    int v = (int) (sw & 0xFFu), sp = (int) ((sw >> 8) & 0xFFu), ch = (int) ((sw >> 16) & 0xFFu);
+    int v = (int) (sw & 0xFFu), sp = (int) ((sw >> 8) & 0xFFu);
     if (v < 16) volume_setting = osd_vol[v];
     if (sp <= 3) spec_style = sp;
-    if (ch <= 5) chan_style = ch;
     osd_sw_last = sw;
   }
   int raw = (int) (R_SW & 0xFF);
@@ -502,11 +490,19 @@ void player_run(void) {
     {
       uint32_t sw = R_SW;
       if (sw != osd_sw_last) {
-        int v = (int) (sw & 0xFFu), sp = (int) ((sw >> 8) & 0xFFu), ch = (int) ((sw >> 16) & 0xFFu);
+        int v = (int) (sw & 0xFFu), sp = (int) ((sw >> 8) & 0xFFu);
         osd_sw_last = sw;
         if (v < 16) volume_setting = osd_vol[v];
         if (sp <= 3) spec_style = sp;
-        if (ch <= 5) chan_style = ch;
+        {
+          static const char hx[] = "0123456789ABCDEF";
+          char b[24], *q = b;
+          q = str_cpy(b, "osd sw ");
+          *q++ = hx[(v >> 4) & 15]; *q++ = hx[v & 15]; *q++ = ' ';
+          *q++ = hx[(sp >> 4) & 15]; *q++ = hx[sp & 15];
+          *q = 0;
+          status(b);
+        }
         update_view();
       }
     }
