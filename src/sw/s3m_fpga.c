@@ -1187,8 +1187,12 @@ static void s3m_mix_frame(int32_t *out_l, int32_t *out_r) {
     uint32_t pos_int = (uint32_t) (v->pos >> 32);
     if (pos_int >= stop) {
       if (looping) {
-        v->pos = (uint64_t) loop_lo << 32;
-        pos_int = loop_lo;
+        /* The reference keeps the fractional part across the wrap
+           (Fastmix.cpp:186: position += nLoopStart - nLength), so the loop
+           period never jitters by a fraction of a sample. */
+        uint64_t loop_len = (uint64_t) (stop - loop_lo) << 32;
+        do { v->pos -= loop_len; } while ((uint32_t) (v->pos >> 32) >= stop);
+        pos_int = (uint32_t) (v->pos >> 32);
       } else if (v->end_ramp == 0) {
         v->end_ramp = 64;               /* fade instead of cutting mid-wave */
         v->len_zero = 1;                /* one-shot end: ST3 nLength = 0 */
