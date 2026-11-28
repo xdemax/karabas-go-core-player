@@ -873,7 +873,7 @@ static void xm_hw_tick(void)
 static void xm_hw_service(void)
 {
   uint32_t now = R_US;
-  int guard = 0, iv = 0;
+  int guard = 0;
 
   if (R_IRQ_STAT & 1u) R_IRQ_STAT = 1;   /* the 0xB4 tick hint, polled */
   /* At most two sequencer ticks per service call: after a UI stall do not run
@@ -884,14 +884,21 @@ static void xm_hw_service(void)
     if (!X.active) break;
   }
 
-  /* no mixer tap exists: level/peak are the loudest voice, like it_fpga.c */
-  for (int c = 0; c < X.chn; c++)
-    if (X.ch[c].active && X.ch[c].mix_vol > iv) iv = X.ch[c].mix_vol;
+  /* No mixer tap exists. Sum the per-voice Q7.8 gains instead of the old
+     "loudest mix_vol * 512": that pinned the meters at full scale for any voice
+     at volume 64, while the real output of one full voice is ~12 %. */
   {
-    int lvl = iv * 512;                  /* mix_vol 64 -> 32768 */
-    X.last_l = X.last_r = lvl;
-    if (lvl > X.peak_l) X.peak_l = lvl;
-    if (lvl > X.peak_r) X.peak_r = lvl;
+    int32_t gl = 0, gr = 0;
+    for (int c = 0; c < X.chn && c < XM_HW_VOICES; c++) {
+      if (!X.ch[c].active || !X.ch[c].hw_data) continue;
+      gl += xm_hw_gl[c];
+      gr += xm_hw_gr[c];
+    }
+    if (gl > 32768) gl = 32768;
+    if (gr > 32768) gr = 32768;
+    X.last_l = gl; X.last_r = gr;
+    if (gl > X.peak_l) X.peak_l = gl;
+    if (gr > X.peak_r) X.peak_r = gr;
   }
   if (!X.active) xm_hw_stop();
 }
