@@ -2116,8 +2116,11 @@ static int parse_xm(uint32_t size) {
   if (X.song < 1 || X.song > 256) X.song = 1;
   if (X.restart < 0 || X.restart >= X.song) X.restart = 0;
   if (X.chn < 1 || X.chn > XM_CH) X.chn = XM_CH;
-  // Per-file rate based on channel count
-  X.rate = 48000; X.interp = 1;
+  // The reference mixes at 48 kHz; keep that for every module.  Interpolation
+  // stays off for very wide songs, where the nearest path is what keeps the
+  // FIFO alive on the MCU.
+  X.rate = 48000;
+  X.interp = X.chn <= 16;
   // Linear interpolation is a quality win, but a dense 32-channel XM needs the nearest-sample
   // path to keep the 48 kHz FIFO alive. Keep interpolation for normal-width modules.
   X.interp = X.chn <= 16;
