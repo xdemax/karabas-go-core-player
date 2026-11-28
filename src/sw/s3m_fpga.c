@@ -656,8 +656,10 @@ static void s3m_tick_effects(s3m_module_t *m) {
       continue;
     }
 
-    /* Dxy / Kxy / Lxy volume slide (parameter memory, fine slides on tick 0) */
-    if (eff == 0x04 || eff == 0x0B || eff == 0x0C) {
+    /* Dxy / Kxy / Lxy volume slide (parameter memory, fine slides on tick 0).
+       ST3 compatibility: the combined commands Kxy/Lxy never slide on the
+       first tick (libopenmpt kS3MIgnoreCombinedFineSlides, on by default). */
+    if (eff == 0x04 || ((eff == 0x0B || eff == 0x0C) && tick)) {
       int inf = par ? par : v->vol_slide;
       int hi = inf >> 4, lo = inf & 15;
       if (!lo) { if (tick || m->old_slides) v->vol += hi; }
