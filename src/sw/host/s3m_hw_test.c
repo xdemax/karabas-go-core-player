@@ -291,13 +291,14 @@ static void test_effects(void)
     v->eff = 0x08; v->par = 0x24;                   /* H24 sets it */
     s3m_mod.tick = 0;
     s3m_tick_effects(&s3m_mod);
-    CHECK(v->vib_speed == 8 && v->vib_depth == 4, "Hxy sets the vibrato: %d/%d",
+    /* reference units: speed = par >> 4, depth = (par & 15) * 4 */
+    CHECK(v->vib_speed == 2 && v->vib_depth == 16, "Hxy sets the vibrato: %d/%d",
           v->vib_speed, v->vib_depth);
     v->eff = 0x0B; v->par = 0x35;
     s3m_mod.tick = 0;
     s3m_tick_effects(&s3m_mod);
-    CHECK(v->vib_speed == 8 && v->vib_depth == 4,
-          "Kxy after Hxy must keep 8/4, got %d/%d", v->vib_speed, v->vib_depth);
+    CHECK(v->vib_speed == 2 && v->vib_depth == 16,
+          "Kxy after Hxy must keep 2/16, got %d/%d", v->vib_speed, v->vib_depth);
   }
 
   // per-tick effects driven directly: D, I tremor, R tremolo, Q retrig
