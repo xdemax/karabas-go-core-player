@@ -867,11 +867,10 @@ void it_fpga_service(void) {
     }
   }
 #endif
-  if (!it_pl.finished && info_total_ms() && info_elapsed_ms() > info_total_ms()
-      && info_elapsed_ms() - info_total_ms() > 1500u) {   /* no overflow on a long total */
-    it_active = 0;
-    it_ended = 1;
-  }
+  /* The probe-based "over the estimated length" guard was removed: the length
+     probe is an estimate, and when it under-reports a track (some modules give
+     ~0.5 s) the player killed it after total+1.5 s and jumped to the next file.
+     A song now ends only when the replayer says so. */
   if (it_pl.finished) {
     it_active = 0;
     it_ended = 1;

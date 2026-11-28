@@ -1696,13 +1696,13 @@ static void xm_hw_analysis(void)
 #endif
 
 void fpga_xm_audio(fmt_audio_t *o) {
+#if IT_HW_MIX
+  if (xm_hw) xm_hw_analysis();      /* renders a 512-sample block for the analyzer */
+#endif
   o->level_l = X.last_l;
   o->level_r = X.last_r;
   o->peak_l = X.peak_l;
   o->peak_r = X.peak_r;
-#if IT_HW_MIX
-  if (xm_hw) xm_hw_analysis();      /* renders a 512-sample block for the analyzer */
-#endif
   analysis_bands(o->bands, FMT_BANDS);
   memcpy(o->vu, X.vu, sizeof(o->vu));
   o->volume = X.vol;
