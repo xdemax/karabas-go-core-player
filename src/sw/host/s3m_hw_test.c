@@ -417,6 +417,7 @@ static void test_porta(void)
   CHECK(v->smp == 0, "early must keep the sample, got %d", v->smp);
   CHECK(v->c2spd == 16726, "early c2spd %u", (unsigned) v->c2spd);
   CHECK(v->vol == 32, "volume column wins, got %d", v->vol);
+  CHECK(v->vol_cur == (32 << 8), "volume column must ramp fast, got %d", v->vol_cur);
   CHECK(v->per == per0, "early must not change per");
   CHECK(v->per_target == s3m_period_for(0x40, 16726), "early target %u",
         (unsigned) v->per_target);
@@ -478,7 +479,15 @@ static void test_porta(void)
   seq_run(1);
   CHECK(v->smp == 0, "same-sample porta keeps the sample");
   CHECK(v->vol == s3m_mod.smp[0].vol, "same-sample porta reloads volume %d", v->vol);
+  CHECK(v->vol_cur == (v->vol << 8), "instrument reload must ramp fast, got %d", v->vol_cur);
   CHECK(v->per == per0 && v->pos == pos0, "same-sample porta keeps per/pos");
+
+  // 7. a plain note still uses the slow fade-in (vol_cur = 0).
+  rows_default(0xFF);
+  pat_rows[0][0] = 0x40; pat_rows[0][1] = 1; pat_rows[0][2] = 0xFF;
+  porta_setup(0, 0);
+  seq_run(1);
+  CHECK(v->vol_cur == 0, "a note start keeps the fade-in, got %d", v->vol_cur);
 
   // 7. natural end of a one-shot sets len_zero; a looped sample does not.
   porta_setup(99, 1);

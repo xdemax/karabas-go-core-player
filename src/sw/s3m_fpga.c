@@ -825,7 +825,10 @@ static int s3m_seq_tick(void) {
               v->dly_ins = instr;
               v->dly_vol = 0;
             }
-            if (has_vol && vol <= 64) v->vol = vol;
+            if (has_vol && vol <= 64) {
+              v->vol = vol;
+              v->vol_cur = v->vol << 8;   /* CHN_FASTVOLRAMP for the volume column */
+            }
             if (cell_par) v->eff_mem = cell_par;
           } else {
             if (eff == 0x0F) {              /* Oxx: the offset for the next note */
@@ -850,7 +853,12 @@ static int s3m_seq_tick(void) {
               int path = 0;   /* 0 full, 1 :1736, 2 :1610 early */
               const char *pname = "full";
               v->ins = instr;
-              if (have_data) v->vol = ns->vol;
+              if (have_data) {
+                v->vol = ns->vol;
+                /* InstrumentChange reloads the volume without a new note:
+                   the reference ramps it fast (no slow fade-in). */
+                v->vol_cur = v->vol << 8;
+              }
               if (porta && !sample_changed && !v->len_zero) {
                 path = 1; pname = "1736";
               } else if (porta && sample_changed && !v->inc_zero) {
@@ -890,7 +898,10 @@ static int s3m_seq_tick(void) {
             } else if (note) {
               s3m_note_on(m, ch, note, instr, vol);
             }
-            if (has_vol && vol <= 64) v->vol = vol;         /* 0 is a real volume */
+            if (has_vol && vol <= 64) {                     /* 0 is a real volume */
+              v->vol = vol;
+              v->vol_cur = v->vol << 8;   /* CHN_FASTVOLRAMP for the volume column */
+            }
             if (note == 254) s3m_note_off(v);                /* ST3 key off */
 
             if (eff) {
