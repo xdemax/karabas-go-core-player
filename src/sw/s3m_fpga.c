@@ -653,8 +653,10 @@ void s3m_fpga_service(void) {
           m->row++;
           if (m->row >= 64) { m->row = 0; m->order++; }
         }
-        /* notes keep ringing across a pattern boundary (ST3 does not cut them) */
-        if (m->order >= 256 || m->orders[m->order] >= 254) {
+        /* notes keep ringing across a pattern boundary (ST3 does not cut them).
+           254 is a "skip this order" marker, not the end; only 255 ends. */
+        while (m->order < 256 && m->orders[m->order] == 254) m->order++;
+        if (m->order >= 256 || m->orders[m->order] >= 255) {
           m->ended = 1;
           s3m_active = 0;
           return;
