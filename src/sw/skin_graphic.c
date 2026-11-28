@@ -490,6 +490,7 @@ static void update_meter(int32_t peak, int y, int *disp) {
 static uint32_t chan_hit_us[FMT_CHANNELS];   /* the last strong hit of a channel */
 static int chan_flash_h[FMT_CHANNELS];       /* the height of the explosion bar */
 static int chan_cap[FMT_CHANNELS];           /* the falling peak height, px */
+static int chan_cap_delay[FMT_CHANNELS];     /* makes the peak fall slower than the bar */
 static int chan_cap_drawn[FMT_CHANNELS];     /* where the peak line was drawn */
 
 static void update_channels(const player_view_t *v) {
@@ -585,17 +586,19 @@ static void update_channels(const player_view_t *v) {
     /* the falling peak: drawn last, or the level erase would wipe it */
     {
       int cap = chan_cap[cc];
-      if (nh >= cap) cap = nh;
-      else if (cap > nh) cap--;
+      if (nh >= cap) { cap = nh; chan_cap_delay[cc] = 0; }
+      else if (cap > nh) {
+        if (++chan_cap_delay[cc] >= 4) { chan_cap_delay[cc] = 0; cap--; }
+      }
       if (cap < nh) cap = nh;
       if (cap > h) cap = h;
       chan_cap[cc] = cap;
       if (chan_cap_drawn[cc] && chan_cap_drawn[cc] != cap) {
         int d = chan_cap_drawn[cc];
-        gfx_fill(bx, base - d, bw, 1, (d > nh + 1) ? c_panel : c_bar);
+        gfx_fill(bx, base - d, bw, 1, (d > nh) ? c_panel : c_bar);
         chan_cap_drawn[cc] = 0;
       }
-      if (cap > nh + 1 && cap <= h) {
+      if (cap > nh && cap <= h) {
         gfx_fill(bx, base - cap, bw, 1, c_white);
         chan_cap_drawn[cc] = cap;
       }
