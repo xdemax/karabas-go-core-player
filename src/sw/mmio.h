@@ -34,7 +34,8 @@ extern uint8_t host_fb[2][0x80000];
 #define MIX_CTRL   MMIO(0xf0) // W bit 0 enable (0 after reset mutes the mixer)
 #define MIX_ENGINE MMIO(0xf4) // W bit 0: clear frames/dropped/commit_lost/timeouts
 #define MIX_POS    MMIO(0xf8) // R live pos of the selected voice
-#define MIX_FRAMES MMIO(0xfc) // R frames accepted
+#define MIX_FRAMES MMIO(0xfc)
+#define MIX_LEVEL  MMIO(0x110) // R { peak_r[15:0], peak_l[15:0] } of the mixer output (HW tap, ~85 ms decay) // R frames accepted
 #define MIX_LD_DATA MMIO(0x100) // W a 32-bit word of a cache line
 #define MIX_LD_ADDR MMIO(0x104) // W { go 31, tag 30..12, valid 10, tag_we 9, word 8..6, slot 5, voice 4..0 }
 #define MIX_LD_STAT MMIO(0x108) // R bit 0 ready, bit 1 a load is in flight

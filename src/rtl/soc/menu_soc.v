@@ -647,6 +647,24 @@ wire aud_sid_we = aud_tick && sid_active;
 // CPU must not write 0x70 while it plays: one source at a time in the shared FIFO.
 wire aud_mix_we = mix_out_valid && mix_out_ready;
 wire aud_any_we = aud_we || aud_sid_we || aud_mix_we;
+
+/* Output level tap: the peak |mix_l|/|mix_r| with a ~85 ms decay, so the CPU
+   (30 Hz UI) reads a real meter value instead of guessing from the voices.
+   Read 0x110 -> {peak_r, peak_l}. No clear needed: it decays by itself. */
+reg  [15:0] mix_peak_l, mix_peak_r;
+wire [15:0] mix_abs_l = mix_l[15] ? (~mix_l + 16'd1) : mix_l;
+wire [15:0] mix_abs_r = mix_r[15] ? (~mix_r + 16'd1) : mix_r;
+wire [15:0] mix_dec_l = mix_peak_l - (mix_peak_l >> 12);
+wire [15:0] mix_dec_r = mix_peak_r - (mix_peak_r >> 12);
+always @(posedge clk) begin
+	if (reset) begin
+		mix_peak_l <= 16'd0;
+		mix_peak_r <= 16'd0;
+	end else if (aud_mix_we) begin
+		mix_peak_l <= (mix_abs_l > mix_dec_l) ? mix_abs_l : mix_dec_l;
+		mix_peak_r <= (mix_abs_r > mix_dec_r) ? mix_abs_r : mix_dec_r;
+	end
+end
 wire [31:0] aud_wdat_m = sid_active ? {sid_l, sid_r} :
                          aud_mix_we ? {mix_l, mix_r} : aud_wdat;
 
@@ -1055,6 +1073,8 @@ always @(posedge clk) begin
 				8'h14: begin halted <= 1'b1; show <= 1'b0; launch_clr <= 1'b1; launch_wait <= 1'b1; end
 				default: ;
 			endcase
+		end else if (io_off == 12'h110) begin
+			io_dat <= { mix_peak_r, mix_peak_l };   // the mixer's output level tap
 		end else if (HW_MIXER != 0 && io_mix) begin
 			io_dat <= mix_rdat;                  // 0xE0..0xFC, mixer_mmio
 		end else if (HW_MIXER != 0 && io_ld) begin
