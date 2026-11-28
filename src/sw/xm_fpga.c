@@ -1738,14 +1738,19 @@ static void mix_slow(xchan_t *ch, int n) {
       idx = (uint32_t) (pos >> 16);
       break;
     }
-    if (X.interp && idx + 1 < ch->len) {
+    if (X.interp && idx < ch->len) {
       uint32_t fr = ((uint32_t) pos >> 8) & 0xFFu;
       int a = (int8_t) L[idx];
-      int b = (int8_t) L[idx + 1];
+      int b;
+      if (idx + 1 < end) b = (int8_t) L[idx + 1];
+      else if (!llen || ping) b = a;
+      else { b = (int8_t) L[loop + (idx + 1 - end) % llen]; }
       sL = a + (((b - a) * (int32_t) fr) >> 8);
       if (stereo) {
         a = (int8_t) R[idx];
-        b = (int8_t) R[idx + 1];
+        if (idx + 1 < end) b = (int8_t) R[idx + 1];
+        else if (!llen || ping) b = a;
+        else b = (int8_t) R[loop + (idx + 1 - end) % llen];
         sR = a + (((b - a) * (int32_t) fr) >> 8);
       } else sR = sL;
     } else {
@@ -1780,6 +1785,19 @@ static void mix_slow(xchan_t *ch, int n) {
   }
   ch->pos = (uint32_t) pos;
   ch->dir = (dir < 0);
+}
+
+// Next source frame for interpolation: a forward loop wraps across its start,
+// so the last loop frame interpolates into the first one.
+static inline int s_next(const uint8_t *d, uint32_t idx, uint32_t end,
+                         uint32_t loop, uint32_t llen, int a) {
+  if (idx + 1 < end) return (int8_t) d[idx + 1];
+  if (!llen) return a;
+  {
+    uint32_t o = idx + 1 - end;
+    if (o >= llen) o %= llen;
+    return (int8_t) d[loop + o];
+  }
 }
 
 static void mix(int n) {
@@ -1858,7 +1876,7 @@ static void mix(int n) {
           uint32_t idx0 = pos >> 16;
           uint32_t fr0 = (pos >> 8) & 0xFFu;
           int a0 = (int8_t) data[idx0];
-          int b0 = (idx0 + 1 < end) ? (int8_t) data[idx0 + 1] : a0;
+          int b0 = s_next(data, idx0, end, loop, llen, a0);
           int s = a0 + (((b0 - a0) * (int32_t) fr0) >> 8);
           mixbuf[2 * i] += (s * lg) >> 8;
           mixbuf[2 * i + 1] += (s * rg) >> 8;
@@ -1866,7 +1884,7 @@ static void mix(int n) {
           uint32_t idx1 = pos >> 16;
           uint32_t fr1 = (pos >> 8) & 0xFFu;
           int a1 = (int8_t) data[idx1];
-          int b1 = (idx1 + 1 < end) ? (int8_t) data[idx1 + 1] : a1;
+          int b1 = s_next(data, idx1, end, loop, llen, a1);
           s = a1 + (((b1 - a1) * (int32_t) fr1) >> 8);
           mixbuf[2 * i + 2] += (s * lg) >> 8;
           mixbuf[2 * i + 3] += (s * rg) >> 8;
@@ -1876,7 +1894,7 @@ static void mix(int n) {
           uint32_t idx0 = pos >> 16;
           uint32_t fr0 = (pos >> 8) & 0xFFu;
           int a0 = (int8_t) data[idx0];
-          int b0 = (idx0 + 1 < end) ? (int8_t) data[idx0 + 1] : a0;
+          int b0 = s_next(data, idx0, end, loop, llen, a0);
           int s = a0 + (((b0 - a0) * (int32_t) fr0) >> 8);
           mixbuf[2 * i] += (s * lg) >> 8;
           mixbuf[2 * i + 1] += (s * rg) >> 8;
@@ -1914,7 +1932,7 @@ static void mix(int n) {
           }
           uint32_t fr = (pos >> 8) & 0xFFu;
           int a = (int8_t) data[idx];
-          int b = (idx + 1 < end) ? (int8_t) data[idx + 1] : a;
+          int b = s_next(data, idx, end, loop, llen, a);
           int s = a + (((b - a) * (int32_t) fr) >> 8);
           mixbuf[2 * i] += (s * lg) >> 8;
           mixbuf[2 * i + 1] += (s * rg) >> 8;
