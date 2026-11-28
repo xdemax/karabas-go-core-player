@@ -282,6 +282,8 @@ add("SA1", [(N, None, 0), (None, "S", 0xA1), (N, None, 0), (N, None, 0), C00],
     note="SA1 surround")
 add("SC3", [(N, None, 0), (None, "S", 0xC3), (N, None, 0), (N, None, 0), C00],
     note="SC3 note cut at tick 3")
+add("SC0", [(N, None, 0), (None, "S", 0xC0), (N, None, 0), (N, None, 0), C00],
+    note="SC0 must not cut (ST3)")
 add("SB2", [(N, None, 0), (None, "S", 0xB0), (N + 2, None, 0), (N + 4, None, 0),
             (None, "S", 0xB2), (N + 5, None, 0), C00],
     note="SB2 pattern loop: rows 1..4 three times")

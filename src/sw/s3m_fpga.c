@@ -111,6 +111,7 @@ typedef struct {
   int order, row, tick, speed, bpm, tleft, spt;
   int pat_break, break_row, pos_jump;
   int pat_delay;           /* SEx: rows still to repeat */
+  int stop;                /* the end marker was reached: stop at the next row */
   int loop_row;            /* SBx: row to jump back to, -1 none (ST3 keeps
                               one such state per module, not per channel) */
   int loop_count;          /* SBx: repeats still to play */
@@ -937,7 +938,9 @@ static void s3m_cell(s3m_module_t *m, int ch, uint8_t note, uint8_t instr,
                     case 0xA: v->pan = 128; v->surround = 1;
                               m->panning[ch] = v->pan; break;               /* SAx surround */
                     case 0xC:                                   /* SCx note cut */
-                      v->cut_tick = (par & 0x0F) ? (par & 0x0F) : 1;
+                      /* ST3 does not cut a note with SC0 (libopenmpt:5413) */
+                      if ((par & 0x0F) == 0) break;
+                      v->cut_tick = par & 0x0F;
                       break;
                     case 0xE:                                   /* SEx pattern delay */
                       m->pat_delay = par & 0x0F;
@@ -1000,6 +1003,14 @@ static int s3m_seq_tick(void) {
 
   m->tick++;
   if (m->tick >= m->speed) m->tick = 0;
+
+  /* The end marker stops the song after the last row has played its ticks
+     (ST3 finishes the row; stopping at its first tick cuts ~speed-1 ticks). */
+  if (m->stop && m->tick == 0) {
+    s3m_ended = 1;
+    s3m_active = 0;
+    return 0;
+  }
 
   // Process next row
   if (m->tick == 0 && m->row < 64) {
@@ -1103,9 +1114,7 @@ static int s3m_seq_tick(void) {
     while (m->order < 256 && m->orders[m->order] == 254) m->order++;
     if (m->order >= 256 || m->orders[m->order] >= 255) {
       m->ended = 1;
-      s3m_ended = 1;
-      s3m_active = 0;
-      return 0;
+      m->stop = 1;      /* finish the current row's ticks, then stop */
     }
   }
   return 1;
@@ -1948,6 +1957,7 @@ int s3m_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
   s3m_mod.break_row = 0;
   s3m_mod.pat_delay = 0;
   s3m_mod.delay_hold = 0;
+  s3m_mod.stop = 0;
   s3m_mod.loop_row = -1;
   s3m_mod.loop_count = 0;
   s3m_mod.loop_jump = -1;
