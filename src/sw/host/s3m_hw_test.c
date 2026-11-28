@@ -228,7 +228,7 @@ static void test_effects(void)
   pat_rows[0][0] = 0x40; pat_rows[0][1] = 1; pat_rows[0][3] = 0x0F; pat_rows[0][4] = 0x02;
   seq_setup(1);
   seq_run(1);
-  CHECK(s3m_mod.vox[0].pos == (2u * 256u << 16), "O02 -> pos %08x",
+  CHECK(s3m_mod.vox[0].pos == ((uint64_t) (2u * 256u << 16) << 16), "O02 -> pos %08x",
         (unsigned) s3m_mod.vox[0].pos);
 
   // SDx note delay: the note starts on tick x of the row
@@ -338,10 +338,10 @@ static void test_effects(void)
 
     // Qxy retrigger: the sample restarts and the volume slides
     v->eff = 0x11; v->par = 0x72; v->retrig_speed = 2; v->retrig_slide = 7;
-    v->vol = 64; v->vol_out = 64; v->pos = 0x00050000u;
+    v->vol = 64; v->vol_out = 64; v->pos = (uint64_t) (0x00050000u) << 16;
     v->retrig_pos = 1;                 /* tick 0 of the row already ran */
     s3m_mod.tick = 1; s3m_tick_effects(&s3m_mod);
-    CHECK(v->pos == 0x00050000u, "Q must not retrigger before tick y");
+    CHECK(v->pos == ((uint64_t) 0x00050000u << 16), "Q must not retrigger before tick y");
     s3m_mod.tick = 2; s3m_tick_effects(&s3m_mod);
     CHECK(v->pos == 0, "Q02 must restart the sample at tick 2");
     CHECK(v->vol == 32, "Q72 must halve the volume, %d", v->vol);
@@ -392,7 +392,7 @@ static void porta_setup(uint32_t pos, int playing)
   s3m_voice_t *v = &s3m_mod.vox[0];
   v->smp = playing ? 0 : -1;
   v->active = playing;
-  v->pos = pos << 16;
+  v->pos = (uint64_t) (pos << 16) << 16;
   v->vol = 64;
   v->c2spd = 8363;
   v->finetune = 8;
@@ -481,7 +481,7 @@ static void test_porta(void)
   porta_setup(20, 1);
   v->vol = 20;
   per0 = v->per;
-  uint32_t pos0 = v->pos;
+  uint64_t pos0 = v->pos;
   seq_run(1);
   CHECK(v->smp == 0, "same-sample porta keeps the sample");
   CHECK(v->vol == s3m_mod.smp[0].vol, "same-sample porta reloads volume %d", v->vol);
@@ -501,14 +501,14 @@ static void test_porta(void)
 
   // 7. natural end of a one-shot sets len_zero; a looped sample does not.
   porta_setup(99, 1);
-  v->pos = 99u << 16;
+  v->pos = (uint64_t) (99u << 16) << 16;
   for (int i = 0; i < 400; i++) { int32_t l, r; s3m_mix_frame(&l, &r); }
   CHECK(v->len_zero, "one-shot end must set len_zero");
   porta_setup(99, 1);
   s3m_mod.smp[0].flags = 1;
   s3m_mod.smp[0].loop_start = 0;
   s3m_mod.smp[0].loop_len = 100;
-  v->pos = 99u << 16;
+  v->pos = (uint64_t) (99u << 16) << 16;
   for (int i = 0; i < 400; i++) { int32_t l, r; s3m_mix_frame(&l, &r); }
   CHECK(!v->len_zero, "a looped sample must not set len_zero");
 
@@ -518,14 +518,14 @@ static void test_porta(void)
   pat_rows[0][0] = 255; pat_rows[0][1] = 1;
   pat_rows[0][3] = 0x07; pat_rows[0][4] = 0x80;
   porta_setup(99, 1);
-  v->pos = 120u << 16;                 /* past len(A)=100, inside len(B)=200 */
+  v->pos = (uint64_t) (120u << 16) << 16;                 /* past len(A)=100, inside len(B)=200 */
   v->len_zero = 1;
   v->active = 0;
   per0 = v->per;
   seq_run(1);
   CHECK(!v->len_zero, "full path must restore the length");
   CHECK(v->smp == 0 && v->per == per0, "same-sample full path keeps smp/per");
-  CHECK(v->pos == (120u << 16), "full path must keep the position");
+  CHECK(v->pos == ((uint64_t) (120u << 16) << 16), "full path must keep the position");
 }
 
 static void test_loader(void)
@@ -638,8 +638,8 @@ static void test_mix16(void)
   s3m_voice_t *v = &s3m_mod.vox[0];
   v->smp = 0;
   v->active = 1;
-  v->pos = 0;
-  v->step = 0x10000u;
+  v->pos = (uint64_t) (0) << 16;
+  v->step = (uint64_t) (0x10000u) << 16;
   v->vol = 64;
   v->vol_out = 64;
   v->pan = 128;
@@ -693,8 +693,8 @@ int main(void)
     sm->flags = 1;
     v->smp = 0;
     v->active = 1;
-    v->pos = 0x12345678u;
-    v->step = 0x1234u;
+    v->pos = (uint64_t) (0x12345678u) << 16;
+    v->step = (uint64_t) (0x1234u) << 16;
     v->vol = 64;
     v->vol_out = 64;
     v->pan = 128;
@@ -745,7 +745,7 @@ int main(void)
     v = &s3m_mod.vox[0];
     v->smp = 0;
     v->active = 1;
-    v->pos = 0x40000u; v->step = 0x10000u;
+    v->pos = (uint64_t) (0x40000u) << 16; v->step = (uint64_t) (0x10000u) << 16;
     v->vol = 64; v->vol_out = 64; v->pan = 128;
     s3m_hw_seek[0] = 1;
     s3m_hw_build(0, w);
@@ -870,8 +870,8 @@ int main(void)
       s3m_voice_t *v = &s3m_mod.vox[0];
       v->smp = 0;
       v->active = 1;
-      v->pos = 0;
-      v->step = 0x10000u;
+      v->pos = (uint64_t) (0) << 16;
+      v->step = (uint64_t) (0x10000u) << 16;
       v->vol = 64;
       v->vol_out = 64;
       v->pan = 128;

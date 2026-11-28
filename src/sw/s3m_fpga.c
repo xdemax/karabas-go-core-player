@@ -1,6 +1,7 @@
 // S3M (Scream Tracker 3) parser and replayer. Compatible with XM/IT engines.
 #include <string.h>
-#ifdef S3M_TRACE
+#include <stdlib.h>
+#if defined(S3M_TRACE) || defined(HOST)
 #include <stdio.h>
 #endif
 #include "s3m_fpga.h"
@@ -52,7 +53,8 @@ typedef struct {
 } s3m_pattern_t;
 
 typedef struct {
-  uint32_t note, pos, step;
+  uint32_t note;
+  uint64_t pos, step;      /* 32.32: the reference keeps a 32.32 sample position */
   uint32_t per, per_target, per_base;   /* MikMod Amiga period state */
   uint32_t c2spd;
   int smp, vol, pan, active, keyoff;
@@ -129,7 +131,7 @@ typedef struct {
   uint32_t samples_per_tick;
 } s3m_module_t;
 
-#ifdef S3M_TRACE
+#if defined(S3M_TRACE) || defined(HOST)
 static uint32_t s3m_dbg_frames;
 #endif
 #ifdef HOST
@@ -451,8 +453,16 @@ static uint32_t s3m_step_of_freq(uint32_t freq) {
   return step > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t) step;
 }
 
-static uint32_t s3m_step_from_period(uint32_t per) {
-  return s3m_step_of_freq(s3m_freq_of_period(per));
+static uint64_t s3m_step_from_period(uint32_t per) {
+  /* One 64-bit division, like the reference: it keeps 16 fractional bits of
+     the frequency (GetFreqFromPeriod returns a FREQ_FRACBITS value) and only
+     then divides by the mixing rate.  Rounding the frequency to whole Hz
+     first drifts the phase by up to 1 Hz, which is audible as decorrelation
+     on long high notes (SPRING ch0). */
+  if (!per) per = 1;
+  uint64_t num = ((uint64_t) 8363u * 1712u) << 32;
+  uint64_t den = (uint64_t) per * 48000u;
+  return num / den;
 }
 
 /* GetPeriodFromNote for S3M: 8363 * (FreqS3MTable[n%12] << 5) /
@@ -511,22 +521,38 @@ static void s3m_vol_ramp(s3m_voice_t *v, int vol) {
 static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
   if (ch < 0 || ch >= 32) return;
   s3m_voice_t *v = &m->vox[ch];
+#ifdef HOST
+  { const char *tn = getenv("S3M_TRACE_NOTES");
+    if (tn && ch == atoi(tn))
+      fprintf(stderr, "NOTE t=%.4f ord=%d row=%d ch=%d note=%d ins=%d\n",
+              s3m_dbg_frames / 48000.0, m->order, m->row, ch, note, instr); }
+#endif
   int cell_instr = instr;
   v->mute_len = 0;
   v->inc_zero = 0;
   v->len_zero = 0;
   v->vol_ramp = -1;
-  if (instr <= 0) instr = v->ins;   /* a note without an instrument recalls it */
-  if (instr > 0 && instr <= m->nsmp) {
-    v->ins = instr;
-    v->smp = instr - 1;
-    v->vol = m->smp[instr - 1].vol;
+  /* ST3 only calls InstrumentChange when the cell has an instrument number
+     (libopenmpt Snd_fx.cpp:3120).  A lone note keeps the channel's sample,
+     volume and C-5 speed - that is how S2x and a sample swap survive into
+     the following notes. */
+  if (cell_instr > 0 && cell_instr <= m->nsmp) {
+    v->ins = cell_instr;
+    v->smp = cell_instr - 1;
+    v->vol = m->smp[cell_instr - 1].vol;
     {
-      uint32_t c2 = m->smp[instr - 1].c2spd;
+      uint32_t c2 = m->smp[cell_instr - 1].c2spd;
       if (v->finetune >= 0 && v->finetune < 16)
         c2 = (uint32_t) (((uint64_t) c2 * s3m_finetune_ratio[v->finetune]) >> 16);
       v->c2spd = c2;
     }
+  } else if (v->smp < 0) {
+    /* no sample ever played on this channel: the note is silent
+       (libopenmpt NoteChange returns early when pModSample is null) */
+    v->note = note;
+    v->active = 0;
+    v->vol_out = 0;
+    return;
   }
   if (vol > 0 && vol <= 64) v->vol = vol;
   /* The sample's own panning wins on a new note; otherwise the note uses the
@@ -572,7 +598,7 @@ static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
     v->note = note;
     info_note(ch, ((note >> 4) & 15) * 12 + (note & 15), instr, v->vol);
     v->c2spd = c2spd;
-    v->pos = start << 16;                    /* Oxx: start inside the sample */
+    v->pos = (uint64_t) start << 32;                    /* Oxx: start inside the sample */
     v->per = v->per_target = v->per_base = s3m_period_for(note, c2spd);
     s3m_apply_period(v);
     if (!v->vib_noreset) v->vib_pos = 0;
@@ -841,7 +867,7 @@ static void s3m_cell(s3m_module_t *m, int ch, uint8_t note, uint8_t instr,
                 v->smp = instr - 1;
                 if (have_data) v->c2spd = ns->c2spd;
                 v->len_zero = 0;
-                if (old != v->smp && ((v->pos >> 16) > ns->len)) {
+                if (old != v->smp && ((v->pos >> 32) > ns->len)) {
                   v->mute_len = 1;
                   v->len_zero = 1;   /* nLength = 0 */
                 }
@@ -1139,7 +1165,9 @@ static int32_t s3m_soft_limit(int32_t x) {
 static void s3m_mix_frame(int32_t *out_l, int32_t *out_r) {
   s3m_module_t *m = &s3m_mod;
 #ifdef S3M_TRACE
+#if defined(S3M_TRACE) || defined(HOST)
   s3m_dbg_frames++;
+#endif
 #endif
   int32_t mix_l = 0, mix_r = 0;
 
@@ -1154,10 +1182,10 @@ static void s3m_mix_frame(int32_t *out_l, int32_t *out_r) {
     uint32_t stop = looping ? loop_lo + sm->loop_len : sm->len;
     if (looping && stop > sm->len) stop = sm->len;
 
-    uint32_t pos_int = v->pos >> 16;
+    uint32_t pos_int = (uint32_t) (v->pos >> 32);
     if (pos_int >= stop) {
       if (looping) {
-        v->pos = loop_lo << 16;
+        v->pos = (uint64_t) loop_lo << 32;
         pos_int = loop_lo;
       } else if (v->end_ramp == 0) {
         v->end_ramp = 64;               /* fade instead of cutting mid-wave */
@@ -1176,7 +1204,7 @@ static void s3m_mix_frame(int32_t *out_l, int32_t *out_r) {
        the (u8 - 128) << 8 domain of the 8-bit path. */
     uint32_t next = pos_int + 1;
     if (next >= stop) next = looping ? loop_lo : pos_int;
-    int fr = (int) ((v->pos >> 8) & 0xFF);
+    int fr = (int) ((v->pos >> 24) & 0xFF);
     int32_t val;
     if (sm->is16) {
       const int16_t *p16 = (const int16_t *) (const void *) sm->data;
@@ -1386,7 +1414,8 @@ static void s3m_hw_build(int i, uint32_t *w)
     len = (sm->len + (k ? ((1u << k) - 1u) : 0u)) >> k;
     /* the arena copy has 1/2^k frames for the same duration: advance 1/2^k
        decimated frames per output frame to keep the pitch and the tempo */
-    step = (v->step + (k ? (1u << (k - 1)) : 0u)) >> k;
+    /* W1 is 16.16 of the (decimated) arena: 32.32 -> 16.16 -> /2^k */
+    step = (uint32_t) ((v->step + (k ? (1ull << (16 + k - 1)) : 0ull)) >> (16 + k));
     ls = sm->loop_start >> k;
     if ((sm->flags & 1) && sm->loop_len && !v->no_loop)
       /* the loop period is rounded in decimated frames, not shifted twice */
@@ -1420,7 +1449,7 @@ static void s3m_hw_build(int i, uint32_t *w)
 
   /* the FPGA owns the running position: send W0 only when the sequencer
      really moved it (a note or a position effect) */
-  w[0] = s3m_hw_seek[i] ? (v->pos >> k) : s3m_hw_shadow[i][0];
+  w[0] = s3m_hw_seek[i] ? (uint32_t) (v->pos >> (16 + k)) : s3m_hw_shadow[i][0];
   w[1] = step;
   w[2] = ((uint32_t)(cur_r & 0xFFFF) << 16) | (uint32_t)(cur_l & 0xFFFF);
   w[3] = (le << 16) | ls;
@@ -1491,8 +1520,8 @@ static void s3m_hw_advance(int frames)
     sm = &m->smp[v->smp];
     if (!v->active || !sm->hw_data || !sm->len) continue;
 
-    p = (uint64_t)v->pos + (uint64_t)v->step * (uint32_t)frames;
-    idx = (uint32_t)(p >> 16);
+    p = v->pos + v->step * (uint64_t)frames;
+    idx = (uint32_t)(p >> 32);
     k = sm->hw_shift;
     end = sm->len;
     if ((sm->flags & 1) && sm->loop_len && !v->no_loop) {
@@ -1512,11 +1541,11 @@ static void s3m_hw_advance(int frames)
       } else {
         uint32_t over = idx - end;
         if (over >= llen_w) over %= llen_w;
-        p = ((uint64_t)(loop_w + over) << 16) | (p & 0xFFFFu);
-        v->pos = (uint32_t)p;
+        p = ((uint64_t)(loop_w + over) << 32) | (p & 0xFFFFFFFFu);
+        v->pos = p;
       }
     } else {
-      v->pos = (uint32_t)p;
+      v->pos = p;
     }
   }
 }
@@ -1531,7 +1560,7 @@ static uint32_t s3m_hw_tick_q(void)
 /* close the previous tick, run the sequencer, commit, schedule the next one */
 static void s3m_hw_tick(void)
 {
-  uint32_t ppos[S3M_HW_VOICES];
+  uint64_t ppos[S3M_HW_VOICES];   /* 32.32, like s3m_voice_t.pos */
   s3m_module_t *m = &s3m_mod;
   int i, frames;
 
