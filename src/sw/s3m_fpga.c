@@ -124,6 +124,9 @@ typedef struct {
 #ifdef S3M_TRACE
 static uint32_t s3m_dbg_frames;
 #endif
+#ifdef HOST
+int s3m_solo_ch = -1;   /* host render diagnostic: mix only this channel */
+#endif
 static uint8_t s3m_meta[S3M_META_BYTES];
 static s3m_module_t s3m_mod;
 static uint8_t *s3m_file;
@@ -1124,8 +1127,15 @@ static void s3m_mix_frame(int32_t *out_l, int32_t *out_r) {
     int32_t l = (val * (256 - pan)) >> 8;
     int32_t r = (val * pan) >> 8;
 
+#ifdef HOST
+    if (s3m_solo_ch < 0 || ch == s3m_solo_ch) {
+      mix_l += l;
+      mix_r += r;
+    }
+#else
     mix_l += l;
     mix_r += r;
+#endif
 
     v->pos += v->step;
   }

@@ -10,6 +10,8 @@
 #include "../audio.h"
 #include "../s3m_fpga.h"
 
+extern int s3m_solo_ch;
+
 static uint32_t hreg;
 volatile uint32_t *host_reg(uint32_t off) { (void) off; hreg = 1; return &hreg; }
 
@@ -59,6 +61,8 @@ int main(int argc, char **argv) {
   { void *sd = mmap((void *) 0x10000000u, 32u << 20, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (sd != MAP_FAILED) { memcpy(sd, buf, n); free(buf); buf = sd; } }
+  { const char *solo = getenv("S3M_SOLO_CH");
+    if (solo) s3m_solo_ch = atoi(solo); }
   play_src_t src = { NULL, buf };
   if (s3m_fpga_start(&src, (uint32_t) n, NULL) != 0) {
     fprintf(stderr, "s3m: %s\n", s3m_fpga_error());
