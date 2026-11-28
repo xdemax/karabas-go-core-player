@@ -2024,6 +2024,12 @@ int s3m_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
   
   s3m_mod.sample_acc = 0;
   s3m_mod.samples_per_tick = 120000 / s3m_mod.bpm;
+#ifdef HOST
+  /* Host A/B only: the player starts one tick late (the FPGA path needs it),
+     which shifts every comparison by ~19 ms.  With S3M_NO_START_DELAY the
+     first tick runs on the first rendered frame. */
+  if (getenv("S3M_NO_START_DELAY")) s3m_mod.sample_acc = s3m_mod.samples_per_tick;
+#endif
 #ifdef S3M_TRACE
   s3m_dbg_frames = 0;
 #endif
