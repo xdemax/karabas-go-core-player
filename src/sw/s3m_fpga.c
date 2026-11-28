@@ -469,9 +469,12 @@ static uint64_t s3m_step_from_period(uint32_t per) {
      first drifts the phase by up to 1 Hz, which is audible as decorrelation
      on long high notes (SPRING ch0). */
   if (!per) per = 1;
-  uint64_t num = ((uint64_t) 8363u * 1712u) << 32;
-  uint64_t den = (uint64_t) per * 48000u;
-  return num / den;
+  /* Reference arithmetic (Snd_defs.h: FREQ_FRACBITS = 4): GetFreqFromPeriod
+     returns 8363*1712*16/period (truncated), then GetChannelIncrement turns
+     that into a 32.32 step.  Reproducing both truncations keeps the sample
+     position bit-identical to libopenmpt over long notes. */
+  uint64_t freq_q4 = ((uint64_t) 8363u * 1712u * 16u) / per;
+  return (freq_q4 << 32) / (48000u * 16u);
 }
 
 /* GetPeriodFromNote for S3M: 8363 * (FreqS3MTable[n%12] << 5) /
