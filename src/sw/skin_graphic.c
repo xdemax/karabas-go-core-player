@@ -267,7 +267,6 @@ static void draw_channels_tracks(const player_view_t *v) {
   if (n > FMT_CHANNELS) n = FMT_CHANNELS;
   if (!n) return;
   chan_geom(n, &rows, &per, &h, &base0);
-  int dec = decay_units(&dyn_us, 110);      /* ~the old 10/frame at 10 Hz */
   int bw = 8, gap = 2;
   if (per * bw + (per - 1) * gap > PW) { bw = 5; gap = 1; }
   for (int r = 0; r < rows; r++) {
@@ -384,8 +383,8 @@ static void draw_player_static(const player_view_t *v) {
 // ------------------------------------------------------------------ the right panel: dynamic parts
 
 static void update_time(const player_view_t *v) {
-  char tm[32], *p = put_time(tm, v->elapsed);
-  if (v->total) { *p++ = ' '; *p++ = '/'; *p++ = ' '; put_time(p, v->total); }
+  char tm[32];
+  put_time(tm, v->elapsed);   /* only the time played: the total is often a guess */
   gfx_fill(PX + PW - 150, 52, 150, 26, c_panel);
   gfx_text_right(&f20, PX + PW, 64, tm, r_pdim);
 }
@@ -460,7 +459,8 @@ static void update_progress(const player_view_t *v) {
     last_prog = -1;
   }
   if (load_x >= 0) { gfx_fill(PX + load_x, 114, PW / 4, 6, c_panel); load_x = -1; }
-  int nw = (v->has_pos && v->total_pos) ? (int) ((uint64_t) PW * v->cur / v->total_pos) : 0;
+  if (last_prog != -2) { gfx_fill(PX, 114, PW, 6, c_panel); last_prog = -2; }
+  int nw = 0;   /* no progress bar: the track length is not reliable */
   if (nw < 0) nw = 0;
   if (nw > PW) nw = PW;
   int old = last_prog < 0 ? 0 : last_prog;
@@ -517,8 +517,8 @@ static void update_channels(const player_view_t *v) {
   if (n > FMT_CHANNELS) n = FMT_CHANNELS;
   if (!n) return;
   chan_geom(n, &rows, &per, &h, &base0);
-  int dec = decay_units(&dyn_us, 110);      /* ~the old 10/frame at 10 Hz */
   int bw = 8, gap = 2;
+  int dec = decay_units(&dyn_us, 110);      /* time-based, the panel rate varies */
   if (per * bw + (per - 1) * gap > PW) { bw = 5; gap = 1; }
   for (int r = 0; r < rows; r++) {
   int cnt = n - r * per;
@@ -794,7 +794,6 @@ static void update_spectrum(const player_view_t *v) {
 static void spec_erase_col(int bx, int y0, int y1) {
   if (y1 <= y0) return;
   gfx_fill(bx, y0, SP_BW, y1 - y0, c_panel);
-  int sdec = decay_units(&sp_us, 140);      /* ~the old 14/frame at 10 Hz */
   int gy[3] = { SP_BASE - 40, SP_BASE - 80, SP_BASE - 120 };
   for (int g = 0; g < 3; g++)
     if (gy[g] >= y0 && gy[g] < y1) gfx_fill(bx, gy[g], SP_BW, 1, c_grid);

@@ -19,10 +19,12 @@ typedef struct {
 
 typedef struct {
   const uint8_t *data;
+  const int16_t *hw_data;  // expanded 16-bit copy for the hardware mixer
   uint32_t len, loop_start, loop_len;
   uint8_t vol, pan;
-  uint8_t flags;  // bit 0: loop enabled; bit 1: stereo; bit 2: 16-bit
-  uint8_t type;   // 0: PCM, 2: AdLib (not supported)
+  uint8_t flags;   // raw ST3 flags: bit 0 loop, bit 1 stereo, bit 2 16-bit
+  uint8_t type;    // 0: PCM, 2: AdLib (not supported)
+  uint8_t hw_shift;// the hardware copy is decimated by 1 << hw_shift
   uint32_t c2spd;  // base frequency in Hz (C-2)
 } s3m_sample_t;
 
@@ -95,6 +97,18 @@ static int32_t s3m_last_l, s3m_last_r, s3m_peak_l, s3m_peak_r;
 static uint8_t s3m_vu[FMT_CHANNELS];
 static char s3m_dbg[32];
 
+#if IT_HW_MIX
+/* Defined early: s3m_release() mutes the FPGA mixer before the file is read. */
+static int s3m_hw;              /* this song runs on the hardware mixer */
+static void s3m_hw_stop(void);
+/* The hardware block itself lives after the sequencer helpers. */
+static int s3m_hw_compat_expand(void);
+static int s3m_hw_probe(void);
+static void s3m_hw_setup(void);
+static void s3m_hw_commit(void);
+static uint32_t s3m_hw_tick_q(void);
+#endif
+
 static void s3m_error(const char *s) {
   int i = 0;
   for (; s && s[i] && i < (int) sizeof(s3m_err) - 1; i++) s3m_err[i] = s[i];
@@ -102,6 +116,10 @@ static void s3m_error(const char *s) {
 }
 
 static void s3m_release(void) {
+#if IT_HW_MIX
+  s3m_hw_stop();                /* mute the FPGA mixer before touching SDRAM */
+  s3m_hw = 0;
+#endif
   s3m_active = s3m_ended = s3m_paused = 0;
   s3m_file = 0;
   s3m_file_size = 0;
@@ -214,7 +232,7 @@ static int s3m_load_samples(const uint8_t *buf, uint32_t size, s3m_module_t *m, 
     
     m->smp[s].len = length;
     m->smp[s].vol = vol;
-    m->smp[s].flags = (flags & 1) ? 1 : 0;  // loop
+    m->smp[s].flags = flags;                // keep the raw ST3 bits for the HW check
     m->smp[s].c2spd = read32le(buf, hoff + 32, size);
     if (m->smp[s].c2spd < 100) m->smp[s].c2spd = 8363;
     
@@ -250,138 +268,6 @@ static int s3m_load_samples(const uint8_t *buf, uint32_t size, s3m_module_t *m, 
     
     pcm_off += m->smp[s].len;
   }
-  return 0;
-}
-
-int s3m_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress) {
-  s3m_release();
-  if (!src || !size) { s3m_error("empty S3M"); return -1; }
-  if (size > SDRAM_FILE_MAX) { s3m_error("S3M over 32 MB"); return -1; }
-  
-  uint8_t *buf;
-  if (src->f) {
-    uint32_t t0 = R_US;
-    while (!(R_SDRAM & 1)) {
-      if ((uint32_t)(R_US - t0) > 200000u) { s3m_error("SDRAM not ready"); return -1; }
-    }
-    buf = (uint8_t *) SDRAM_BASE;
-    uint32_t off = 0;
-    while (off < size) {
-      uint32_t n = size - off;
-      if (n > 4096) n = 4096;
-      UINT got = 0;
-      if (src_read((play_src_t *) src, off, buf + off, n, &got) != 0 || got == 0) {
-        s3m_error("read error"); return -1;
-      }
-      off += got;
-      if (progress && ((off >> 15) != ((off - got) >> 15) || off == size)) progress(off, size);
-    }
-  } else {
-    buf = (uint8_t *) src->mem;
-  }
-  s3m_file = buf;
-  s3m_file_size = size;
-  
-  if (size < 0x60) { s3m_error("S3M too small"); return -1; }
-  if (memcmp(buf + 0x2c, "SCRM", 4)) { s3m_error("S3M invalid header"); return -1; }
-  
-  memcpy(s3m_mod.title, buf, 28);
-  s3m_mod.title[28] = 0;
-  
-  uint16_t ordnum = read16le(buf, 0x20, size);
-  uint16_t insnum = read16le(buf, 0x22, size);
-  uint16_t patnum = read16le(buf, 0x24, size);
-  
-  if (ordnum > 256 || insnum > 99 || patnum > 99) {
-    s3m_error("S3M limits exceeded");
-    return -1;
-  }
-  
-  s3m_mod.nins = insnum;
-  s3m_mod.npat = patnum;
-  s3m_mod.nsmp = insnum;
-  
-  for (int i = 0; i < ordnum; i++) s3m_mod.orders[i] = read8(buf, 0x60 + i, size);
-  
-  uint32_t ioff = 0x60 + ordnum;
-  for (int i = 0; i < insnum; i++) {
-    s3m_mod.ins_off[i] = read16le(buf, ioff + i*2, size);
-  }
-  
-  uint32_t poff = ioff + insnum * 2;
-  for (int i = 0; i < patnum; i++) {
-    s3m_mod.pat_off[i] = read16le(buf, poff + i*2, size);
-  }
-  
-  s3m_mod.chn = 0;
-  
-  /* The samples must not live in a small static buffer: a normal module has
-     more than 32 KB of them. When the file itself is in the SDRAM (always on
-     the device), the samples go into the free window right after it. */
-  uint8_t *pcm_base;
-  uint32_t pcm_size;
-  {
-    uint32_t used = (size + 15u) & ~15u;
-    if (buf == (const uint8_t *) SDRAM_BASE && SDRAM_FILE_MAX > used) {
-      pcm_base = (uint8_t *) SDRAM_BASE + used;
-      pcm_size = SDRAM_FILE_MAX - used;
-    } else {
-      pcm_base = s3m_meta;
-      pcm_size = sizeof(s3m_meta);
-    }
-  }
-  
-  if (s3m_load_samples(buf, size, &s3m_mod, pcm_base, pcm_size) < 0) return -1;
-  if (s3m_load_patterns(buf, size, &s3m_mod) < 0) return -1;
-  
-  s3m_mod.gvol = read8(buf, 0x30, size) & 0x7f;
-  s3m_mod.speed = read8(buf, 0x31, size);
-  if (s3m_mod.speed < 1) s3m_mod.speed = 6;
-  s3m_mod.bpm = read8(buf, 0x32, size);
-  if (s3m_mod.bpm < 32) s3m_mod.bpm = 125;
-  
-  for (int i = 0; i < 32; i++) {
-    /* MikMod's rule: the ST3.2 pan table applies only when bit 0x20 is set in the
-     * channel byte; otherwise the old S3M default splits channels <8 left, >=8 right. */
-    uint8_t chpan = read8(buf, 64 + i, size);
-    if (chpan == 0xFF) {
-      s3m_mod.panning[i] = 0x80;
-    } else if (chpan & 0x20) {
-      s3m_mod.panning[i] = (chpan & 0x0f) << 4;
-    } else {
-      s3m_mod.panning[i] = (chpan < 8) ? 0x30 : 0xC0;
-    }
-  }
-  
-  s3m_mod.pos_jump = -1;
-  s3m_mod.pat_break = 0;
-  s3m_mod.break_row = 0;
-  s3m_mod.order = 0;
-  s3m_mod.row = 0;
-  s3m_mod.tick = s3m_mod.speed > 0 ? s3m_mod.speed - 1 : 0;
-  s3m_mod.tleft = s3m_mod.spt = 0;
-  
-  s3m_mod.sample_acc = 0;
-  s3m_mod.samples_per_tick = 120000 / s3m_mod.bpm;
-  
-  for (int i = 0; i < 32; i++) {
-    s3m_mod.vox[i].active = 0;
-    s3m_mod.vox[i].smp = -1;
-    s3m_mod.vox[i].vol = 64;
-    s3m_mod.vox[i].pan = 128;
-  }
-  
-  s3m_mod.active = 1;
-  s3m_mod.ended = 0;
-  s3m_mod.paused = 0;
-  s3m_error("");
-  
-  s3m_active = 1;
-  s3m_ended = 0;
-  
-  fm_reset();
-  fm_set_max_mixed(32);
-  
   return 0;
 }
 
@@ -521,231 +407,212 @@ static void s3m_tick_effects(s3m_module_t *m) {
   }
 }
 
-void s3m_fpga_service(void) {
-  if (!s3m_active || s3m_paused) return;
-  
-  int free = audio_free();
-  if (free <= 0) return;
-  int n = free > S3M_OUT_CHUNK ? S3M_OUT_CHUNK : free;
-  
-  int out_count = 0;
-  
-  for (int sample = 0; sample < n; sample++) {
-    s3m_module_t *m = &s3m_mod;
-    
-    // Tick management with accumulator
-    m->sample_acc++;
-    if (m->sample_acc >= m->samples_per_tick) {
-      m->sample_acc = 0;
-      m->tick++;
-      if (m->tick >= m->speed) m->tick = 0;
-      
-      // Process next row
-      if (m->tick == 0 && m->row < 64) {
-        /* A command applies to its own row only; without this the last vibrato
-         * or portamento kept running until another command replaced it. */
-        for (int i = 0; i < m->chn; i++) m->vox[i].eff = 0;
-        uint8_t ord_idx = m->orders[m->order];
-        if (ord_idx < 0xFF && ord_idx < m->npat && m->pat[ord_idx].data) {
-          s3m_pattern_t *pat = &m->pat[ord_idx];
-          
-          // Reset pattern pos for new row
-          uint32_t row_pos = 0;
-          int row_count = 0;
-          uint32_t pos = 0;
-          
-          // Scan to current row
-          while (pos < pat->len && row_count <= m->row) {
-            uint32_t row_start = pos;
-            int channels_in_row = 0;
-            
-            while (pos < pat->len) {
-              uint8_t what = pat->data[pos++];
-              if (what == 0) break;
-              
-              uint8_t ch = what & 0x1f;
-              if (what & 0x20) pos += 2;
-              if (what & 0x40) pos++;
-              if (what & 0x80) pos += 2;
-              
-              channels_in_row++;
-            }
-            
-            if (row_count == m->row) {
-              row_pos = row_start;
-              break;
-            }
-            row_count++;
+/* One sequencer tick: row decode at tick 0, the per-tick effects, then the
+ * row/order advance. Returns 0 when the order list ended (s3m_active is
+ * cleared); the caller drops the rest of its sample block then. */
+static int s3m_seq_tick(void) {
+  s3m_module_t *m = &s3m_mod;
+
+  m->tick++;
+  if (m->tick >= m->speed) m->tick = 0;
+
+  // Process next row
+  if (m->tick == 0 && m->row < 64) {
+    /* A command applies to its own row only; without this the last vibrato
+     * or portamento kept running until another command replaced it. */
+    for (int i = 0; i < m->chn; i++) m->vox[i].eff = 0;
+    uint8_t ord_idx = m->orders[m->order];
+    if (ord_idx < 0xFF && ord_idx < m->npat && m->pat[ord_idx].data) {
+      s3m_pattern_t *pat = &m->pat[ord_idx];
+
+      // Reset pattern pos for new row
+      uint32_t row_pos = 0;
+      int row_count = 0;
+      uint32_t pos = 0;
+
+      // Scan to current row
+      while (pos < pat->len && row_count <= m->row) {
+        uint32_t row_start = pos;
+        int channels_in_row = 0;
+
+        while (pos < pat->len) {
+          uint8_t what = pat->data[pos++];
+          if (what == 0) break;
+
+          uint8_t ch = what & 0x1f;
+          if (what & 0x20) pos += 2;
+          if (what & 0x40) pos++;
+          if (what & 0x80) pos += 2;
+
+          channels_in_row++;
+        }
+
+        if (row_count == m->row) {
+          row_pos = row_start;
+          break;
+        }
+        row_count++;
+      }
+
+      // Decode cells at current row
+      pos = row_pos;
+      while (pos < pat->len) {
+        uint8_t what = pat->data[pos++];
+        if (what == 0) break;
+
+        uint8_t ch = what & 0x1f;
+
+        uint8_t note = 0, instr = 0, vol = 0, eff = 0, par = 0;
+        int has_vol = 0;
+
+        if (what & 0x20) {
+          if (pos < pat->len) note = pat->data[pos++];
+          if (pos < pat->len) instr = pat->data[pos++];
+        }
+        if (what & 0x40) {
+          if (pos < pat->len) vol = pat->data[pos++];
+          has_vol = 1;
+        }
+        if (what & 0x80) {
+          if (pos < pat->len) eff = pat->data[pos++];
+          if (pos < pat->len) par = pat->data[pos++];
+        }
+
+        if (ch < m->chn) {
+          s3m_voice_t *v = &m->vox[ch];
+          if (note && (eff == 7 || eff == 'G') && v->active) {
+            /* tone portamento: slide to the new note instead of retriggering */
+            uint32_t c2 = (v->smp >= 0 && v->smp < 99) ? m->smp[v->smp].c2spd : 8363;
+            v->per_target = s3m_period_for(note, c2);
+            if (par) v->porta_speed = par;
+          } else if (note) {
+            s3m_note_on(m, ch, note, instr, vol);
           }
-          
-          // Decode cells at current row
-          pos = row_pos;
-          while (pos < pat->len) {
-            uint8_t what = pat->data[pos++];
-            if (what == 0) break;
-            
-            uint8_t ch = what & 0x1f;
-            
-            uint8_t note = 0, instr = 0, vol = 0, eff = 0, par = 0;
-            int has_vol = 0;
-            
-            if (what & 0x20) {
-              if (pos < pat->len) note = pat->data[pos++];
-              if (pos < pat->len) instr = pat->data[pos++];
-            }
-            if (what & 0x40) {
-              if (pos < pat->len) vol = pat->data[pos++];
-              has_vol = 1;
-            }
-            if (what & 0x80) {
-              if (pos < pat->len) eff = pat->data[pos++];
-              if (pos < pat->len) par = pat->data[pos++];
-            }
-            
-            if (ch < m->chn) {
-              s3m_voice_t *v = &m->vox[ch];
-              if (note && (eff == 7 || eff == 'G') && v->active) {
-                /* tone portamento: slide to the new note instead of retriggering */
-                uint32_t c2 = (v->smp >= 0 && v->smp < 99) ? m->smp[v->smp].c2spd : 8363;
-                v->per_target = s3m_period_for(note, c2);
-                if (par) v->porta_speed = par;
-              } else if (note) {
-                s3m_note_on(m, ch, note, instr, vol);
-              }
-              if (has_vol && vol <= 64) v->vol = vol;          /* 0 is a real volume */
-              if (note == 254) s3m_note_off(v);                 /* ST3 key off */
-              
-              if (eff) {
-                v->eff = eff;
-                v->par = par;
-                switch (eff) {
-                  case 'A': case 1: if (par) m->speed = par; break;
-                  case 'B': case 2: m->pos_jump = par; break;
-                  case 'C': case 3:            /* old-style S3M: the row is BCD */
-                    m->pat_break = 1;
-                    m->break_row = ((par >> 4) * 10) + (par & 0x0F);
-                    break;
-                  case 'D': case 4: if (par) v->vol_slide = par; break;
-                  case 'E': case 5: case 'F': case 6: if (par) v->tone_slide = par; break;
-                  case 'G': case 7: if (par) v->porta_speed = par; break;
-                  case 'H': case 8: break;
-                  case 'J': case 10: break;
-                  case 'V': m->gvol = par & 0x7f; break;
-                }
-              }
+          if (has_vol && vol <= 64) v->vol = vol;          /* 0 is a real volume */
+          if (note == 254) s3m_note_off(v);                 /* ST3 key off */
+
+          if (eff) {
+            v->eff = eff;
+            v->par = par;
+            switch (eff) {
+              case 'A': case 1: if (par) m->speed = par; break;
+              case 'B': case 2: m->pos_jump = par; break;
+              case 'C': case 3:            /* old-style S3M: the row is BCD */
+                m->pat_break = 1;
+                m->break_row = ((par >> 4) * 10) + (par & 0x0F);
+                break;
+              case 'D': case 4: if (par) v->vol_slide = par; break;
+              case 'E': case 5: case 'F': case 6: if (par) v->tone_slide = par; break;
+              case 'G': case 7: if (par) v->porta_speed = par; break;
+              case 'H': case 8: break;
+              case 'J': case 10: break;
+              case 'V': m->gvol = par & 0x7f; break;
             }
           }
         }
       }
-      
-      s3m_tick_effects(m);
+    }
+  }
 
-      if (m->tick == 0) {
-        if (m->pos_jump >= 0) {            /* Bxx: jump after this row */
-          m->order = m->pos_jump;
-          m->row = 0;
-          m->pos_jump = -1;
-        } else if (m->pat_break) {         /* Cxx: next order, row from the command */
-          m->order++;
-          m->row = m->break_row;
-          m->pat_break = 0;
-        } else {
-          m->row++;
-          if (m->row >= 64) { m->row = 0; m->order++; }
-        }
-        /* notes keep ringing across a pattern boundary (ST3 does not cut them).
-           254 is a "skip this order" marker, not the end; only 255 ends. */
-        while (m->order < 256 && m->orders[m->order] == 254) m->order++;
-        if (m->order >= 256 || m->orders[m->order] >= 255) {
-          m->ended = 1;
-          s3m_active = 0;
-          return;
-        }
+  s3m_tick_effects(m);
+
+  if (m->tick == 0) {
+    if (m->pos_jump >= 0) {            /* Bxx: jump after this row */
+      m->order = m->pos_jump;
+      m->row = 0;
+      m->pos_jump = -1;
+    } else if (m->pat_break) {         /* Cxx: next order, row from the command */
+      m->order++;
+      m->row = m->break_row;
+      m->pat_break = 0;
+    } else {
+      m->row++;
+      if (m->row >= 64) { m->row = 0; m->order++; }
+    }
+    /* notes keep ringing across a pattern boundary (ST3 does not cut them).
+       254 is a "skip this order" marker, not the end; only 255 ends. */
+    while (m->order < 256 && m->orders[m->order] == 254) m->order++;
+    if (m->order >= 256 || m->orders[m->order] >= 255) {
+      m->ended = 1;
+      s3m_active = 0;
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* One 48 kHz frame of the software mixer: advances the sample positions and
+ * returns the un-mastered stereo sample (s3m_volume is applied by the caller).
+ * Shared by the software path and the HW analyzer, so both hear the same
+ * voices. */
+static void s3m_mix_frame(int32_t *out_l, int32_t *out_r) {
+  s3m_module_t *m = &s3m_mod;
+  int32_t mix_l = 0, mix_r = 0;
+
+  for (int ch = 0; ch < m->chn; ch++) {
+    s3m_voice_t *v = &m->vox[ch];
+    if (!v->active || v->smp < 0 || v->smp >= m->nsmp) continue;
+
+    const s3m_sample_t *sm = &m->smp[v->smp];
+    int looping = (sm->flags & 1) && sm->loop_len > 0;
+    uint32_t loop_lo = sm->loop_start;
+    uint32_t stop = looping ? loop_lo + sm->loop_len : sm->len;
+    if (looping && stop > sm->len) stop = sm->len;
+
+    uint32_t pos_int = v->pos >> 16;
+    if (pos_int >= stop) {
+      if (looping) {
+        v->pos = loop_lo << 16;
+        pos_int = loop_lo;
+      } else if (v->end_ramp == 0) {
+        v->end_ramp = 64;               /* fade instead of cutting mid-wave */
+        pos_int = stop ? stop - 1 : 0;
+      } else if (v->end_ramp <= 1) {
+        v->active = 0;
+        continue;
+      } else {
+        pos_int = stop ? stop - 1 : 0;
       }
     }
-    
-    int32_t mix_l = 0, mix_r = 0;
-    for (int ch = 0; ch < m->chn; ch++) {
-      s3m_voice_t *v = &m->vox[ch];
-      if (!v->active || v->smp < 0 || v->smp >= m->nsmp) continue;
-      
-      const s3m_sample_t *sm = &m->smp[v->smp];
-      int looping = (sm->flags & 1) && sm->loop_len > 0;
-      uint32_t loop_lo = sm->loop_start;
-      uint32_t stop = looping ? loop_lo + sm->loop_len : sm->len;
-      if (looping && stop > sm->len) stop = sm->len;
 
-      uint32_t pos_int = v->pos >> 16;
-      if (pos_int >= stop) {
-        if (looping) {
-          v->pos = loop_lo << 16;
-          pos_int = loop_lo;
-        } else if (v->end_ramp == 0) {
-          v->end_ramp = 64;               /* fade instead of cutting mid-wave */
-          pos_int = stop ? stop - 1 : 0;
-        } else if (v->end_ramp <= 1) {
-          v->active = 0;
-          continue;
-        } else {
-          pos_int = stop ? stop - 1 : 0;
-        }
-      }
+    /* Linear interpolation: nearest sampling at 8 bits crackled on high notes. */
+    uint32_t next = pos_int + 1;
+    if (next >= stop) next = looping ? loop_lo : pos_int;
+    int s0 = (int) sm->data[pos_int] - 128;
+    int s1 = (int) sm->data[next] - 128;
+    int fr = (int) ((v->pos >> 8) & 0xFF);
+    int32_t val = (((s0 * (256 - fr)) + (s1 * fr)) >> 8) << 8;
 
-      /* Linear interpolation: nearest sampling at 8 bits crackled on high notes. */
-      uint32_t next = pos_int + 1;
-      if (next >= stop) next = looping ? loop_lo : pos_int;
-      int s0 = (int) sm->data[pos_int] - 128;
-      int s1 = (int) sm->data[next] - 128;
-      int fr = (int) ((v->pos >> 8) & 0xFF);
-      int32_t val = (((s0 * (256 - fr)) + (s1 * fr)) >> 8) << 8;
-      
-      /* The volume used to jump at every tick (50 Hz), which buzzed; slide it per sample. */
-      int vc = v->vol_cur, tgt = v->vol << 8;
-      if (vc < 0) vc = 0;
-      vc += (tgt - vc) >> 4;
-      v->vol_cur = vc;
-      int vol = (((vc >> 8) * m->gvol) >> 6);
-      if (v->end_ramp) { vol = vol * v->end_ramp / 64; v->end_ramp--; }
-      val = (val * vol) >> 8;
-      
-      int pan = v->pan;
-      int32_t l = (val * (256 - pan)) >> 8;
-      int32_t r = (val * pan) >> 8;
-      
-      mix_l += l;
-      mix_r += r;
-      
-      v->pos += v->step;
-    }
-    
-    /* gain calibrated against the openmpt render */
-    mix_l = (mix_l * 292) >> 8;
-    mix_r = (mix_r * 292) >> 8;
-    if (mix_l > 32767) mix_l = 32767; else if (mix_l < -32768) mix_l = -32768;
-    if (mix_r > 32767) mix_r = 32767; else if (mix_r < -32768) mix_r = -32768;
-    s3m_out[2 * out_count] = (int16_t) mix_l;
-    s3m_out[2 * out_count + 1] = (int16_t) mix_r;
-    out_count++;
+    /* The volume used to jump at every tick (50 Hz), which buzzed; slide it per sample. */
+    int vc = v->vol_cur, tgt = v->vol << 8;
+    if (vc < 0) vc = 0;
+    vc += (tgt - vc) >> 4;
+    v->vol_cur = vc;
+    int vol = (((vc >> 8) * m->gvol) >> 6);
+    if (v->end_ramp) { vol = vol * v->end_ramp / 64; v->end_ramp--; }
+    val = (val * vol) >> 8;
+
+    int pan = v->pan;
+    int32_t l = (val * (256 - pan)) >> 8;
+    int32_t r = (val * pan) >> 8;
+
+    mix_l += l;
+    mix_r += r;
+
+    v->pos += v->step;
   }
-  
-  for (int i = 0; i < out_count; i++) {
-    int32_t l = s3m_out[2 * i];
-    int32_t r = s3m_out[2 * i + 1];
-    int32_t v = s3m_volume;
-    
-    l = (l * v) >> 6;
-    r = (r * v) >> 6;
-    
-    int32_t al = l < 0 ? -l : l;
-    int32_t ar = r < 0 ? -r : r;
-    if (al > s3m_peak_l) s3m_peak_l = al;
-    if (ar > s3m_peak_r) s3m_peak_r = ar;
-    s3m_last_l = l;
-    s3m_last_r = r;
-    
-    mixer_write((int16_t)l, (int16_t)r);   /* also feed the spectrum analyzer */
-  }
-  
+
+  /* gain calibrated against the openmpt render */
+  mix_l = (mix_l * 292) >> 8;
+  mix_r = (mix_r * 292) >> 8;
+  if (mix_l > 32767) mix_l = 32767; else if (mix_l < -32768) mix_l = -32768;
+  if (mix_r > 32767) mix_r = 32767; else if (mix_r < -32768) mix_r = -32768;
+  *out_l = mix_l;
+  *out_r = mix_r;
+}
+
+/* The channel VU bars: the current voice volume, published after every block. */
+static void s3m_publish_vu(void) {
   memset(s3m_vu, 0, sizeof(s3m_vu));
   for (int ch = 0; ch < s3m_mod.chn; ch++) {
     if (s3m_mod.vox[ch].active && ch < FMT_CHANNELS) {
@@ -754,6 +621,802 @@ void s3m_fpga_service(void) {
       if (val > s3m_vu[ch]) s3m_vu[ch] = (uint8_t)val;
     }
   }
+}
+
+#if IT_HW_MIX
+/* ------------------------------------------------------------------ hardware mixer (IT_HW_MIX)
+ *
+ * `make -C src/sw HW_MIX=1` (and a bitstream built with HW_MIXER=1) makes the
+ * FPGA mix the S3M voices; the CPU only runs the sequencer. One voice per
+ * channel, slot = channel (32 channels max). Every tracker tick:
+ *   - advance the software positions by the frames the engine really accepted
+ *     (MIX_FRAMES 0xFC; the FPGA advances its own 16.16 pos every frame),
+ *   - run one sequencer tick (row decode, effects, volume),
+ *   - build the 8 state words of every slot and commit only the changed ones,
+ *   - schedule the next tick from R_US and the BPM (fractional, no drift).
+ *
+ * State word mapping (the same as it_fpga.c and xm_fpga.c):
+ *   W0 pos 16.16 | W1 step 16.16 | W2 {gain_r,gain_l} Q7.8 |
+ *   W3 {loop_end,loop_start} | W4 {len[15:0],active,loop} |
+ *   W5 {ramp[5:0],delta_r[12:0],delta_l[12:0]} |
+ *   W6 {target_l,target_r} Q7.8 | W7 base[23:0] in 16-bit words.
+ *
+ * Gains: the software path is
+ *   val = ((s8 << 8) * (vol*gvol/64)) >> 8; l = (val*(256-pan))>>8;
+ *   l = (l*292)>>8; l = (l*volume)>>6,
+ * i.e. out = s8 * vol*gvol*lane*292*volume / 2^28, lane = 256-pan or pan.
+ * The RTL computes out = (s16 * (W2>>7)) >> 8 = s8 * g16 / 256 for the
+ * expanded s16 = s8 << 8, so g16 = vol*gvol*lane*292*volume / 2^20 and the
+ * stored Q7.8 word is g16 >> 1 = ... / 2^21.
+ *
+ * S3M samples are unsigned 8-bit; the arena copies (u8 - 128) << 8, exactly
+ * the value the software mixer reads. A module falls back to the old software
+ * path as a whole unless every sample is mono 8-bit with a forward loop (or a
+ * one-shot) and its arena fits in the SDRAM window. Samples longer than 65535
+ * frames are decimated by a power of two (box filter) and the voice step is
+ * divided by the same factor, so the pitch and the tempo stay the same.
+ *
+ * Reason codes (s3m_hw_reason): 1 16-bit, 2 stereo, 3 a loop that would
+ * collapse, 4 address, 5 boundary, 6 no arena, 7 channels, 8 no mixer window.
+ */
+#define S3M_HW_VOICES 32
+#define S3M_HW_RAMP   63           /* ramp_len of word 5 is 6 bits */
+#define S3M_HW_POLL   1024
+#define S3M_MIXBUF    128
+
+static uint8_t  s3m_hw_reason;      /* why the song does not use the mixer */
+static int      s3m_hw_ready;
+static uint32_t s3m_hw_shadow[S3M_HW_VOICES][8];
+static uint8_t  s3m_hw_have[S3M_HW_VOICES];
+static uint8_t  s3m_hw_act[S3M_HW_VOICES];
+static uint8_t  s3m_hw_seek[S3M_HW_VOICES];
+static uint16_t s3m_hw_gl[S3M_HW_VOICES], s3m_hw_gr[S3M_HW_VOICES];  /* Q7.8 */
+static uint32_t s3m_hw_next_us;
+static uint32_t s3m_hw_frac16;      /* Q16 remainder of a tick length */
+static uint32_t s3m_hw_frames;      /* nominal frames of the tick being played */
+static uint32_t s3m_hw_frames_seen; /* MIX_FRAMES value already applied to pos */
+static uint64_t s3m_hw_frac_us;
+static int      s3m_hw_tick_open;
+static int      s3m_hw_paused;      /* s3m_hw_pause() really muted the mixer */
+static int      s3m_hw_lost_done;   /* commit_lost already retried (sticky bit) */
+static uint16_t s3m_hw_commits;
+
+/* Let the engine finish the frame it is in (same rule as it_fpga.c). */
+static int s3m_hw_wait_idle(void)
+{
+  for (int i = 0; i < 2000000; i++)
+    if (!(MIX_STATUS & 1u)) return 1;
+  return 0;
+}
+
+/* The RTL wipes word 4 of all 32 voices on the reset/disable scan. The scan
+ * advances only in idle windows, so bound it by time (~5 ms), not by a fixed
+ * poll count. */
+static void s3m_hw_wait_clear(void)
+{
+  uint32_t t0 = R_US;
+  while ((MIX_STATUS & 0x80u) && (uint32_t)(R_US - t0) < 5000u) { }
+}
+
+static void s3m_hw_commit_word(int voice, int word, uint32_t val)
+{
+  int guard = S3M_HW_POLL;
+  MIX_IDX = (uint32_t)(voice * 8 + word);
+  MIX_DATA = val;
+  MIX_COMMIT = 1;
+  while ((MIX_COMMIT & 1u) && --guard) { }
+  if (guard) {
+    s3m_hw_shadow[voice][word] = val;
+    s3m_hw_have[voice] |= (uint8_t)(1u << word);
+    s3m_hw_commits++;
+  } else {
+    s3m_hw_have[voice] = 0;         /* the mixer did not take it: resend */
+  }
+}
+
+/* the sample address of a voice in SDRAM, in 16-bit samples (word 7, 24 bits) */
+static uint32_t s3m_hw_base(const s3m_sample_t *sm)
+{
+  uintptr_t a = (uintptr_t)sm->hw_data;
+  if (!a || a < SDRAM_BASE || a >= SDRAM_BASE + SDRAM_FILE_MAX) return 0;
+  return (uint32_t)((a - SDRAM_BASE) >> 1) & 0xFFFFFFu;
+}
+
+static int s3m_hw_clamp13(int v)
+{
+  if (v > 4095) return 4095;
+  if (v < -4096) return -4096;
+  return v;
+}
+
+/* Q7.8 target gain of one lane, exactly the software formula scaled into the
+ * RTL MAC (see the block comment): stored = vol*gvol*lane*292*volume / 2^21. */
+static int s3m_hw_gain(int vol, int lane)
+{
+  uint64_t g;
+  uint32_t gvol = s3m_mod.gvol ? (uint32_t)s3m_mod.gvol : 64u;
+  uint32_t og = s3m_volume < 0 ? 0u : (uint32_t)s3m_volume;
+  if (vol < 0) vol = 0; else if (vol > 64) vol = 64;
+  if (lane < 0) lane = 0; else if (lane > 256) lane = 256;
+  g = (uint64_t)(uint32_t)vol * gvol * (uint32_t)lane * 292u * og;
+  g >>= 21;
+  if (g > 0xFFFFu) g = 0xFFFFu;
+  return (int)g;
+}
+
+/* desired 8 state words of one channel, exactly in the mixer's format */
+static void s3m_hw_build(int i, uint32_t *w)
+{
+  s3m_module_t *m = &s3m_mod;
+  s3m_voice_t *v = &m->vox[i];
+  const s3m_sample_t *sm = (v->smp >= 0 && v->smp < m->nsmp) ? &m->smp[v->smp] : 0;
+  int active = (i < m->chn) && v->active && sm && sm->hw_data && sm->len;
+  int k = 0, loop = 0, ramp, rl = 0;
+  uint32_t len = 0, ls = 0, le = 0, step = 0;
+  int32_t tl, tr, cur_l, cur_r, dl = 0, dr = 0;
+
+  if (sm) {
+    k = sm->hw_shift;
+    /* the arena holds ceil(len / 2^k) frames: the last one must stay playable */
+    len = (sm->len + (k ? ((1u << k) - 1u) : 0u)) >> k;
+    /* the arena copy has 1/2^k frames for the same duration: advance 1/2^k
+       decimated frames per output frame to keep the pitch and the tempo */
+    step = (v->step + (k ? (1u << (k - 1)) : 0u)) >> k;
+    ls = sm->loop_start >> k;
+    if ((sm->flags & 1) && sm->loop_len)
+      /* the loop period is rounded in decimated frames, not shifted twice */
+      le = ls + ((sm->loop_len + (k ? (1u << (k - 1)) : 0u)) >> k);
+    else
+      le = len;
+  }
+  if (len > 0xFFFFu) len = 0xFFFFu;
+  if (ls > len) ls = len;
+  if (le > len) le = len;
+  loop = sm && (sm->flags & 1) && sm->loop_len && le > ls;
+
+  tl = s3m_hw_gain(v->vol, 256 - v->pan);
+  tr = s3m_hw_gain(v->vol, v->pan);
+
+  /* the current gain is the previous target: a 63-frame ramp completes inside
+     one tick, so the mixer has already snapped to word 6 */
+  cur_l = s3m_hw_act[i] ? (int32_t)s3m_hw_gl[i] : 0;
+  cur_r = s3m_hw_act[i] ? (int32_t)s3m_hw_gr[i] : 0;
+
+  ramp = S3M_HW_RAMP;
+  if (s3m_hw_frames && ramp > (int)s3m_hw_frames) ramp = (int)s3m_hw_frames;
+  if (ramp < 1) ramp = 1;
+  if (tl != cur_l || tr != cur_r) {
+    dl = s3m_hw_clamp13((tl - cur_l) / ramp);
+    dr = s3m_hw_clamp13((tr - cur_r) / ramp);
+    rl = ramp;
+  }
+  s3m_hw_gl[i] = (uint16_t)tl;
+  s3m_hw_gr[i] = (uint16_t)tr;
+
+  /* the FPGA owns the running position: send W0 only when the sequencer
+     really moved it (a note or a position effect) */
+  w[0] = s3m_hw_seek[i] ? (v->pos >> k) : s3m_hw_shadow[i][0];
+  w[1] = step;
+  w[2] = ((uint32_t)(cur_r & 0xFFFF) << 16) | (uint32_t)(cur_l & 0xFFFF);
+  w[3] = (le << 16) | ls;
+  w[4] = (len << 16) | (active ? 1u : 0u) | (loop ? 4u : 0u);
+  w[5] = ((uint32_t)(rl & 0x3F) << 26) |
+         ((uint32_t)(dr & 0x1FFF) << 13) | (uint32_t)(dl & 0x1FFF);
+  w[6] = ((uint32_t)(tl & 0xFFFF) << 16) | (uint32_t)(tr & 0xFFFF);
+  w[7] = sm ? s3m_hw_base(sm) : 0;
+}
+
+/* commit only the changed words; a new voice is written inactive-last, a dying
+   voice is muted first, so no frame mixes two half-updated voices */
+static void s3m_hw_commit_voice(int i, const uint32_t *w)
+{
+  int now = (w[4] & 1u) != 0;
+  int have4 = (s3m_hw_have[i] >> 4) & 1;
+  int need4 = !have4 || s3m_hw_shadow[i][4] != w[4];
+  int k;
+
+  if (!now) {
+    if (need4) s3m_hw_commit_word(i, 4, w[4]);
+    return;
+  }
+  for (k = 0; k < 8; k++) {
+    if (k == 4) continue;
+    if (!(s3m_hw_have[i] & (1u << k)) || s3m_hw_shadow[i][k] != w[k])
+      s3m_hw_commit_word(i, k, w[k]);
+  }
+  if (need4) s3m_hw_commit_word(i, 4, w[4]);
+}
+
+static void s3m_hw_commit(void)
+{
+  uint32_t w[8];
+  int total = 0, retry = 0, pass;
+  for (pass = 0; pass < 2; pass++) {
+    s3m_hw_commits = 0;
+    for (int i = 0; i < S3M_HW_VOICES; i++) {
+      s3m_hw_build(i, w);
+      s3m_hw_commit_voice(i, w);
+      s3m_hw_act[i] = (uint8_t)(w[4] & 1u);
+    }
+    total += s3m_hw_commits;
+    /* A commit word can be lost while the previous one is pending. Retry once
+       with an empty shadow. Do NOT write MIX_ENGINE=1 here: it also clears
+       frames/dropped/timeouts, which the position sync needs. */
+    if (!(MIX_STATUS & 8u)) break;
+    if (retry || s3m_hw_lost_done) break;
+    retry = 1;
+    s3m_hw_lost_done = 1;
+    for (int i = 0; i < S3M_HW_VOICES; i++) s3m_hw_have[i] = 0;
+  }
+  s3m_hw_commits = (uint16_t)(total > 0xFFFF ? 0xFFFF : total);
+}
+
+/* advance the software position by the frames the FPGA just played */
+static void s3m_hw_advance(int frames)
+{
+  s3m_module_t *m = &s3m_mod;
+  for (int c = 0; c < m->chn && c < S3M_HW_VOICES; c++) {
+    s3m_voice_t *v = &m->vox[c];
+    const s3m_sample_t *sm;
+    uint64_t p;
+    uint32_t idx, end, llen_w = 0, loop_w = 0;
+    int k;
+
+    if (v->smp < 0 || v->smp >= m->nsmp) continue;
+    sm = &m->smp[v->smp];
+    if (!v->active || !sm->hw_data || !sm->len) continue;
+
+    p = (uint64_t)v->pos + (uint64_t)v->step * (uint32_t)frames;
+    idx = (uint32_t)(p >> 16);
+    k = sm->hw_shift;
+    end = sm->len;
+    if ((sm->flags & 1) && sm->loop_len) {
+      /* the RTL wraps at the decimated loop start/end; mirror that */
+      uint32_t half = k ? (1u << (k - 1)) : 0u;
+      uint32_t ls = sm->loop_start >> k;
+      uint32_t ll = (sm->loop_len + half) >> k;
+      uint32_t le = ls + ll;
+      end = le << k;
+      if (end > sm->len) end = sm->len;
+      llen_w = ll << k;
+      loop_w = ls << k;
+    }
+    if (idx >= end) {
+      if (!llen_w) {
+        v->active = 0;                 /* the FPGA reports done itself */
+      } else {
+        uint32_t over = idx - end;
+        if (over >= llen_w) over %= llen_w;
+        p = ((uint64_t)(loop_w + over) << 16) | (p & 0xFFFFu);
+        v->pos = (uint32_t)p;
+      }
+    } else {
+      v->pos = (uint32_t)p;
+    }
+  }
+}
+
+/* one tick length in Q16 frames at 48 kHz: 120000 / BPM */
+static uint32_t s3m_hw_tick_q(void)
+{
+  uint32_t bpm = s3m_mod.bpm ? (uint32_t)s3m_mod.bpm : 125u;
+  return (uint32_t)(((uint64_t)120000u << 16) / bpm);
+}
+
+/* close the previous tick, run the sequencer, commit, schedule the next one */
+static void s3m_hw_tick(void)
+{
+  uint32_t ppos[S3M_HW_VOICES];
+  s3m_module_t *m = &s3m_mod;
+  int i, frames;
+
+  if (s3m_hw_tick_open) {
+    /* Advance by the frames the engine really accepted (0xFC), not by wall
+       clock: a FIFO stall, a disabled mixer or a held frame then keeps the
+       software positions in step with the FPGA ones. During a UI stall do not
+       jump: at most one nominal tick of frames per processed tick. */
+    uint32_t delta = MIX_FRAMES - s3m_hw_frames_seen;
+    uint32_t cap = s3m_hw_frames + 2u;
+    if (delta > cap) delta = cap;
+    s3m_hw_frames_seen += delta;
+    s3m_hw_advance((int)delta);
+  }
+
+  for (i = 0; i < S3M_HW_VOICES; i++) ppos[i] = m->vox[i].pos;
+  s3m_seq_tick();
+
+  for (i = 0; i < S3M_HW_VOICES; i++) {
+    s3m_voice_t *v = &m->vox[i];
+    const s3m_sample_t *sm = (v->smp >= 0 && v->smp < m->nsmp) ? &m->smp[v->smp] : 0;
+    int act = (i < m->chn) && v->active && sm && sm->hw_data && sm->len;
+    s3m_hw_seek[i] = (v->pos != ppos[i]) || (act && !s3m_hw_act[i]);
+    if (s3m_hw_seek[i]) s3m_hw_have[i] = 0;   /* a seek resends every word */
+  }
+
+  s3m_hw_frac16 += s3m_hw_tick_q();
+  frames = (int)(s3m_hw_frac16 >> 16);
+  s3m_hw_frac16 &= 0xFFFFu;
+  if (frames < 1) frames = 1;
+  s3m_hw_frames = (uint32_t)frames;
+  s3m_hw_tick_open = 1;
+
+  if (s3m_active) s3m_hw_commit();
+
+  s3m_hw_frac_us += (uint64_t)frames * 1000000u;
+  s3m_hw_next_us += (uint32_t)(s3m_hw_frac_us / 48000u);
+  s3m_hw_frac_us %= 48000u;
+}
+
+static void s3m_hw_service(void)
+{
+  uint32_t now = R_US;
+  int guard = 0;
+
+  if (R_IRQ_STAT & 1u) R_IRQ_STAT = 1;   /* the 0xB4 tick hint, polled */
+  /* At most two sequencer ticks per service call: after a UI stall do not run
+     a burst that would apply many ticks' effects at one instant. */
+  while ((int32_t)(now - s3m_hw_next_us) >= 0 && guard++ < 2) {
+    s3m_hw_tick();
+    if (!s3m_active) break;
+  }
+}
+
+/* probe: does this bitstream have the mixer window? */
+static int s3m_hw_probe(void)
+{
+  int ok;
+  s3m_hw_wait_clear();
+  MIX_CTRL = 1;
+  ok = (MIX_CTRL & 1u) != 0;
+  MIX_CTRL = 0;
+  s3m_hw_wait_clear();
+  return ok;
+}
+
+/* reset, wipe the voice table from the driver side, enable, arm the tick IRQ */
+static void s3m_hw_setup(void)
+{
+  int v, cleared;
+  MIX_CTRL = 2;
+  {
+    uint32_t t0 = R_US;
+    while ((uint32_t)(R_US - t0) < 1000u) { }
+  }
+  MIX_CTRL = 0;
+  s3m_hw_wait_clear();
+  cleared = !(MIX_STATUS & 0x80u);
+  MIX_ENGINE = 1;                        /* clear frames/dropped/sticky bits */
+  {
+    uint32_t t0 = R_CYCLES;
+    while ((uint32_t)(R_CYCLES - t0) < 8u) { }   /* let eng_clr reach the core */
+  }
+  s3m_hw_frames_seen = MIX_FRAMES;
+  s3m_hw_paused = 0;
+  s3m_hw_lost_done = 0;
+  for (v = 0; v < S3M_HW_VOICES; v++) {
+    /* If the reset scan finished, W4=0 is already in every voice: mark it as
+       known, so the first commit does not send 32 redundant W4 words. */
+    s3m_hw_have[v] = (uint8_t)(cleared ? (1u << 4) : 0u);
+    s3m_hw_act[v] = 0;
+    s3m_hw_seek[v] = 0;
+    s3m_hw_gl[v] = s3m_hw_gr[v] = 0;
+    for (int k = 0; k < 8; k++) s3m_hw_shadow[v][k] = 0;
+  }
+  s3m_hw_ready = 1;
+  MIX_CTRL = 1;
+  R_IRQ_STAT = 1;
+  R_IRQ_CTRL = (960u << 8) | 1u;         /* 48 kHz / 960 = the 50 Hz hint */
+}
+
+static void s3m_hw_stop(void)
+{
+  if (!s3m_hw_ready) return;
+  s3m_hw_ready = 0;
+  s3m_hw_paused = 0;
+  s3m_hw_frames_seen = 0;
+  MIX_CTRL = 0;
+  R_IRQ_CTRL = 0;
+  R_IRQ_STAT = 1;
+}
+
+static void s3m_hw_pause(int on)
+{
+  if (!s3m_hw || !s3m_hw_ready) return;
+  if (on) {
+    if (s3m_hw_paused) return;
+    s3m_hw_paused = 1;
+    MIX_CTRL = 1;
+    s3m_hw_wait_idle();
+    MIX_CTRL = 0;
+    s3m_hw_frames_seen = MIX_FRAMES;
+  } else {
+    if (!s3m_hw_paused) return;
+    s3m_hw_paused = 0;
+    /* soft reset before resume: guarantees the word-4 scan finished even if
+       the disable-time scan was still running */
+    MIX_CTRL = 2;
+    {
+      uint32_t t0 = R_US;
+      while ((uint32_t)(R_US - t0) < 1000u) { }
+    }
+    MIX_CTRL = 0;
+    s3m_hw_wait_clear();
+    {
+      int cleared = !(MIX_STATUS & 0x80u);
+      s3m_hw_frames_seen = 0;             /* the soft reset cleared frames */
+      s3m_hw_lost_done = 0;
+      for (int v = 0; v < S3M_HW_VOICES; v++) {
+        s3m_hw_have[v] = (uint8_t)(cleared ? (1u << 4) : 0u);
+        s3m_hw_act[v] = 0;
+        s3m_hw_seek[v] = 1;               /* resume where the mixer stopped */
+        s3m_hw_gl[v] = s3m_hw_gr[v] = 0;
+        for (int k = 0; k < 8; k++) s3m_hw_shadow[v][k] = 0;
+      }
+    }
+    s3m_hw_tick_open = 0;
+    s3m_hw_frac16 = 0;
+    s3m_hw_frac_us = 0;
+    s3m_hw_next_us = R_US;
+    MIX_CTRL = 1;
+    s3m_hw_commit();
+    s3m_hw_frames_seen = MIX_FRAMES;      /* discard pre-commit silence */
+  }
+}
+
+/* The whole S3M file lives in the SDRAM and so do its samples. All-or-nothing:
+ * on a single incompatible sample the module keeps the software path and the
+ * reason is left in s3m_hw_reason. Expanded copies (and decimated ones) go into
+ * the free window after the sample data. */
+static int s3m_hw_compat_expand(void)
+{
+  s3m_module_t *m = &s3m_mod;
+  uint32_t need = 0, top, cur;
+  int s, j;
+
+  s3m_hw_reason = 0;
+  if (!s3m_file || s3m_file != (const uint8_t *)SDRAM_BASE || !s3m_file_size) {
+    s3m_hw_reason = 4;
+    return 0;
+  }
+  if (m->chn > S3M_HW_VOICES) { s3m_hw_reason = 7; return 0; }
+
+  /* the arena starts after the file and after every sample copy the loader
+     made; find the top of the sample data first */
+  top = (s3m_file_size + 15u) & ~15u;
+  for (s = 0; s < m->nsmp && s < 99; s++) {
+    s3m_sample_t *sm = &m->smp[s];
+    uintptr_t a;
+    uint32_t nlen, end;
+    int k = 0;
+    if (!sm->data || !sm->len) continue;
+    if (sm->flags & 2) { s3m_hw_reason = 2; return 0; }   /* stereo */
+    if (sm->flags & 4) { s3m_hw_reason = 1; return 0; }   /* 16-bit */
+    /* the state words hold a 16-bit length: decimate only the long samples by
+       a power of two and scale the voice step, so the pitch stays the same */
+    while ((sm->len >> k) > 0xFFFFu) k++;
+    nlen = (sm->len + ((1u << k) - 1u)) >> k;
+    if ((sm->flags & 1) && sm->loop_len) {
+      uint32_t ll = (sm->loop_len + (k ? (1u << (k - 1)) : 0u)) >> k;
+      uint32_t ls = sm->loop_start >> k;
+      if (ll < 2) { s3m_hw_reason = 3; return 0; }   /* the loop would collapse */
+      if (ls + ll > nlen) { s3m_hw_reason = 3; return 0; }
+    }
+    a = (uintptr_t)sm->data;
+    if (a < SDRAM_BASE || a + sm->len > SDRAM_BASE + SDRAM_FILE_MAX) {
+      s3m_hw_reason = 4;
+      return 0;
+    }
+    end = (uint32_t)(a - SDRAM_BASE) + sm->len;
+    if (end > top) top = end;
+    sm->hw_shift = (uint8_t)k;
+    need += (nlen * 2u + 7u) & ~7u;
+  }
+
+  top = (top + 7u) & ~7u;
+  if (need > SDRAM_FILE_MAX - top) { s3m_hw_reason = 6; return 0; }
+  /* the 24-bit sample address space cannot represent base+len at the very top
+     (it would wrap to 0, i.e. "no limit"): keep one word of headroom */
+  if (need && top + need >= SDRAM_FILE_MAX) { s3m_hw_reason = 5; return 0; }
+
+  cur = top;
+  for (s = 0; s < m->nsmp && s < 99; s++) {
+    s3m_sample_t *sm = &m->smp[s];
+    int16_t *dst;
+    uint32_t nlen;
+    int k;
+    if (!sm->data || !sm->len) continue;
+    k = sm->hw_shift;
+    nlen = (sm->len + ((1u << k) - 1u)) >> k;
+    if (!nlen) nlen = 1;
+    cur = (cur + 7u) & ~7u;
+    dst = (int16_t *)(uintptr_t)cur;
+    if (!k) {
+      for (j = 0; j < (int)sm->len; j++)
+        dst[j] = (int16_t)(((int)sm->data[j] - 128) << 8);
+    } else {
+      /* box average of 1 << k source frames: cheap anti-aliasing, and the
+         step is scaled by the same factor */
+      uint32_t w = 1u << k;
+      for (j = 0; j < (int)nlen; j++) {
+        uint32_t base = (uint32_t)j * w, t;
+        int sum = 0;
+        for (t = 0; t < w; t++) {
+          uint32_t idx = base + t;
+          sum += (int)sm->data[idx < sm->len ? idx : sm->len - 1u] - 128;
+        }
+        {
+          int half = (int)w / 2;
+          int avg = (sum >= 0) ? (sum + half) / (int)w : (sum - half) / (int)w;
+          dst[j] = (int16_t)(avg << 8);
+        }
+      }
+    }
+    sm->hw_data = dst;
+    cur += nlen * 2u;
+  }
+  return 1;
+}
+
+/* No mixer tap exists: once per 33 ms render a real 512-sample block from the
+ * current voice states with the software mixer, saved/restored so the
+ * sequencer positions stay untouched, and feed it to the analyzer. The output
+ * L/R level is not estimated here: player.c takes it from the DAC tap
+ * (info_output_level). */
+static void s3m_hw_analysis(void)
+{
+  static uint32_t next_us;
+  struct saved { uint32_t pos; int active, vol_cur, end_ramp; } save[S3M_HW_VOICES];
+  uint32_t now = R_US;
+  int c, i;
+
+  if ((int32_t)(now - next_us) < 0) return;
+  next_us = now + 33000u;                      /* 30 Hz, same as the panel */
+  if (!s3m_active) return;
+
+  for (c = 0; c < S3M_HW_VOICES; c++) {
+    save[c].pos = s3m_mod.vox[c].pos;
+    save[c].active = s3m_mod.vox[c].active;
+    save[c].vol_cur = s3m_mod.vox[c].vol_cur;
+    save[c].end_ramp = s3m_mod.vox[c].end_ramp;
+  }
+  for (i = 0; i < S3M_OUT_MAX; i++) {
+    int32_t l, r;
+    s3m_mix_frame(&l, &r);
+    l = (l * s3m_volume) >> 6;
+    r = (r * s3m_volume) >> 6;
+    if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
+    if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
+    analysis_push((int16_t)l, (int16_t)r);
+  }
+  for (c = 0; c < S3M_HW_VOICES; c++) {
+    s3m_mod.vox[c].pos = save[c].pos;
+    s3m_mod.vox[c].active = save[c].active;
+    s3m_mod.vox[c].vol_cur = save[c].vol_cur;
+    s3m_mod.vox[c].end_ramp = save[c].end_ramp;
+  }
+}
+#endif /* IT_HW_MIX */
+
+int s3m_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress) {
+  s3m_release();
+  if (!src || !size) { s3m_error("empty S3M"); return -1; }
+  if (size > SDRAM_FILE_MAX) { s3m_error("S3M over 32 MB"); return -1; }
+  
+  uint8_t *buf;
+  if (src->f) {
+    uint32_t t0 = R_US;
+    while (!(R_SDRAM & 1)) {
+      if ((uint32_t)(R_US - t0) > 200000u) { s3m_error("SDRAM not ready"); return -1; }
+    }
+    buf = (uint8_t *) SDRAM_BASE;
+    uint32_t off = 0;
+    while (off < size) {
+      uint32_t n = size - off;
+      if (n > 4096) n = 4096;
+      UINT got = 0;
+      if (src_read((play_src_t *) src, off, buf + off, n, &got) != 0 || got == 0) {
+        s3m_error("read error"); return -1;
+      }
+      off += got;
+      if (progress && ((off >> 15) != ((off - got) >> 15) || off == size)) progress(off, size);
+    }
+  } else {
+    buf = (uint8_t *) src->mem;
+  }
+  s3m_file = buf;
+  s3m_file_size = size;
+  
+  if (size < 0x60) { s3m_error("S3M too small"); return -1; }
+  if (memcmp(buf + 0x2c, "SCRM", 4)) { s3m_error("S3M invalid header"); return -1; }
+  
+  memcpy(s3m_mod.title, buf, 28);
+  s3m_mod.title[28] = 0;
+  
+  uint16_t ordnum = read16le(buf, 0x20, size);
+  uint16_t insnum = read16le(buf, 0x22, size);
+  uint16_t patnum = read16le(buf, 0x24, size);
+  
+  if (ordnum > 256 || insnum > 99 || patnum > 99) {
+    s3m_error("S3M limits exceeded");
+    return -1;
+  }
+  
+  s3m_mod.nins = insnum;
+  s3m_mod.npat = patnum;
+  s3m_mod.nsmp = insnum;
+  
+  for (int i = 0; i < ordnum; i++) s3m_mod.orders[i] = read8(buf, 0x60 + i, size);
+  
+  uint32_t ioff = 0x60 + ordnum;
+  for (int i = 0; i < insnum; i++) {
+    s3m_mod.ins_off[i] = read16le(buf, ioff + i*2, size);
+  }
+  
+  uint32_t poff = ioff + insnum * 2;
+  for (int i = 0; i < patnum; i++) {
+    s3m_mod.pat_off[i] = read16le(buf, poff + i*2, size);
+  }
+  
+  s3m_mod.chn = 0;
+  
+  /* The samples must not live in a small static buffer: a normal module has
+     more than 32 KB of them. When the file itself is in the SDRAM (always on
+     the device), the samples go into the free window right after it. */
+  uint8_t *pcm_base;
+  uint32_t pcm_size;
+  {
+    uint32_t used = (size + 15u) & ~15u;
+    if (buf == (const uint8_t *) SDRAM_BASE && SDRAM_FILE_MAX > used) {
+      pcm_base = (uint8_t *) SDRAM_BASE + used;
+      pcm_size = SDRAM_FILE_MAX - used;
+    } else {
+      pcm_base = s3m_meta;
+      pcm_size = sizeof(s3m_meta);
+    }
+  }
+  
+  if (s3m_load_samples(buf, size, &s3m_mod, pcm_base, pcm_size) < 0) return -1;
+  if (s3m_load_patterns(buf, size, &s3m_mod) < 0) return -1;
+  
+  s3m_mod.gvol = read8(buf, 0x30, size) & 0x7f;
+  s3m_mod.speed = read8(buf, 0x31, size);
+  if (s3m_mod.speed < 1) s3m_mod.speed = 6;
+  s3m_mod.bpm = read8(buf, 0x32, size);
+  if (s3m_mod.bpm < 32) s3m_mod.bpm = 125;
+  
+  for (int i = 0; i < 32; i++) {
+    /* MikMod's rule: the ST3.2 pan table applies only when bit 0x20 is set in the
+     * channel byte; otherwise the old S3M default splits channels <8 left, >=8 right. */
+    uint8_t chpan = read8(buf, 64 + i, size);
+    if (chpan == 0xFF) {
+      s3m_mod.panning[i] = 0x80;
+    } else if (chpan & 0x20) {
+      s3m_mod.panning[i] = (chpan & 0x0f) << 4;
+    } else {
+      s3m_mod.panning[i] = (chpan < 8) ? 0x30 : 0xC0;
+    }
+  }
+  
+  s3m_mod.pos_jump = -1;
+  s3m_mod.pat_break = 0;
+  s3m_mod.break_row = 0;
+  s3m_mod.order = 0;
+  s3m_mod.row = 0;
+  s3m_mod.tick = s3m_mod.speed > 0 ? s3m_mod.speed - 1 : 0;
+  s3m_mod.tleft = s3m_mod.spt = 0;
+  
+  s3m_mod.sample_acc = 0;
+  s3m_mod.samples_per_tick = 120000 / s3m_mod.bpm;
+
+#if IT_HW_MIX
+  /* Decide before the first tick: expanded sample copies must exist before
+     any voice state word is built. */
+  s3m_hw = 0;
+  if (s3m_hw_compat_expand()) {
+    if (s3m_hw_probe()) s3m_hw = 1;
+    else s3m_hw_reason = 8;
+  }
+#endif
+  
+  for (int i = 0; i < 32; i++) {
+    s3m_mod.vox[i].active = 0;
+    s3m_mod.vox[i].smp = -1;
+    s3m_mod.vox[i].vol = 64;
+    s3m_mod.vox[i].pan = 128;
+  }
+  
+  s3m_mod.active = 1;
+  s3m_mod.ended = 0;
+  s3m_mod.paused = 0;
+  s3m_error("");
+  
+  s3m_active = 1;
+  s3m_ended = 0;
+  
+#if IT_HW_MIX
+  if (s3m_hw) {
+    uint32_t q = s3m_hw_tick_q();
+    s3m_hw_setup();
+    s3m_hw_next_us = R_US;
+    s3m_hw_frac_us = 0;
+    s3m_hw_frac16 = q & 0xFFFFu;
+    s3m_hw_frames = q >> 16;
+    if (!s3m_hw_frames) s3m_hw_frames = 1;
+    s3m_hw_tick_open = 1;
+    for (int i = 0; i < S3M_HW_VOICES; i++) s3m_hw_seek[i] = 1;
+    s3m_hw_commit();               /* the initial (silent) voice state */
+    s3m_hw_frames_seen = MIX_FRAMES;  /* frames before the commit were silence */
+    /* row 0 is decoded by the first sequencer tick, one tick period away,
+       exactly as in the software path (which starts with tick = speed - 1) */
+    s3m_hw_frac_us = (uint64_t)s3m_hw_frames * 1000000u;
+    s3m_hw_next_us = R_US + (uint32_t)(s3m_hw_frac_us / 48000u);
+    s3m_hw_frac_us %= 48000u;
+  } else {
+    fm_reset();
+    fm_set_max_mixed(32);
+  }
+#else
+  fm_reset();
+  fm_set_max_mixed(32);
+#endif
+  
+  return 0;
+}
+
+void s3m_fpga_service(void) {
+#if IT_HW_MIX
+  if (s3m_hw) {
+    /* the FPGA mixes: only the sequencer tick and the MMIO commit run here */
+    if (!s3m_paused) s3m_hw_service();
+    if (!s3m_active) s3m_hw_stop();
+    s3m_publish_vu();
+    return;
+  }
+#endif
+  if (!s3m_active || s3m_paused) return;
+
+  int free = audio_free();
+  if (free <= 0) return;
+  int n = free > S3M_OUT_CHUNK ? S3M_OUT_CHUNK : free;
+
+  int out_count = 0;
+
+  for (int sample = 0; sample < n; sample++) {
+    s3m_module_t *m = &s3m_mod;
+
+    // Tick management with accumulator
+    m->sample_acc++;
+    if (m->sample_acc >= m->samples_per_tick) {
+      m->sample_acc = 0;
+      if (!s3m_seq_tick()) return;
+    }
+
+    int32_t mix_l, mix_r;
+    s3m_mix_frame(&mix_l, &mix_r);
+    s3m_out[2 * out_count] = (int16_t) mix_l;
+    s3m_out[2 * out_count + 1] = (int16_t) mix_r;
+    out_count++;
+  }
+
+  for (int i = 0; i < out_count; i++) {
+    int32_t l = s3m_out[2 * i];
+    int32_t r = s3m_out[2 * i + 1];
+    int32_t v = s3m_volume;
+
+    l = (l * v) >> 6;
+    r = (r * v) >> 6;
+
+    int32_t al = l < 0 ? -l : l;
+    int32_t ar = r < 0 ? -r : r;
+    if (al > s3m_peak_l) s3m_peak_l = al;
+    if (ar > s3m_peak_r) s3m_peak_r = ar;
+    s3m_last_l = l;
+    s3m_last_r = r;
+
+    mixer_write((int16_t)l, (int16_t)r);   /* also feed the spectrum analyzer */
+  }
+
+  s3m_publish_vu();
 }
 
 int s3m_fpga_active(void) { return s3m_active; }
@@ -788,6 +1451,10 @@ void s3m_fpga_info(fmt_info_t *o) {
 void s3m_fpga_audio(fmt_audio_t *o) {
   info_channel_reset();
   for (int i = 0; i < FMT_CHANNELS; i++) info_channel(i, s3m_vu[i]);
+#if IT_HW_MIX
+  /* Bands only: the L/R level is the universal DAC tap in player.c. */
+  if (s3m_hw) s3m_hw_analysis();
+#endif
   o->level_l = s3m_last_l;
   o->level_r = s3m_last_r;
   o->peak_l = s3m_peak_l;
@@ -810,6 +1477,10 @@ int s3m_fpga_set_volume(int v) {
 
 int s3m_fpga_pause(int on) {
   if (on < 0) s3m_paused = !s3m_paused;
-  else s3m_paused = on;
+  else s3m_paused = on ? 1 : 0;
+#if IT_HW_MIX
+  /* the FPGA keeps playing otherwise; a resume resends the whole state */
+  if (s3m_hw) s3m_hw_pause(s3m_paused);
+#endif
   return s3m_paused;
 }

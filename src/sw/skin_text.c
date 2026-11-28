@@ -166,7 +166,7 @@ static void draw_panel(const player_view_t *v) {
 
   if (v->now) {
     char b[96], *q = time_s(b, v->elapsed);
-    if (v->total) { *q++ = ' '; *q++ = '/'; *q++ = ' '; time_s(q, v->total); }
+    /* only the elapsed time */
     panel_line(Y_TIME, "time", b, r_text);
   }
   panel_line(Y_STATUS, "status", v->status ? v->status : "", r_green);
@@ -225,7 +225,7 @@ static void update(const player_view_t *v) {
   upd_value(&f26, PANEL_X, Y_TITLE, PANEL_W, v->title ? v->title : "-", r_acc, c_title, sizeof c_title);
 
   q = time_s(b, v->elapsed);
-  if (v->total) { *q++ = ' '; *q++ = '/'; *q++ = ' '; time_s(q, v->total); }
+  /* only the elapsed time */
   upd_value(&f20, PANEL_X + gfx_text_width(&f20, "time") + 10, Y_TIME,
             PANEL_W - 60, b, r_text, c_time, sizeof c_time);
 
@@ -274,10 +274,7 @@ static void update_list(const player_view_t *v) { redraw_all(v); }
 static void progress(const player_view_t *v) {
   if (!v->now || v->playing) return;
   char b[32], *p = b;
-  p = sc(p, "loading ");
-  if (v->total_pos) p = num(p, v->has_pos ? (uint32_t) ((uint64_t) 100 * v->cur / v->total_pos) : 0);
-  else *p++ = '0';
-  *p++ = '%';
+  p = sc(p, "loading...");
   *p = 0;
   gfx_target(v->fb);
   gfx_fill(PANEL_X, 236, PANEL_W, 22, c_bg);

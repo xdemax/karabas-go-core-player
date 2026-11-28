@@ -102,8 +102,7 @@ static void view_fill(int audio) {
   V.cur = info_pos_cur();
   V.total_pos = info_pos_total();
   V.has_pos = info_has_pos();
-  V.total = info_pos_seconds() ? V.total_pos
-            : (V.has_pos && V.cur) ? (uint32_t) ((uint64_t) V.elapsed * V.total_pos / V.cur) : 0;
+  V.total = 0;   /* the total time is not shown: it is a guess for most formats */
 
   V.engine = fmt_engine_name();
   V.version = fmt_engine_version();
