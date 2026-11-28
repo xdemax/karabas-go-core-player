@@ -655,7 +655,11 @@ static void s3m_tick_effects(s3m_module_t *m) {
 
     /* SDx: the note held back to its tick (the voice is still silent here) */
     if (v->note_delay >= 0 && tick == v->note_delay) {
-      s3m_note_on(m, ch, v->dly_note, v->dly_ins, v->dly_vol);
+      s3m_note_on(m, ch, v->dly_note, v->dly_ins, 0);
+      if (v->dly_vol) {                 /* the volume column comes after the note */
+        v->vol = v->dly_vol;
+        s3m_vol_ramp(v, v->vol);
+      }
       v->note_delay = -1;
       eff = v->eff;
       par = v->par;
@@ -852,7 +856,7 @@ static void s3m_cell(s3m_module_t *m, int ch, uint8_t note, uint8_t instr,
               v->note_delay = par & 0x0F;
               v->dly_note = note;
               v->dly_ins = instr;
-              v->dly_vol = 0;
+              v->dly_vol = (uint8_t) (has_vol && vol <= 64 ? vol : 0);
             }
             if (has_vol && vol <= 64) {
               v->vol = vol;
