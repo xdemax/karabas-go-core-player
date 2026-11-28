@@ -662,7 +662,6 @@ static void s3m_publish_vu(void) {
 #define S3M_HW_VOICES 32
 #define S3M_HW_RAMP   63           /* ramp_len of word 5 is 6 bits */
 #define S3M_HW_POLL   1024
-#define S3M_MIXBUF    128
 
 static uint8_t  s3m_hw_reason;      /* why the song does not use the mixer */
 static int      s3m_hw_ready;
@@ -734,7 +733,7 @@ static int s3m_hw_clamp13(int v)
 static int s3m_hw_gain(int vol, int lane)
 {
   uint64_t g;
-  uint32_t gvol = s3m_mod.gvol ? (uint32_t)s3m_mod.gvol : 64u;
+  uint32_t gvol = (uint32_t)s3m_mod.gvol;
   uint32_t og = s3m_volume < 0 ? 0u : (uint32_t)s3m_volume;
   if (vol < 0) vol = 0; else if (vol > 64) vol = 64;
   if (lane < 0) lane = 0; else if (lane > 256) lane = 256;
@@ -1070,7 +1069,9 @@ static void s3m_hw_pause(int on)
 static int s3m_hw_compat_expand(void)
 {
   s3m_module_t *m = &s3m_mod;
-  uint32_t need = 0, top, cur;
+  uintptr_t top, cur;
+  uintptr_t arena_end = SDRAM_BASE + SDRAM_FILE_MAX;
+  uint32_t need = 0;
   int s, j;
 
   s3m_hw_reason = 0;
@@ -1082,11 +1083,11 @@ static int s3m_hw_compat_expand(void)
 
   /* the arena starts after the file and after every sample copy the loader
      made; find the top of the sample data first */
-  top = (s3m_file_size + 15u) & ~15u;
+  top = SDRAM_BASE + ((s3m_file_size + 15u) & ~15u);
   for (s = 0; s < m->nsmp && s < 99; s++) {
     s3m_sample_t *sm = &m->smp[s];
     uintptr_t a;
-    uint32_t nlen, end;
+    uint32_t nlen;
     int k = 0;
     if (!sm->data || !sm->len) continue;
     if (sm->flags & 2) { s3m_hw_reason = 2; return 0; }   /* stereo */
@@ -1098,25 +1099,24 @@ static int s3m_hw_compat_expand(void)
     if ((sm->flags & 1) && sm->loop_len) {
       uint32_t ll = (sm->loop_len + (k ? (1u << (k - 1)) : 0u)) >> k;
       uint32_t ls = sm->loop_start >> k;
-      if (ll < 2) { s3m_hw_reason = 3; return 0; }   /* the loop would collapse */
+      if (k && ll < 2) { s3m_hw_reason = 3; return 0; }   /* the loop would collapse */
       if (ls + ll > nlen) { s3m_hw_reason = 3; return 0; }
     }
     a = (uintptr_t)sm->data;
-    if (a < SDRAM_BASE || a + sm->len > SDRAM_BASE + SDRAM_FILE_MAX) {
+    if (a < SDRAM_BASE || a + sm->len > arena_end) {
       s3m_hw_reason = 4;
       return 0;
     }
-    end = (uint32_t)(a - SDRAM_BASE) + sm->len;
-    if (end > top) top = end;
+    if (a + sm->len > top) top = a + sm->len;
     sm->hw_shift = (uint8_t)k;
     need += (nlen * 2u + 7u) & ~7u;
   }
 
   top = (top + 7u) & ~7u;
-  if (need > SDRAM_FILE_MAX - top) { s3m_hw_reason = 6; return 0; }
+  if (need > arena_end - top) { s3m_hw_reason = 6; return 0; }
   /* the 24-bit sample address space cannot represent base+len at the very top
      (it would wrap to 0, i.e. "no limit"): keep one word of headroom */
-  if (need && top + need >= SDRAM_FILE_MAX) { s3m_hw_reason = 5; return 0; }
+  if (need && top + need >= arena_end) { s3m_hw_reason = 5; return 0; }
 
   cur = top;
   for (s = 0; s < m->nsmp && s < 99; s++) {

@@ -74,6 +74,9 @@ static int compat(void) { return s3m_hw_compat_expand(); }
 
 int main(void)
 {
+  s3m_mod.gvol = 64;
+  s3m_volume = 64;
+
   // Q7.8 gain: the software formula scaled into the RTL MAC.
   // vol=64, gvol=64, volume=64, centre lane=128 -> 4672; hard left -> 9344.
   CHECK(s3m_hw_gain(64, 128) == 4672, "centre gain %d", s3m_hw_gain(64, 128));
