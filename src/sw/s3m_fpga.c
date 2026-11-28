@@ -421,21 +421,43 @@ static int s3m_wave_delta(int wave, uint32_t pos) {
 }
 
 
-static uint32_t s3m_step_from_period(uint32_t per) {
-  if (!per) per = 1;
-  uint32_t rate = (uint32_t) ((8363ull * 1712ull) / per);
-  uint64_t step = ((uint64_t) rate << 16) / 48000u;
+/* ---------------------------------------------------------------- pitch --
+ * The ST3 pitch chain, written out in the same three steps as the reference
+ * player (libopenmpt 0.8.10, Snd_fx.cpp / Sndmix.cpp):
+ *
+ *   period = note -> ST3 period    GetPeriodFromNote   (contains C-5 speed)
+ *   freq   = period -> Hz          GetFreqFromPeriod   (does NOT use C-5)
+ *   step   = freq -> mixer step    GetChannelIncrement
+ *
+ * Keeping the three steps separate is what makes the behaviour auditable:
+ * a C-5 speed change moves `period` only after the next note/slide, while
+ * `step` follows `period` (see s3m_apply_period()).
+ */
+
+/* GetFreqFromPeriod for S3M: 8363*1712/period, truncated, C-5 speed unused. */
+static uint32_t s3m_freq_of_period(uint32_t period) {
+  if (!period) period = 1;
+  return (uint32_t) ((8363ull * 1712ull) / period);
+}
+
+/* GetChannelIncrement: Hz -> 16.16 step of the 48 kHz output. */
+static uint32_t s3m_step_of_freq(uint32_t freq) {
+  uint64_t step = ((uint64_t) freq << 16) / 48000u;
   return step > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t) step;
 }
 
-/* libopenmpt's GetPeriodFromNote for S3M: 8363 * (FreqS3MTable[n%12] << 5) /
- * (c5 << (n/12 + 1)), one 64-bit division with truncation (muldiv_unsigned).
- * With c5 == 8363 and C-4 this is 8363*1712/8363 = 1712, the classic value. */
+static uint32_t s3m_step_from_period(uint32_t per) {
+  return s3m_step_of_freq(s3m_freq_of_period(per));
+}
+
+/* GetPeriodFromNote for S3M: 8363 * (FreqS3MTable[n%12] << 5) /
+ * (c5 << (n/12 + 1)), one 64-bit division with truncation.  With c5 == 8363
+ * and C-4 this is 1712, the classic ST3 value. */
 static uint32_t s3m_period_from_n12(int n12, uint32_t c2spd) {
   if (n12 < 0) n12 = 0;
-  int o = n12 / 12 + 1;
+  int oct = n12 / 12 + 1;
   uint64_t num = (uint64_t) 8363u * ((uint32_t) s3m_freqtab[n12 % 12] << 5);
-  uint64_t den = (uint64_t) (c2spd ? c2spd : 8363u) << (o > 15 ? 15 : o);
+  uint64_t den = (uint64_t) (c2spd ? c2spd : 8363u) << (oct > 15 ? 15 : oct);
   uint32_t per = (uint32_t) (num / den);
   return per ? per : 1;
 }
@@ -741,83 +763,11 @@ static void s3m_tick_effects(s3m_module_t *m) {
 /* One sequencer tick: row decode at tick 0, the per-tick effects, then the
  * row/order advance. Returns 0 when the order list ended (s3m_active is
  * cleared); the caller drops the rest of its sample block then. */
-static int s3m_seq_tick(void) {
-  s3m_module_t *m = &s3m_mod;
-
-  m->tick++;
-  if (m->tick >= m->speed) m->tick = 0;
-
-  // Process next row
-  if (m->tick == 0 && m->row < 64) {
-    if (m->delay_hold) {
-      /* SEx: the row is played again, the cells are not read a second time */
-      m->delay_hold = 0;
-    } else {
-    /* A command applies to its own row only; without this the last vibrato
-     * or portamento kept running until another command replaced it. */
-    for (int i = 0; i < m->chn; i++) {
-      m->vox[i].eff = 0;
-      m->vox[i].cut_tick = -1;
-      m->vox[i].note_delay = -1;   /* an SDx this row never reached its tick */
-    }
-    uint8_t ord_idx = m->orders[m->order];
-    if (ord_idx < 0xFF && ord_idx < m->npat && m->pat[ord_idx].data) {
-      s3m_pattern_t *pat = &m->pat[ord_idx];
-
-      // Reset pattern pos for new row
-      uint32_t row_pos = 0;
-      int row_count = 0;
-      uint32_t pos = 0;
-
-      // Scan to current row
-      while (pos < pat->len && row_count <= m->row) {
-        uint32_t row_start = pos;
-        int channels_in_row = 0;
-
-        while (pos < pat->len) {
-          uint8_t what = pat->data[pos++];
-          if (what == 0) break;
-
-          uint8_t ch = what & 0x1f;
-          if (what & 0x20) pos += 2;
-          if (what & 0x40) pos++;
-          if (what & 0x80) pos += 2;
-
-          channels_in_row++;
-        }
-
-        if (row_count == m->row) {
-          row_pos = row_start;
-          break;
-        }
-        row_count++;
-      }
-
-      // Decode cells at current row
-      pos = row_pos;
-      while (pos < pat->len) {
-        uint8_t what = pat->data[pos++];
-        if (what == 0) break;
-
-        uint8_t ch = what & 0x1f;
-
-        uint8_t note = 0, instr = 0, vol = 0, eff = 0, par = 0;
-        int has_vol = 0;
-
-        if (what & 0x20) {
-          if (pos < pat->len) note = pat->data[pos++];
-          if (pos < pat->len) instr = pat->data[pos++];
-        }
-        if (what & 0x40) {
-          if (pos < pat->len) vol = pat->data[pos++];
-          has_vol = 1;
-        }
-        if (what & 0x80) {
-          if (pos < pat->len) eff = pat->data[pos++];
-          if (pos < pat->len) par = pat->data[pos++];
-        }
-
-        if (ch < m->chn) {
+/* One pattern cell: the ST3 row semantics in one place.  The caller has
+ * already checked the channel range; `par` is the raw effect parameter
+ * (the per-effect memory is resolved below, before it is used). */
+static void s3m_cell(s3m_module_t *m, int ch, uint8_t note, uint8_t instr,
+                     uint8_t vol, int has_vol, uint8_t eff, uint8_t par) {
           s3m_voice_t *v = &m->vox[ch];
 #ifdef S3M_TRACE
           int dbg_smp0 = v->smp;
@@ -1022,7 +972,85 @@ static int s3m_seq_tick(void) {
             }
 #endif
           }
+}
+
+static int s3m_seq_tick(void) {
+  s3m_module_t *m = &s3m_mod;
+
+  m->tick++;
+  if (m->tick >= m->speed) m->tick = 0;
+
+  // Process next row
+  if (m->tick == 0 && m->row < 64) {
+    if (m->delay_hold) {
+      /* SEx: the row is played again, the cells are not read a second time */
+      m->delay_hold = 0;
+    } else {
+    /* A command applies to its own row only; without this the last vibrato
+     * or portamento kept running until another command replaced it. */
+    for (int i = 0; i < m->chn; i++) {
+      m->vox[i].eff = 0;
+      m->vox[i].cut_tick = -1;
+      m->vox[i].note_delay = -1;   /* an SDx this row never reached its tick */
+    }
+    uint8_t ord_idx = m->orders[m->order];
+    if (ord_idx < 0xFF && ord_idx < m->npat && m->pat[ord_idx].data) {
+      s3m_pattern_t *pat = &m->pat[ord_idx];
+
+      // Reset pattern pos for new row
+      uint32_t row_pos = 0;
+      int row_count = 0;
+      uint32_t pos = 0;
+
+      // Scan to current row
+      while (pos < pat->len && row_count <= m->row) {
+        uint32_t row_start = pos;
+        int channels_in_row = 0;
+
+        while (pos < pat->len) {
+          uint8_t what = pat->data[pos++];
+          if (what == 0) break;
+
+          uint8_t ch = what & 0x1f;
+          if (what & 0x20) pos += 2;
+          if (what & 0x40) pos++;
+          if (what & 0x80) pos += 2;
+
+          channels_in_row++;
         }
+
+        if (row_count == m->row) {
+          row_pos = row_start;
+          break;
+        }
+        row_count++;
+      }
+
+      // Decode cells at current row
+      pos = row_pos;
+      while (pos < pat->len) {
+        uint8_t what = pat->data[pos++];
+        if (what == 0) break;
+
+        uint8_t ch = what & 0x1f;
+
+        uint8_t note = 0, instr = 0, vol = 0, eff = 0, par = 0;
+        int has_vol = 0;
+
+        if (what & 0x20) {
+          if (pos < pat->len) note = pat->data[pos++];
+          if (pos < pat->len) instr = pat->data[pos++];
+        }
+        if (what & 0x40) {
+          if (pos < pat->len) vol = pat->data[pos++];
+          has_vol = 1;
+        }
+        if (what & 0x80) {
+          if (pos < pat->len) eff = pat->data[pos++];
+          if (pos < pat->len) par = pat->data[pos++];
+        }
+
+        if (ch < m->chn) s3m_cell(m, ch, note, instr, vol, has_vol, eff, par);
       }
     }
     }
