@@ -1,5 +1,8 @@
 // S3M (Scream Tracker 3) parser and replayer. Compatible with XM/IT engines.
 #include <string.h>
+#ifdef S3M_TRACE
+#include <stdio.h>
+#endif
 #include "s3m_fpga.h"
 #include "fastmix.h"
 #include "mmio.h"
@@ -70,6 +73,9 @@ typedef struct {
   int trm_spd, trm_dep, trm_pos;   /* Rxy tremolo */
   int cut_tick;             /* SCx: the tick that cuts, -1 none */
   int cut;                  /* the note has been cut (volume forced to 0) */
+  int inc_zero;             /* SCx: the channel increment is zero (ST3) */
+  int mute_len;             /* a sample swap past the new end: silent, fade out */
+  int len_zero;             /* ST3 nLength == 0: the sample has ended/been cut */
   int note_delay;           /* SDx: the tick that plays the pending note, -1 none */
   uint8_t dly_note, dly_ins, dly_vol;
   int no_loop;              /* the note started past the loop end: no wrap */
@@ -115,6 +121,9 @@ typedef struct {
   uint32_t samples_per_tick;
 } s3m_module_t;
 
+#ifdef S3M_TRACE
+static uint32_t s3m_dbg_frames;
+#endif
 static uint8_t s3m_meta[S3M_META_BYTES];
 static s3m_module_t s3m_mod;
 static uint8_t *s3m_file;
@@ -429,20 +438,6 @@ static uint32_t s3m_period_for(int note, uint32_t c2spd) {
   return s3m_period_from_n12(n12, c2spd);
 }
 
-/* S2x: the channel finetune bends the sample's C-2 rate by the ST3 table. */
-static uint32_t s3m_tuned_c2spd(uint32_t c2spd, int finetune) {
-  if (finetune >= 0 && finetune < 16)
-    return (uint32_t) (((uint64_t) c2spd * s3m_finetune_ratio[finetune]) >> 16);
-  return c2spd;
-}
-
-/* a new sample keeps the note but its C-5 speed changes: scale the periods */
-static uint32_t s3m_rescale_period(uint32_t per, uint32_t old_c2, uint32_t new_c2) {
-  if (!per || !old_c2 || !new_c2) return per;
-  uint64_t p = ((uint64_t) per * old_c2) / new_c2;
-  return p ? (uint32_t) p : 1u;
-}
-
 /* libopenmpt's S3M sample pre-amp from the master mix volume byte: bit 7 is
  * "stereo", the low 7 bits 0..127 (0 means the default 48), clamped to 16,
  * and a mono module is scaled by 8/11.  The base constant was chosen once so
@@ -474,11 +469,20 @@ static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
   if (ch < 0 || ch >= 32) return;
   s3m_voice_t *v = &m->vox[ch];
   int cell_instr = instr;
+  v->mute_len = 0;
+  v->inc_zero = 0;
+  v->len_zero = 0;
   if (instr <= 0) instr = v->ins;   /* a note without an instrument recalls it */
   if (instr > 0 && instr <= m->nsmp) {
     v->ins = instr;
     v->smp = instr - 1;
     v->vol = m->smp[instr - 1].vol;
+    {
+      uint32_t c2 = m->smp[instr - 1].c2spd;
+      if (v->finetune >= 0 && v->finetune < 16)
+        c2 = (uint32_t) (((uint64_t) c2 * s3m_finetune_ratio[v->finetune]) >> 16);
+      v->c2spd = c2;
+    }
   }
   if (vol > 0 && vol <= 64) v->vol = vol;
   /* The sample's own panning wins on a new note; otherwise the note uses the
@@ -490,8 +494,7 @@ static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
     v->pan = m->panning[ch];
   }
   if (note > 0 && note < 254) {
-    uint32_t c2spd = (v->smp >= 0 && v->smp < 99) ? m->smp[v->smp].c2spd : 8363;
-    c2spd = s3m_tuned_c2spd(c2spd, v->finetune);
+    uint32_t c2spd = v->c2spd ? v->c2spd : 8363;
     const s3m_sample_t *sm = (v->smp >= 0 && v->smp < 99) ? &m->smp[v->smp] : 0;
     uint32_t start = 0;
     if (v->offset_set) {                     /* Oxx in this cell */
@@ -509,6 +512,9 @@ static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
       /* an instrument with no playable data (empty / unloaded sample) is
          silent, but it must not leave a voice pointing at no sample */
       v->note = note;
+      v->smp = -1;
+      v->mute_len = 0;
+      v->len_zero = 1;
       v->active = 0;
       v->vol_out = 0;
       return;
@@ -568,8 +574,11 @@ static void s3m_tick_effects(s3m_module_t *m) {
       par = v->par;
     }
     if (!v->active) continue;
-    /* SCx: the note is cut from its tick on */
-    if (v->cut_tick >= 0 && tick >= v->cut_tick) v->cut = 1;
+    /* SCx: the note is cut from its tick on (the channel increment becomes 0) */
+    if (v->cut_tick >= 0 && tick >= v->cut_tick) {
+      v->cut = 1;
+      v->inc_zero = 1;
+    }
 
     if (!eff) {
       v->vol_out = (v->cut ? 0 : s3m_clampi(v->vol, 0, 64)) * v->chan_vol / 64;
@@ -792,6 +801,10 @@ static int s3m_seq_tick(void) {
 
         if (ch < m->chn) {
           s3m_voice_t *v = &m->vox[ch];
+#ifdef S3M_TRACE
+          int dbg_smp0 = v->smp;
+          uint32_t dbg_pos0 = v->pos;
+#endif
           uint8_t cell_par = par;
           /* kST3EffectMemory: a zero parameter reuses the last non-zero S3M
              effect parameter of the channel (the memory is shared between the
@@ -820,45 +833,58 @@ static int s3m_seq_tick(void) {
               v->offset_set = 1;
               v->prev_offset = (uint32_t) v->offset;
             }
-            if (!note && instr > 0 && instr <= m->nsmp) {
-              /* kST3SampleSwap: a lone instrument swaps the sample and keeps
-                 the position; past the new sample's end the voice stops. */
+            if (instr > 0 && instr <= m->nsmp &&
+                ((eff == 0x07 || eff == 0x0C) || !note)) {
+              /* ST3 InstrumentChange: a cell instrument reloads the volume in
+                 every case.  A portamento with the same sample and a non-zero
+                 length does nothing else (:1736); a sample change on a live
+                 voice only takes the volume and raw C-5 speed (:1610);
+                 otherwise the sample is swapped too and a position past the
+                 new end mutes the voice (:3166). */
               const s3m_sample_t *ns = &m->smp[instr - 1];
+              int old = v->smp, old_c2 = (int) v->c2spd, old_vol = v->vol;
+              int have_data = ns->data && ns->len;
+              int sample_changed = (old >= 0) && (instr - 1 != old);
+              int nota = (note > 0 && note < 254);
+              int porta = nota && (eff == 0x07 || eff == 0x0C);
+              int path = 0;   /* 0 full, 1 :1736, 2 :1610 early */
+              const char *pname = "full";
               v->ins = instr;
-              if (ns->data && ns->len) {
-                uint32_t oldc2 = v->c2spd, newc2 = s3m_tuned_c2spd(ns->c2spd, v->finetune);
-                uint32_t pos = v->pos >> 16;
+              if (have_data) v->vol = ns->vol;
+              if (porta && !sample_changed && !v->len_zero) {
+                path = 1; pname = "1736";
+              } else if (porta && sample_changed && !v->inc_zero) {
+                path = 2; pname = "early";
+                if (have_data) v->c2spd = ns->c2spd;
+              } else {
                 v->smp = instr - 1;
-                v->vol = ns->vol;
-                v->c2spd = newc2;
-                v->per = s3m_rescale_period(v->per, oldc2, newc2);
-                v->per_base = s3m_rescale_period(v->per_base, oldc2, newc2);
-                v->per_target = s3m_rescale_period(v->per_target, oldc2, newc2);
-                if (ns->pan >= 0) { v->pan = ns->pan; v->surround = 0; }
-                if (pos > ns->len) {
-                  v->active = 0;                 /* nLength = 0: cut */
-                } else {
-                  v->no_loop = 0;
-                  if ((ns->flags & 1) && ns->loop_len &&
-                      pos >= ns->loop_start + ns->loop_len) v->no_loop = 1;
+                if (have_data) v->c2spd = ns->c2spd;
+                v->len_zero = 0;
+                if (old != v->smp && ((v->pos >> 16) > ns->len)) {
+                  v->mute_len = 1;
+                  v->len_zero = 1;   /* nLength = 0 */
                 }
               }
+#ifdef S3M_TRACE
+              if (eff == 0x07 || eff == 0x0C) {
+                fprintf(stderr,
+                  "G t=%.4f ord=%d row=%d ch=%d note=%02x ins=%d path=%s "
+                  "incz=%d smpchg=%d smp=%d->%d c2=%d->%d vol=%d->%d per=%u "
+                  "hasvol=%d volcol=%d\n",
+                  s3m_dbg_frames / 48000.0, m->order, m->row, ch, note, instr,
+                  pname, v->inc_zero, sample_changed, old, v->smp,
+                  old_c2, (int) v->c2spd, old_vol, v->vol, v->per,
+                  has_vol, has_vol ? vol : -1);
+              }
+#else
+              (void) path; (void) pname; (void) old_c2; (void) old_vol;
+#endif
             }
             if (note && (eff == 0x07 || eff == 0x0C) && v->active) {
               /* tone portamento: slide to the new note instead of retriggering.
-                 kST3PortaSampleChange: a different sample keeps playing, but
-                 its volume and C-5 speed come from the new one. */
-              if (instr > 0 && instr <= m->nsmp) {
-                const s3m_sample_t *ns = &m->smp[instr - 1];
-                v->ins = instr;
-                if (ns->data && ns->len && instr - 1 != v->smp) {
-                  uint32_t oldc2 = v->c2spd, newc2 = s3m_tuned_c2spd(ns->c2spd, v->finetune);
-                  v->vol = ns->vol;
-                  v->c2spd = newc2;
-                  v->per = s3m_rescale_period(v->per, oldc2, newc2);
-                  v->per_base = s3m_rescale_period(v->per_base, oldc2, newc2);
-                }
-              }
+                 per/per_base stay; the target is the note with the new C-5
+                 speed (NoteChange), so the frequency law stays 8363*1712/per. */
+              v->note = note;
               v->per_target = s3m_period_for(note, v->c2spd);
               if (par && eff == 0x07) v->porta_speed = par;  /* Lxy's param is the vol slide */
             } else if (note) {
@@ -903,7 +929,10 @@ static int s3m_seq_tick(void) {
                     case 0x2:                                            /* S2x set finetune */
                       if (par & 0x0F) v->finetune = par & 0x0F;
                       if (v->active && v->smp >= 0 && v->smp < m->nsmp) {
-                        uint32_t c2 = s3m_tuned_c2spd(m->smp[v->smp].c2spd, v->finetune);
+                        uint32_t c2 = m->smp[v->smp].c2spd;
+                        if (v->finetune >= 0 && v->finetune < 16)
+                          c2 = (uint32_t) (((uint64_t) c2 *
+                                            s3m_finetune_ratio[v->finetune]) >> 16);
                         v->c2spd = c2;
                         v->per = v->per_target = v->per_base = s3m_period_for(v->note, c2);
                         s3m_apply_period(v);
@@ -953,6 +982,16 @@ static int s3m_seq_tick(void) {
               }
               if (cell_par) v->eff_mem = cell_par;
             }
+#ifdef S3M_TRACE
+            if (instr == 25) {
+              fprintf(stderr,
+                "R t=%.4f ord=%d row=%d ch=%d ins=%d vol=%d hasvol=%d volcol=%d "
+                "per=%u per_t=%u c2=%u smp=%d pos=%u smp0=%d pos0=%u\n",
+                s3m_dbg_frames / 48000.0, m->order, m->row, ch, instr,
+                v->vol, has_vol, has_vol ? vol : -1, v->per, v->per_target,
+                v->c2spd, v->smp, v->pos, dbg_smp0, dbg_pos0);
+            }
+#endif
           }
         }
       }
@@ -1009,6 +1048,9 @@ static int32_t s3m_soft_limit(int32_t x) {
  * voices. */
 static void s3m_mix_frame(int32_t *out_l, int32_t *out_r) {
   s3m_module_t *m = &s3m_mod;
+#ifdef S3M_TRACE
+  s3m_dbg_frames++;
+#endif
   int32_t mix_l = 0, mix_r = 0;
 
   for (int ch = 0; ch < m->chn; ch++) {
@@ -1029,6 +1071,7 @@ static void s3m_mix_frame(int32_t *out_l, int32_t *out_r) {
         pos_int = loop_lo;
       } else if (v->end_ramp == 0) {
         v->end_ramp = 64;               /* fade instead of cutting mid-wave */
+        v->len_zero = 1;                /* one-shot end: ST3 nLength = 0 */
         pos_int = stop ? stop - 1 : 0;
       } else if (v->end_ramp <= 1) {
         v->active = 0;
@@ -1054,6 +1097,8 @@ static void s3m_mix_frame(int32_t *out_l, int32_t *out_r) {
       int s1 = (int) sm->data[next] - 128;
       val = (((s0 * (256 - fr)) + (s1 * fr)) >> 8) << 8;
     }
+
+    if (v->mute_len) val = 0;   /* sample swap past the new end: silent */
 
     /* The volume used to jump at every tick (50 Hz), which buzzed; slide it per sample. */
     int vc = v->vol_cur, tgt = v->vol_out << 8;
@@ -1225,7 +1270,7 @@ static void s3m_hw_build(int i, uint32_t *w)
   s3m_module_t *m = &s3m_mod;
   s3m_voice_t *v = &m->vox[i];
   const s3m_sample_t *sm = (v->smp >= 0 && v->smp < m->nsmp) ? &m->smp[v->smp] : 0;
-  int active = (i < m->chn) && v->active && sm && sm->hw_data && sm->len;
+  int active = (i < m->chn) && v->active && !v->mute_len && sm && sm->hw_data && sm->len;
   int k = 0, loop = 0, ramp, rl = 0;
   uint32_t len = 0, ls = 0, le = 0, step = 0;
   int32_t tl, tr, cur_l, cur_r, dl = 0, dr = 0;
@@ -1814,6 +1859,9 @@ int s3m_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
   
   s3m_mod.sample_acc = 0;
   s3m_mod.samples_per_tick = 120000 / s3m_mod.bpm;
+#ifdef S3M_TRACE
+  s3m_dbg_frames = 0;
+#endif
 
 #if IT_HW_MIX
   /* Decide before the first tick: expanded sample copies must exist before
@@ -1841,6 +1889,8 @@ int s3m_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
     s3m_mod.vox[i].trm_fine = 0;
     s3m_mod.vox[i].eff_mem = 0;
     s3m_mod.vox[i].prev_offset = 0;
+    s3m_mod.vox[i].inc_zero = 0;
+    s3m_mod.vox[i].mute_len = 0;
   }
   
   s3m_mod.active = 1;

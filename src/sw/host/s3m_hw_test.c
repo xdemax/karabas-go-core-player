@@ -368,6 +368,147 @@ static void ins_header(uint32_t off, uint32_t data_off, uint32_t bytes,
   fbuf[off + 32] = 0xAB; fbuf[off + 33] = 0x20;       /* c2spd 8363 */
 }
 
+static void porta_setup(uint32_t pos, int playing)
+{
+  seq_setup(1);
+  s3m_mod.nsmp = 2;
+  s3m_mod.smp[0].data = seq_sample;
+  s3m_mod.smp[0].len = 100;
+  s3m_mod.smp[0].vol = 64;
+  s3m_mod.smp[0].c2spd = 8363;
+  s3m_mod.smp[0].flags = 0;
+  s3m_mod.smp[0].loop_len = 0;
+  s3m_mod.smp[0].pan = -1;
+  s3m_mod.smp[1].data = seq_sample + 4096;
+  s3m_mod.smp[1].len = 200;
+  s3m_mod.smp[1].vol = 32;
+  s3m_mod.smp[1].c2spd = 16726;
+  s3m_mod.smp[1].flags = 0;
+  s3m_mod.smp[1].loop_len = 0;
+  s3m_mod.smp[1].pan = -1;
+  s3m_voice_t *v = &s3m_mod.vox[0];
+  v->smp = playing ? 0 : -1;
+  v->active = playing;
+  v->pos = pos << 16;
+  v->vol = 64;
+  v->c2spd = 8363;
+  v->finetune = 8;
+  v->per = v->per_base = v->per_target = s3m_period_for(0x40, 8363);
+  s3m_apply_period(v);
+  v->inc_zero = 0;
+  v->mute_len = 0;
+  v->len_zero = 0;
+  v->cut = 0;
+  s3m_mod.master_gain = 292;
+}
+
+static void test_porta(void)
+{
+  s3m_voice_t *v = &s3m_mod.vox[0];
+
+  // 1. a live porta with a different sample: early path (:1610); per is not
+  //    touched, the volume column wins, the target uses the new c2spd.
+  rows_default(0xFF);
+  pat_rows[0][0] = 0x40; pat_rows[0][1] = 2; pat_rows[0][2] = 32;
+  pat_rows[0][3] = 0x07; pat_rows[0][4] = 0x80;
+  porta_setup(20, 1);
+  uint32_t per0 = v->per;
+  seq_run(1);
+  CHECK(v->smp == 0, "early must keep the sample, got %d", v->smp);
+  CHECK(v->c2spd == 16726, "early c2spd %u", (unsigned) v->c2spd);
+  CHECK(v->vol == 32, "volume column wins, got %d", v->vol);
+  CHECK(v->per == per0, "early must not change per");
+  CHECK(v->per_target == s3m_period_for(0x40, 16726), "early target %u",
+        (unsigned) v->per_target);
+  CHECK(v->mute_len == 0 && !v->len_zero, "early must not mute");
+
+  // 2. SCx made the increment zero: full path; the position is kept and a
+  //    position past the new sample's end mutes the voice.
+  porta_setup(20, 1);
+  v->inc_zero = 1;
+  per0 = v->per;
+  seq_run(1);
+  CHECK(v->smp == 1, "cut porta must swap the sample, got %d", v->smp);
+  CHECK(v->c2spd == 16726, "cut porta c2spd %u", (unsigned) v->c2spd);
+  CHECK(v->per == per0, "cut porta must not change per");
+  CHECK(v->mute_len == 0, "pos 20 < len 200 must not mute");
+  CHECK(!v->len_zero, "full path restores the length");
+  porta_setup(300, 1);
+  v->inc_zero = 1;
+  seq_run(1);
+  CHECK(v->smp == 1 && v->mute_len == 1 && v->len_zero,
+        "pos 300 > len 200 must mute (smp %d mute %d lenz %d)",
+        v->smp, v->mute_len, v->len_zero);
+
+  // 3. the voice has no sample (a note without data): sampleChanged is false,
+  //    so the porta takes the full path and starts sample B.
+  porta_setup(20, 0);
+  seq_run(1);
+  CHECK(v->smp == 1, "smp=-1 must take the full path, got %d", v->smp);
+  CHECK(v->c2spd == 16726, "full path c2spd %u", (unsigned) v->c2spd);
+
+  // 4. a lone instrument with G and no note: the same full path.
+  rows_default(0xFF);
+  pat_rows[0][0] = 255; pat_rows[0][1] = 2;
+  pat_rows[0][3] = 0x07; pat_rows[0][4] = 0x80;
+  porta_setup(20, 1);
+  per0 = v->per;
+  seq_run(1);
+  CHECK(v->smp == 1, "lone instrument G must swap, got %d", v->smp);
+  CHECK(v->per == per0, "lone instrument G must not change per");
+
+  // 5. a lone instrument B, then a note without an instrument: the note uses B.
+  rows_default(0xFF);
+  pat_rows[0][0] = 255; pat_rows[0][1] = 2;
+  pat_rows[1][0] = 0x40; pat_rows[1][1] = 0;
+  porta_setup(20, 1);
+  seq_run(2);
+  CHECK(v->smp == 1, "note after a lone instrument uses B, got %d", v->smp);
+  CHECK(v->c2spd == 16726, "note after a lone instrument c2spd %u",
+        (unsigned) v->c2spd);
+
+  // 6. same sample under porta: only the volume is reloaded (path :1736).
+  rows_default(0xFF);
+  pat_rows[0][0] = 0x40; pat_rows[0][1] = 1; pat_rows[0][2] = 0xFF;
+  pat_rows[0][3] = 0x07; pat_rows[0][4] = 0x80;
+  porta_setup(20, 1);
+  v->vol = 20;
+  per0 = v->per;
+  uint32_t pos0 = v->pos;
+  seq_run(1);
+  CHECK(v->smp == 0, "same-sample porta keeps the sample");
+  CHECK(v->vol == s3m_mod.smp[0].vol, "same-sample porta reloads volume %d", v->vol);
+  CHECK(v->per == per0 && v->pos == pos0, "same-sample porta keeps per/pos");
+
+  // 7. natural end of a one-shot sets len_zero; a looped sample does not.
+  porta_setup(99, 1);
+  v->pos = 99u << 16;
+  for (int i = 0; i < 400; i++) { int32_t l, r; s3m_mix_frame(&l, &r); }
+  CHECK(v->len_zero, "one-shot end must set len_zero");
+  porta_setup(99, 1);
+  s3m_mod.smp[0].flags = 1;
+  s3m_mod.smp[0].loop_start = 0;
+  s3m_mod.smp[0].loop_len = 100;
+  v->pos = 99u << 16;
+  for (int i = 0; i < 400; i++) { int32_t l, r; s3m_mix_frame(&l, &r); }
+  CHECK(!v->len_zero, "a looped sample must not set len_zero");
+
+  // 8. after the natural end, a lone instrument G on the same sample resets
+  //    len_zero (the length comes back) and keeps the position.
+  rows_default(0xFF);
+  pat_rows[0][0] = 255; pat_rows[0][1] = 1;
+  pat_rows[0][3] = 0x07; pat_rows[0][4] = 0x80;
+  porta_setup(99, 1);
+  v->pos = 120u << 16;                 /* past len(A)=100, inside len(B)=200 */
+  v->len_zero = 1;
+  v->active = 0;
+  per0 = v->per;
+  seq_run(1);
+  CHECK(!v->len_zero, "full path must restore the length");
+  CHECK(v->smp == 0 && v->per == per0, "same-sample full path keeps smp/per");
+  CHECK(v->pos == (120u << 16), "full path must keep the position");
+}
+
 static void test_loader(void)
 {
   static uint8_t pcm[256];
@@ -758,6 +899,7 @@ int main(void)
 
     // ---- the sequencer: effect numbers, panning, delays, cuts ----
     test_effects();
+    test_porta();
     test_loader();
     test_mix16();
   }
