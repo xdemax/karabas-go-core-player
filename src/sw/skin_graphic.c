@@ -527,8 +527,23 @@ static void update_channels(const player_view_t *v) {
   chan_geom(n, &rows, &per, &h, &base0);
   int bw = 8, gap = 2;
   int dec = decay_units(&dyn_us, 110);      /* time-based, the panel rate varies */
-  if (per * bw + (per - 1) * gap > PW) { bw = 5; gap = 1; }
   uint32_t now = R_US;
+
+  /* While a hit ring is alive the whole block is repainted, so the ring can be
+     removed cleanly next frame (a rhythm-game style burst around the bar top). */
+  {
+    int live = 0;
+    for (int i = 0; i < n; i++) {
+      uint32_t ph = chan_hit_us[i] ? (now - chan_hit_us[i]) : 0xFFFFFFFFu;
+      if (ph < 240000u) { live = 1; break; }
+    }
+    if (live) {
+      gfx_fill(PX, 202, PW, 58, c_panel);
+      draw_channels_tracks(v);
+      for (int i = 0; i < FMT_CHANNELS; i++) disp_ch[i] = 0;
+    }
+  }
+  if (per * bw + (per - 1) * gap > PW) { bw = 5; gap = 1; }
   for (int r = 0; r < rows; r++) {
   int cnt = n - r * per;
   if (cnt > per) cnt = per;
@@ -579,6 +594,18 @@ static void update_channels(const player_view_t *v) {
     }
     int oh = h * old / 255;
     int nh = h * nv / 255;
+    if (chan_hit_us[cc]) {
+      uint32_t ph = now - chan_hit_us[cc];
+      if (ph < 240000u) {
+        int top = base - nh;
+        int r = 1 + (int) (ph / 55000u);
+        uint8_t gc = (ph < 70000u) ? c_white : (ph < 150000u ? c_gold : c_hot);
+        gfx_fill(bx - r, top - r, bw + 2 * r, 1, gc);
+        gfx_fill(bx - r, top - r, 1, 2 * r, gc);
+        gfx_fill(bx + bw + r - 1, top - r, 1, 2 * r, gc);
+        gfx_fill(bx - r, top + r - 1, bw + 2 * r, 1, gc);
+      }
+    }
     if (chan_flash_h[cc]) {
       int cf = chan_flash_h[cc];
       if (cf > nh) gfx_fill(bx, base - cf, bw, cf - nh, c_grid);
