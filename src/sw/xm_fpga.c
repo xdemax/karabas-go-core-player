@@ -870,18 +870,6 @@ static void xm_hw_tick(void)
   xm_hw_frac_us %= 48000u;
 }
 
-static uint32_t xm_isqrt(uint32_t v)
-{
-  uint32_t r = 0, b = 1u << 30;
-  while (b > v) b >>= 2;
-  while (b) {
-    if (v >= r + b) { v -= r + b; r = (r >> 1) + b; }
-    else r >>= 1;
-    b >>= 2;
-  }
-  return r;
-}
-
 static void xm_hw_service(void)
 {
   uint32_t now = R_US;
@@ -896,30 +884,6 @@ static void xm_hw_service(void)
     if (!X.active) break;
   }
 
-  /* No mixer tap exists: estimate the level from the instantaneous per-channel
-     |sample| (X.vu). A plain sum would assume all voices are in phase and pin
-     the meter; the root of the sum of squares behaves like an uncorrelated
-     mix. One full voice is ~12 % of full scale, as the RTL gains imply. */
-  {
-    uint32_t gl2 = 0, gr2 = 0;
-    int32_t gl, gr;
-    for (int c = 0; c < X.chn && c < XM_HW_VOICES; c++) {
-      int a, al, ar;
-      if (!X.ch[c].active || !X.ch[c].hw_data) continue;
-      a = X.vu[c];
-      al = (a * (255 - X.ch[c].pan)) / 255;
-      ar = (a * X.ch[c].pan) / 255;
-      gl2 += (uint32_t) (al * al);
-      gr2 += (uint32_t) (ar * ar);
-    }
-    gl = (int32_t) xm_isqrt(gl2) * 16;
-    gr = (int32_t) xm_isqrt(gr2) * 16;
-    if (gl > 32768) gl = 32768;
-    if (gr > 32768) gr = 32768;
-    X.last_l = gl; X.last_r = gr;
-    if (gl > X.peak_l) X.peak_l = gl;
-    if (gr > X.peak_r) X.peak_r = gr;
-  }
   if (!X.active) xm_hw_stop();
 }
 
@@ -1688,34 +1652,56 @@ void fpga_xm_info(fmt_info_t *o) {
   o->size = X.size;
 }
 
+#if IT_HW_MIX
+/* No mixer tap exists. Once per 50 ms render a real 512-sample block from the
+ * current voice states (the software mixer, saved/restored so the sequencer
+ * positions are untouched) and feed it to the analyzer. It is what the voices
+ * would produce, so the spectrum is real, with harmonics and all bands. */
+static void xm_hw_analysis(void)
+{
+  static uint32_t next_us;
+  uint32_t spos[XM_CH];
+  uint8_t sact[XM_CH];
+  uint32_t now = R_US;
+  int32_t og = (X.chn > 8) ? (int32_t) ((X.vol * 3) >> 1) : (int32_t) X.vol;
+  int c, i, k, pl = 0, pr = 0;
+
+  if ((int32_t) (now - next_us) < 0) return;
+  next_us = now + 50000u;                      /* 20 Hz */
+  if (!X.active) return;
+
+  for (c = 0; c < X.chn; c++) { spos[c] = X.ch[c].pos; sact[c] = (uint8_t) X.ch[c].active; }
+  for (k = 0; k < 512; k += XM_MIXBUF) {
+    int n = 512 - k;
+    if (n > XM_MIXBUF) n = XM_MIXBUF;
+    mix(n);
+    for (i = 0; i < n; i++) {
+      int32_t l = (mixbuf[2 * i] * og) >> 6;
+      int32_t r = (mixbuf[2 * i + 1] * og) >> 6;
+      int32_t al, ar;
+      if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
+      if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
+      analysis_push((int16_t) l, (int16_t) r);
+      al = l < 0 ? -l : l;
+      ar = r < 0 ? -r : r;
+      if (al > pl) pl = al;
+      if (ar > pr) pr = ar;
+    }
+  }
+  for (c = 0; c < X.chn; c++) { X.ch[c].pos = spos[c]; X.ch[c].active = sact[c]; }
+  X.last_l = pl; X.last_r = pr;
+  if (pl > X.peak_l) X.peak_l = pl;
+  if (pr > X.peak_r) X.peak_r = pr;
+}
+#endif
+
 void fpga_xm_audio(fmt_audio_t *o) {
   o->level_l = X.last_l;
   o->level_r = X.last_r;
   o->peak_l = X.peak_l;
   o->peak_r = X.peak_r;
 #if IT_HW_MIX
-  if (xm_hw) {
-    /* There is no mixer tap: build a plausible spectrum from the voices.
-       The band comes from the note (musical pitch, always in range); the old
-       step->Hz mapping ran past the last band and wrote out of bounds. */
-    memset(o->bands, 0, FMT_BANDS);
-    for (int c = 0; c < X.chn && c < XM_HW_VOICES; c++) {
-      const xchan_t *ch = &X.ch[c];
-      int b, add, v;
-      if (!ch->active || !ch->hw_data) continue;
-      /* 96 XM notes over the 32 bands: low notes left, high notes right.
-         A Hz-based mapping put every note in the top third (C-4 = 8363 Hz). */
-      {
-        int n = (ch->note > 0) ? ch->note : 49;
-        b = (n - 1) * (FMT_BANDS - 1) / 95;
-      }
-      if (b < 0) b = 0;
-      if (b > FMT_BANDS - 1) b = FMT_BANDS - 1;
-      add = ((int) xm_hw_gl[c] + (int) xm_hw_gr[c]) >> 6;   /* full voice ~127 */
-      v = o->bands[b] + add;
-      o->bands[b] = (uint8_t) (v > 255 ? 255 : v);
-    }
-  } else
+  if (xm_hw) xm_hw_analysis();      /* renders a 512-sample block for the analyzer */
 #endif
   analysis_bands(o->bands, FMT_BANDS);
   memcpy(o->vu, X.vu, sizeof(o->vu));
