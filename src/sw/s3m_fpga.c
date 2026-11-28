@@ -452,7 +452,7 @@ static uint32_t s3m_master_gain(uint8_t mv) {
   if (!(mv & 0x7Fu)) pre = 48;
   else { pre = mv & 0x7F; if (pre < 16) pre = 16; }
   if (!(mv & 0x80u)) pre = pre * 8 / 11;
-  return (uint32_t) ((pre * 2955) >> 10);
+  return (uint32_t) ((pre * 8600) >> 10);
 }
 
 static void s3m_apply_period(s3m_voice_t *v) { v->step = s3m_step_from_period(v->per); }
@@ -991,6 +991,18 @@ static int s3m_seq_tick(void) {
   return 1;
 }
 
+/* Smooth peak limiter: below 28000 the sample passes unchanged, above it the
+ * curve bends towards 30800 (-0.5 dBFS) instead of hard-clipping. */
+static int32_t s3m_soft_limit(int32_t x) {
+  const int32_t t = 28000, c = 30800, knee = c - t;
+  int32_t a = x < 0 ? -x : x;
+  if (a > t) {
+    int32_t d = a - t;
+    a = t + (knee * d) / (d + knee);
+  }
+  return x < 0 ? -a : a;
+}
+
 /* One 48 kHz frame of the software mixer: advances the sample positions and
  * returns the un-mastered stereo sample (s3m_volume is applied by the caller).
  * Shared by the software path and the HW analyzer, so both hear the same
@@ -1065,8 +1077,8 @@ static void s3m_mix_frame(int32_t *out_l, int32_t *out_r) {
   /* gain calibrated against the openmpt render */
   mix_l = (mix_l * (int32_t) m->master_gain) >> 8;
   mix_r = (mix_r * (int32_t) m->master_gain) >> 8;
-  if (mix_l > 32767) mix_l = 32767; else if (mix_l < -32768) mix_l = -32768;
-  if (mix_r > 32767) mix_r = 32767; else if (mix_r < -32768) mix_r = -32768;
+  mix_l = s3m_soft_limit(mix_l);
+  mix_r = s3m_soft_limit(mix_r);
   *out_l = mix_l;
   *out_r = mix_r;
 }

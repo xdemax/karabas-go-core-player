@@ -36,7 +36,7 @@ def sample_bytes(kind="sine", amp=100):
             v = amp if i < LOOP // 2 else -amp
         else:
             v = int(round(amp * math.sin(2.0 * math.pi * i / LOOP)))
-        out.append(v & 0xFF)
+        out.append((v + 128) & 0xFF)     # ffi=2: unsigned 8-bit PCM
     return bytes(out)
 
 
@@ -106,7 +106,7 @@ def make_s3m(title, pat_blocks, orders, sample_kind="sine"):
     struct.pack_into("<HHH", hdr, 0x20, ordnum, insnum, npat)
     struct.pack_into("<H", hdr, 0x26, 0)          # flags
     struct.pack_into("<H", hdr, 0x28, 0x1320)     # cwtv (ST3.20)
-    struct.pack_into("<H", hdr, 0x2A, 1)          # ffi: signed 8-bit
+    struct.pack_into("<H", hdr, 0x2A, 2)          # ffi: unsigned 8-bit (newVersion)
     hdr[0x2C:0x30] = b"SCRM"
     hdr[0x30] = 64                                # global volume
     hdr[0x31] = SPEED
