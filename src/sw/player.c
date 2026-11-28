@@ -23,7 +23,7 @@
 #include "spi.h"
 
 #define ROWS ui_list_rows()
-#define HEAVY_CHANNELS 16       // up to 16 channels the meters run; above they are switched off
+#define HEAVY_CHANNELS 32       // up to 32 channels the meters run (an32 has 32; the HW path is cheap)
 
 static browser_t br;
 static char msg[64] = "ready";
