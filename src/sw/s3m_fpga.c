@@ -534,6 +534,7 @@ static int s3m_seq_tick(void) {
     while (m->order < 256 && m->orders[m->order] == 254) m->order++;
     if (m->order >= 256 || m->orders[m->order] >= 255) {
       m->ended = 1;
+      s3m_ended = 1;
       s3m_active = 0;
       return 0;
     }
@@ -778,8 +779,8 @@ static void s3m_hw_build(int i, uint32_t *w)
 
   /* the current gain is the previous target: a 63-frame ramp completes inside
      one tick, so the mixer has already snapped to word 6 */
-  cur_l = s3m_hw_act[i] ? (int32_t)s3m_hw_gl[i] : 0;
-  cur_r = s3m_hw_act[i] ? (int32_t)s3m_hw_gr[i] : 0;
+  cur_l = (s3m_hw_act[i] && !s3m_hw_seek[i]) ? (int32_t)s3m_hw_gl[i] : 0;
+  cur_r = (s3m_hw_act[i] && !s3m_hw_seek[i]) ? (int32_t)s3m_hw_gr[i] : 0;
 
   ramp = S3M_HW_RAMP;
   if (s3m_hw_frames && ramp > (int)s3m_hw_frames) ramp = (int)s3m_hw_frames;
@@ -845,7 +846,7 @@ static void s3m_hw_commit(void)
     if (retry || s3m_hw_lost_done) break;
     retry = 1;
     s3m_hw_lost_done = 1;
-    for (int i = 0; i < S3M_HW_VOICES; i++) s3m_hw_have[i] = 0;
+    for (int i = 0; i < S3M_HW_VOICES; i++) { s3m_hw_have[i] = 0; s3m_hw_seek[i] = 1; }
   }
   s3m_hw_commits = (uint16_t)(total > 0xFFFF ? 0xFFFF : total);
 }
@@ -1027,6 +1028,7 @@ static void s3m_hw_pause(int on)
     MIX_CTRL = 1;
     s3m_hw_wait_idle();
     MIX_CTRL = 0;
+    s3m_hw_advance((int) (MIX_FRAMES - s3m_hw_frames_seen));
     s3m_hw_frames_seen = MIX_FRAMES;
   } else {
     if (!s3m_hw_paused) return;
@@ -1094,7 +1096,7 @@ static int s3m_hw_compat_expand(void)
     if (sm->flags & 4) { s3m_hw_reason = 1; return 0; }   /* 16-bit */
     /* the state words hold a 16-bit length: decimate only the long samples by
        a power of two and scale the voice step, so the pitch stays the same */
-    while ((sm->len >> k) > 0xFFFFu) k++;
+    while (((sm->len + ((1u << k) - 1u)) >> k) > 0xFFFFu) k++;
     nlen = (sm->len + ((1u << k) - 1u)) >> k;
     if ((sm->flags & 1) && sm->loop_len) {
       uint32_t ll = (sm->loop_len + (k ? (1u << (k - 1)) : 0u)) >> k;
@@ -1164,6 +1166,7 @@ static int s3m_hw_compat_expand(void)
  * (info_output_level). */
 static void s3m_hw_analysis(void)
 {
+  if (!analysis_enabled() || s3m_paused) return;
   static uint32_t next_us;
   struct saved { uint32_t pos; int active, vol_cur, end_ramp; } save[S3M_HW_VOICES];
   uint32_t now = R_US;
@@ -1424,6 +1427,35 @@ int s3m_fpga_finished(void) { return s3m_ended; }
 
 void s3m_fpga_stop(void) {
   s3m_release();
+}
+
+static char *put_u(char *p, uint32_t v) {
+  char t[10];
+  int n = 0;
+  if (!v) { *p++ = '0'; return p; }
+  while (v) { t[n++] = (char) ('0' + v % 10); v /= 10; }
+  while (n) *p++ = t[--n];
+  return p;
+}
+
+const char *s3m_fpga_debug(void) {
+  char *q = s3m_dbg;
+  *q = 0;
+  if (!s3m_active) return s3m_dbg;
+#if IT_HW_MIX
+  if (s3m_hw) {
+    uint32_t st = MIX_STATUS;
+    *q++ = 'H'; *q++ = ' '; *q++ = 'h'; q = put_u(q, s3m_hw_commits);
+    *q++ = ' '; *q++ = 'd'; q = put_u(q, (st >> 8) & 0xFFFFu);
+    if (st & 0x78u) { *q++ = ' '; *q++ = 't'; q = put_u(q, (st >> 3) & 0xFu); }
+  } else if (s3m_hw_reason) {
+    *q++ = 'r'; q = put_u(q, s3m_hw_reason);
+  }
+#else
+  *q++ = 's'; *q++ = 'w';
+#endif
+  *q = 0;
+  return s3m_dbg;
 }
 
 const char *s3m_fpga_error(void) { return s3m_err; }

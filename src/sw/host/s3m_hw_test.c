@@ -78,6 +78,13 @@ int main(void)
   s3m_volume = 64;
 
   // Q7.8 gain: the software formula scaled into the RTL MAC.
+  {
+    int gv = s3m_mod.gvol;
+    s3m_mod.gvol = 0;
+    CHECK(s3m_hw_gain(64, 128) == 0, "gvol 0 must be silent, got %d", s3m_hw_gain(64, 128));
+    s3m_mod.gvol = gv;
+  }
+
   // vol=64, gvol=64, volume=64, centre lane=128 -> 4672; hard left -> 9344.
   CHECK(s3m_hw_gain(64, 128) == 4672, "centre gain %d", s3m_hw_gain(64, 128));
   CHECK(s3m_hw_gain(64, 256) == 9344, "left gain %d", s3m_hw_gain(64, 256));
@@ -111,6 +118,12 @@ int main(void)
     uint32_t w[8];
     s3m_hw_build(0, w);
     CHECK(w[0] == 0x12345678u, "W0 %08x", w[0]);
+    /* a seek starts the voice from silence (a 63-frame ramp); the rest of the
+       word layout is checked on a steady voice */
+    s3m_hw_seek[0] = 0;
+    s3m_hw_shadow[0][0] = 0x12345678u;   /* the running position lives in the FPGA */
+    s3m_hw_build(0, w);
+    CHECK(w[0] == 0x12345678u, "W0 steady %08x", w[0]);
     CHECK(w[1] == 0x1234u, "W1 %08x", w[1]);
     CHECK(w[2] == ((4672u << 16) | 4672u), "W2 %08x", w[2]);
     CHECK(w[3] == ((60u << 16) | 10u), "W3 %08x", w[3]);
@@ -165,7 +178,8 @@ int main(void)
   CHECK(s3m_hw_reason == 4, "reason %u", s3m_hw_reason);
 
   if (!map_sdram()) {
-    fprintf(stderr, "s3m_hw_test: SDRAM window not mappable, compat cases skipped\n");
+    fprintf(stderr, "s3m_hw_test: the SDRAM window is not mappable\n");
+    return 1;              /* the compat cases are the point of the test */
   } else {
     // unsigned 8-bit -> int16: (u8 - 128) << 8, exactly what the soft mixer reads
     setup_module();
@@ -280,7 +294,7 @@ int main(void)
       s3m_mod.smp[0].hw_data = (const int16_t *)(uintptr_t)(SDRAM_BASE + 0x100);
       s3m_mod.smp[0].len = 64;
       s3m_hw_act[0] = 1;
-      s3m_hw_seek[0] = 1;
+      s3m_hw_seek[0] = 0;         /* a steady voice: no ramp, the gain is checked */
       s3m_hw_gl[0] = 4672;
       s3m_hw_gr[0] = 4672;
       s3m_hw_frames = 64;

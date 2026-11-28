@@ -50,7 +50,7 @@ static int list_row_h(void) { int s = cur_font_step; if (s < 0) s = 0; else if (
 #define SP_HI   170
 
 static uint8_t c_bg, c_panel, c_head, c_sel, c_accent, c_line, c_vu, c_hot, c_spec, c_grid, c_yellow, c_red, c_vud;
-static uint8_t c_cyan, c_violet, c_gold, c_white;
+static uint8_t c_cyan, c_violet, c_gold, c_white, c_bar;
 static ramp_t r_text, r_dim, r_accent, r_ptext, r_pdim, r_paccent, r_pyellow, r_pgreen;
 
 static int last_sel = -1, last_top = -1, last_now = -1, last_paused = -1, last_font_step = -1;
@@ -93,6 +93,7 @@ static void col_init(void) {
   c_spec = gfx_color(0x59b0ff);
   c_vud  = gfx_color(0x1f7a4d);
   c_cyan   = gfx_color(0x40e0ff);
+  c_bar    = gfx_color(0x7fd0ff);
   c_violet = gfx_color(0xb070ff);
   c_gold   = gfx_color(0xffc21a);
   c_white  = gfx_color(0xffffff);
@@ -266,23 +267,7 @@ static void chan_geom(int n, int *rows, int *per, int *h, int *base0) {
 }
 
 static void draw_channels_tracks(const player_view_t *v) {
-  int n = v->channels;
-  int rows, per, h, base0;
-  if (n < 0) n = 0;
-  if (n > FMT_CHANNELS) n = FMT_CHANNELS;
-  if (!n) return;
-  chan_geom(n, &rows, &per, &h, &base0);
-  int bw = 8, gap = 2;
-  if (per * bw + (per - 1) * gap > PW) { bw = 5; gap = 1; }
-  for (int r = 0; r < rows; r++) {
-    int cnt = n - r * per;
-    if (cnt > per) cnt = per;
-    int total = cnt * bw + (cnt - 1) * gap;
-    int x0 = PX + (PW - total) / 2;
-    int base = base0 + r * 28;
-    for (int c = 0; c < cnt; c++)
-      gfx_fill(x0 + c * (bw + gap), base - h, bw, h, c_grid);
-  }
+  (void) v;   /* no grey background bars: only the levels are drawn */
 }
 
 static void draw_meter_static(const char *lab, int y) {
@@ -532,16 +517,17 @@ static void update_channels(const player_view_t *v) {
   /* While a hit ring is alive the whole block is repainted, so the ring can be
      removed cleanly next frame (a rhythm-game style burst around the bar top). */
   {
+    static int ring_prev;
     int live = 0;
     for (int i = 0; i < n; i++) {
       uint32_t ph = chan_hit_us[i] ? (now - chan_hit_us[i]) : 0xFFFFFFFFu;
       if (ph < 240000u) { live = 1; break; }
     }
-    if (live) {
-      gfx_fill(PX, 202, PW, 58, c_panel);
-      draw_channels_tracks(v);
+    if (live || ring_prev) {
+      gfx_fill(PX, 202, PW, 58, c_panel);   /* the ring and the bars, no tracks */
       for (int i = 0; i < FMT_CHANNELS; i++) disp_ch[i] = 0;
     }
+    ring_prev = live;
   }
   if (per * bw + (per - 1) * gap > PW) { bw = 5; gap = 1; }
   for (int r = 0; r < rows; r++) {
@@ -563,7 +549,7 @@ static void update_channels(const player_view_t *v) {
     /* A strong hit: the bar shoots to its full height, white then gold (the
        "explosion"), then runs through the rainbow on the level part, holds gold
        and returns to the normal colour. */
-    int col = c_vu, force = 0;
+    int col = c_bar, force = 0;
     if (t > 140 && (int) t - old > 60) chan_hit_us[cc] = now;
     if (chan_hit_us[cc]) {
       uint32_t ph = now - chan_hit_us[cc];
@@ -599,6 +585,7 @@ static void update_channels(const player_view_t *v) {
       if (ph < 240000u) {
         int top = base - nh;
         int r = 1 + (int) (ph / 55000u);
+        if (top - r < 203) top = 203 + r;      /* keep the ring inside the block */
         uint8_t gc = (ph < 70000u) ? c_white : (ph < 150000u ? c_gold : c_hot);
         gfx_fill(bx - r, top - r, bw + 2 * r, 1, gc);
         gfx_fill(bx - r, top - r, 1, 2 * r, gc);
@@ -615,7 +602,7 @@ static void update_channels(const player_view_t *v) {
     if (force) {
       if (nh > 0) gfx_fill(bx, base - nh, bw, nh, col);
     } else if (nh > oh) {
-      gfx_fill(bx, base - nh, bw, nh - oh, c_vu);
+      gfx_fill(bx, base - nh, bw, nh - oh, c_bar);
     }
   }
   }

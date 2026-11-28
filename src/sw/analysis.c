@@ -8,6 +8,7 @@ uint16_t an_wr;
 static int an_enabled = 1;
 
 void analysis_set_enabled(int on) { an_enabled = on ? 1 : 0; }
+int analysis_enabled(void) { return an_enabled; }
 
 // Hann window, Q15; 32 band centres, 2*cos(w) in Q14
 static const uint16_t an_hann[512] = {

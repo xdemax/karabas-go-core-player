@@ -10,6 +10,7 @@ int fpga_mod_start(const play_src_t *src, uint32_t size, play_progress_t progres
 void fpga_mod_service(void);
 int fpga_mod_active(void);
 int fpga_mod_finished(void);
+const char *s3m_fpga_debug(void);
 void fpga_mod_stop(void);
 const char *fpga_mod_error(void);
 const char *fpga_mod_title(void);

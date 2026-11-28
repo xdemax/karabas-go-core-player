@@ -110,6 +110,7 @@ static void view_fill(int audio) {
   {
     const char *d = it_fpga_debug();
     if (!d || !d[0]) d = fpga_xm_debug();
+    if (!d || !d[0]) d = s3m_fpga_debug();
     if (d && d[0]) {
       char *q = dbg_all;
       while (*d && q < dbg_all + (int) sizeof(dbg_all) - 1) *q++ = *d++;
@@ -525,7 +526,7 @@ void player_run(void) {
       if (log_enabled && plog_is_open()) {
         plog_num((uint32_t) ((R_US - np_start) / 1000000u));
         plog_str("s ");
-        { const char *d = it_fpga_debug(); if (!d || !d[0]) d = fpga_xm_debug(); if (d && d[0]) { plog_str(d); plog_str(" "); } }
+        { const char *d = it_fpga_debug(); if (!d || !d[0]) d = fpga_xm_debug(); if (!d || !d[0]) d = s3m_fpga_debug(); if (d && d[0]) { plog_str(d); plog_str(" "); } }
         plog_str("mix="); plog_num(wr);
         plog_str(" u=");   plog_num(audio_under());
         plog_str(" pos="); plog_num(info_pos_cur());
