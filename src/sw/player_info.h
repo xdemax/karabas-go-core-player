@@ -33,6 +33,7 @@ typedef struct {
   uint32_t ms;
 } info_note_t;
 void info_note(int ch, int note, int ins, int vol);
+uint32_t info_note_seq(void);                 // a monotonic counter of the notes published
 int  info_notes(info_note_t *out, int max);   // oldest -> newest
 uint32_t info_now_ms(void);
 

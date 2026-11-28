@@ -129,6 +129,28 @@ int fs_list_alloc(const char *path, fs_entry_t **out, fs_keep_t keep, fs_idle_t 
   return n;
 }
 
+int fs_save_file(const char *path, const void *buf, uint32_t n) {
+  char p[FS_PATH_MAX + 8];
+  FIL f;
+  UINT w = 0;
+  full(path, p, sizeof p);
+  if (f_open(&f, p, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return -2;
+  if (f_write(&f, buf, n, &w) != FR_OK || w != n) { f_close(&f); return -4; }
+  f_close(&f);
+  return 0;
+}
+
+int fs_load_file(const char *path, void *buf, uint32_t cap) {
+  char p[FS_PATH_MAX + 8];
+  FIL f;
+  UINT r = 0;
+  full(path, p, sizeof p);
+  if (f_open(&f, p, FA_READ) != FR_OK) return -2;
+  if (f_read(&f, buf, cap, &r) != FR_OK) { f_close(&f); return -4; }
+  f_close(&f);
+  return (int) r;
+}
+
 int fs_open(const char *path, FIL *f) {
   char p[FS_PATH_MAX + 3];
   if (fs_mount() != 0) return -1;

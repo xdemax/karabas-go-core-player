@@ -1,111 +1,55 @@
-// The player's own state in the kgo2 file /config/musicplayer.ini (SD1, written by the firmware):
-// [player] dir=..., file=..., volume=...
+// The player's own UI settings, kept in /musicplayer.cfg on the card the core owns:
+//   spec=<0..3>   the analyzer style
+//   chan=<0..5>   the channel-bar effect
+//   vol=<0..64>
+// The file is small and rewritten on change; no firmware/RPC dependency.
 #include <string.h>
-#include <stdlib.h>
 #include "settings.h"
-#include "rpc.h"
+#include "fs.h"
 
-#define SECT "player"
+#define PATH "/musicplayer.cfg"
 
-static char *put(char *p, const char *s) {
-  while (s && *s) *p++ = *s++;
-  *p++ = 0;
-  return p;
+static int parse(const char *b, const char *key, int *out) {
+  const char *p = b;
+  size_t kl = strlen(key);
+  while (*p) {
+    const char *e = p;
+    while (*e && *e != '\n') e++;
+    if (!strncmp(p, key, kl)) {
+      int v = 0;
+      const char *q = p + kl;
+      while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0');
+      *out = v;
+      return 1;
+    }
+    p = *e ? e + 1 : e;
+  }
+  return 0;
 }
 
-static void copy(char *d, int cap, const char *s) {
-  int i = 0;
-  for (; s && s[i] && i < cap - 1; i++) d[i] = s[i];
-  if (cap > 0) d[i] = 0;
-}
-
-static int get_value(const uint8_t **q, const uint8_t *end, char *out, int cap) {
-  if (*q >= end) return 0;
-  int found = *(*q)++;
-  const char *s = (const char *) *q;
-  while (*q < end && **q) (*q)++;
-  if (*q < end) (*q)++;
-  if (found) copy(out, cap, s);
-  return found;
+int settings_load(int *spec_style, int *chan_style, int *volume) {
+  char b[96];
+  int n = fs_load_file(PATH, b, sizeof(b) - 1);
+  int v;
+  if (n <= 0) return -1;
+  b[n] = 0;
+  if (parse(b, "spec=", &v) && v >= 0 && v <= 3) *spec_style = v;
+  if (parse(b, "chan=", &v) && v >= 0 && v <= 5) *chan_style = v;
+  if (parse(b, "vol=", &v) && v >= 0 && v <= 64) *volume = v;
+  return 0;
 }
 
 static char *put_num(char *p, int v) {
-  char b[8], *q = b;
-  if (v < 0) v = 0;
-  if (v >= 100) { *q++ = (char) ('0' + (v / 100) % 10); }
-  if (v >= 10) { *q++ = (char) ('0' + (v / 10) % 10); }
-  *q++ = (char) ('0' + v % 10);
-  *q = 0;
-  return put(p, b);
+  if (v > 99) v = 99;
+  if (v >= 10) *p++ = (char) ('0' + v / 10);
+  *p++ = (char) ('0' + v % 10);
+  return p;
 }
 
-int settings_load(char *dir, int dir_cap, char *file, int file_cap, int *volume,
-                  int *spec_style, int *chan_style) {
-  if (dir_cap > 0) copy(dir, dir_cap, "/");
-  if (file_cap > 0) file[0] = 0;
-  *volume = -1;
-  if (!rpc_enabled()) return -1;
-
-  char req[96], *p = req;
-  p = put(p, "1");
-  p = put(p, SECT); p = put(p, "dir");
-  p = put(p, SECT); p = put(p, "file");
-  p = put(p, SECT); p = put(p, "volume");
-  p = put(p, SECT); p = put(p, "spec");
-  p = put(p, SECT); p = put(p, "chan");
-  uint8_t resp[192];
-  uint16_t rn = 0;
-  int rc = rpc_call(RPC_CFG, 0, req, (uint16_t) (p - req), resp, sizeof(resp), &rn, 1500);
-  if (rc != RPC_OK) return rc;
-
-  char v[96];
-  const uint8_t *q = resp, *end = resp + rn;
-  v[0] = 0;
-  if (get_value(&q, end, v, sizeof(v)) && v[0] == '/') copy(dir, dir_cap, v);
-  v[0] = 0;
-  if (get_value(&q, end, v, sizeof(v))) copy(file, file_cap, v);
-  v[0] = 0;
-  if (get_value(&q, end, v, sizeof(v)) && v[0]) {
-    int n = atoi(v);
-    if (n < 0) n = 0;
-    if (n > 64) n = 64;
-    *volume = n;
-  }
-  v[0] = 0;
-  if (get_value(&q, end, v, sizeof(v)) && v[0]) {
-    int n = atoi(v);
-    if (n >= 0 && n <= 3) *spec_style = n;
-  }
-  v[0] = 0;
-  if (get_value(&q, end, v, sizeof(v)) && v[0]) {
-    int n = atoi(v);
-    if (n >= 0 && n <= 5) *chan_style = n;
-  }
-  return 0;
-}
-
-int settings_save(const char *dir, const char *file, int volume,
-                  int spec_style, int chan_style) {
-  if (!rpc_enabled()) return -1;
-  char num[8], *q = num;
-  if (volume < 0) volume = 0;
-  if (volume > 64) volume = 64;
-  if (volume >= 10) *q++ = (char) ('0' + volume / 10);
-  *q++ = (char) ('0' + volume % 10);
-  *q = 0;
-
-  char req[384], *p = req;
-  p = put(p, "1");
-  p = put(p, SECT); p = put(p, "dir");  p = put(p, dir ? dir : "/");
-  p = put(p, SECT); p = put(p, "file"); p = put(p, file ? file : "");
-  p = put(p, SECT); p = put(p, "volume"); p = put(p, num);
-  p = put(p, SECT); p = put(p, "spec"); p = put_num(p, spec_style);
-  p = put(p, SECT); p = put(p, "chan"); p = put_num(p, chan_style);
-  uint8_t resp[16];
-  uint16_t rn = 0;
-  int rc = rpc_call(RPC_CFG, 1, req, (uint16_t) (p - req), resp, sizeof(resp), &rn, 1500);
-  if (rc != RPC_OK) return rc;
-  // file 1 is written at once by the firmware; SAVE is kept for a staged implementation
-  rpc_call(RPC_CFG, 2, "1", 2, resp, sizeof(resp), &rn, 1500);
-  return 0;
+int settings_save(int spec_style, int chan_style, int volume) {
+  char b[48], *p = b;
+  memcpy(p, "spec=", 5); p += 5; p = put_num(p, spec_style); *p++ = '\n';
+  memcpy(p, "chan=", 5); p += 5; p = put_num(p, chan_style); *p++ = '\n';
+  memcpy(p, "vol=", 4);  p += 4; p = put_num(p, volume);     *p++ = '\n';
+  return fs_save_file(PATH, b, (uint32_t) (p - b));
 }

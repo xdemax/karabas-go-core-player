@@ -13,6 +13,7 @@ static uint32_t mem_file_addr, mem_file_size, mem_pcm_addr, mem_pcm_size;
 
 static info_note_t notes[INFO_NOTE_RING];
 static int note_wr, note_n;
+static uint32_t note_seq;
 
 static int32_t level_l, level_r, peak_l, peak_r;
 static uint8_t vu[FMT_CHANNELS];
@@ -27,6 +28,7 @@ void info_reset(void)
   mem_file_addr = mem_file_size = mem_pcm_addr = mem_pcm_size = 0;
   info_audio_reset();
   note_wr = note_n = 0;
+  note_seq = 0;
 }
 
 void info_begin(void)
@@ -97,6 +99,8 @@ void info_mem_get(uint32_t *file_addr, uint32_t *file_size,
 
 uint32_t info_now_ms(void) { return (R_US - start_us) / 1000u; }
 
+uint32_t info_note_seq(void) { return note_seq; }
+
 void info_note(int ch, int note, int ins, int vol)
 {
   if (ch < 0 || ch >= FMT_CHANNELS) return;
@@ -110,6 +114,7 @@ void info_note(int ch, int note, int ins, int vol)
   notes[note_wr].cmd = 0;
   notes[note_wr].par = 0;
   notes[note_wr].ms = info_now_ms();
+  note_seq++;
   note_wr = (note_wr + 1) % INFO_NOTE_RING;
   if (note_n < INFO_NOTE_RING) note_n++;
 }

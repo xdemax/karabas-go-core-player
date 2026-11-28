@@ -30,6 +30,7 @@ typedef struct {
   uint32_t len, loop, llen;   // in samples, 8-bit data
   uint8_t vol, pan, ltype;    // ltype: 0 none, 1 forward, 2 ping-pong
   uint8_t stereo;             // the XM sample type bit 5 (not supported)
+  uint8_t peak;               // max |int8| of the decoded sample (the VU base)
   uint8_t hw_shift;           // the hardware copy is decimated by 1 << hw_shift
   int8_t ft, rel;
 } xsmp_t;
@@ -424,15 +425,13 @@ static void chan_update_vol(xchan_t *ch, int c) {
   ch->mix_vol = v;
   ch->lgain = v * (255 - ch->pan);
   ch->rgain = v * ch->pan;
-  int vu = 0;
-  if (ch->active && v && ch->data && ch->len) {
-    uint32_t idx = ch->pos >> 16;
-    if (idx >= ch->len) idx = ch->loop < ch->len ? ch->loop : 0;
-    int s = (int8_t) ch->data[idx];
-    vu = (s < 0 ? -s : s) * v >> 5;
+  {
+    int vu = 0;
+    if (ch->active && v && ch->data && ch->len && ch->smp >= 0 && ch->smp < X.nsmp)
+      vu = (int) X.smp[ch->smp].peak * v >> 5;
     if (vu > 255) vu = 255;
+    X.vu[c] = (uint8_t) vu;
   }
-  X.vu[c] = (uint8_t) vu;
 }
 
 static void apply_tick(void) {
@@ -1502,6 +1501,15 @@ static int parse_xm(uint32_t size) {
         s->ft = ft;
         s->rel = (int8_t) h[16];
         sample_decode(s, (uint8_t *) (X.mod + dpos), ln, bits);
+        {
+          int pk = 0;
+          for (int q = 0; q < (int) s->len; q++) {
+            int v = (int8_t) s->data[q];
+            if (v < 0) v = -v;
+            if (v > pk) pk = v;
+          }
+          s->peak = (uint8_t) pk;
+        }
         X.nsmp++;
         ins->nsmp++;
         dpos += ln;

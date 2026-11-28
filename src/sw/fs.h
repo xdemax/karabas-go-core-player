@@ -24,5 +24,7 @@ int fs_list_alloc(const char *path, fs_entry_t **out, fs_keep_t keep, fs_idle_t 
 void fs_free_names(fs_entry_t *list, int n);              // the names of a fs_list() array
 void fs_free_list(fs_entry_t *list, int n);               // fs_list_alloc(): names and the array
 int fs_open(const char *path, FIL *f);                     // FA_READ
+int fs_save_file(const char *path, const void *buf, uint32_t n);  // create/overwrite
+int fs_load_file(const char *path, void *buf, uint32_t cap);      // returns the bytes read
 int fs_dir_exists(const char *path);                       // 1: the directory opens
 void fs_path_up(char *path);                               // "/a/b" -> "/a"

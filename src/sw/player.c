@@ -215,8 +215,7 @@ static uint32_t settings_us;
 
 /* Persist the UI choices in /config/musicplayer.ini (the firmware rewrites it). */
 static void save_settings(void) {
-  const char *name = (br.nent && br.sel >= 0 && br.sel < br.nent) ? br.ent[br.sel].name : "";
-  settings_save(br.path, name, volume_setting, spec_style, chan_style);
+  settings_save(spec_style, chan_style, volume_setting);
 }
 
 static void np_begin(const fmt_module_t *m, const char *name) {
@@ -376,6 +375,7 @@ static void key(key_ev_t *e) {
       {
         int modes = (view_ch > 4) ? 3 : 4;
         spec_style = (spec_style + 1) % modes;
+        settings_dirty = 1; settings_us = R_US;
         static const char *nm[4] = { "analyzer: LED", "analyzer: solid", "analyzer: mirror",
                                      "analyzer: tracker notes" };
         status(nm[spec_style]);
@@ -402,6 +402,7 @@ static void key(key_ev_t *e) {
       if (v > 64) v = 64;
       volume_setting = v;
       fmt_set_volume(v);
+      settings_dirty = 1; settings_us = R_US;
       char b[20], *q = str_cpy(b, "volume ");
       u2s(q, (uint32_t) v, 0);
       status(b);
@@ -464,9 +465,8 @@ void player_run(void) {
   spi_div(2);
   fmt_init();
   {
-    char sd[FS_PATH_MAX], sf[FS_NAME_MAX];
     int sv = -1, sp = spec_style, ch = chan_style;
-    if (settings_load(sd, sizeof sd, sf, sizeof sf, &sv, &sp, &ch) == 0) {
+    if (settings_load(&sp, &ch, &sv) == 0) {
       spec_style = sp;
       chan_style = ch;
       if (sv >= 0) volume_setting = sv;
@@ -516,6 +516,7 @@ void player_run(void) {
     if (raw != osd_raw && raw < 16) {
       osd_raw = raw;
       volume_setting = osd_vol[raw];
+      settings_dirty = 1; settings_us = R_US;
       if (playing) fmt_set_volume(volume_setting);
     }
     if ((uint32_t) (R_US - mix_t0) >= 1000000u) {
