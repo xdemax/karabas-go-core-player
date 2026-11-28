@@ -1697,15 +1697,7 @@ static void xm_hw_analysis(void)
 
 void fpga_xm_audio(fmt_audio_t *o) {
 #if IT_HW_MIX
-  if (xm_hw) {
-    uint32_t lv;
-    xm_hw_analysis();               /* renders a 512-sample block for the bands */
-    lv = MIX_LEVEL;                 /* the RTL tap: the real output peak */
-    X.last_l = (int32_t) (lv & 0xFFFFu);
-    X.last_r = (int32_t) (lv >> 16);
-    if (X.last_l > X.peak_l) X.peak_l = X.last_l;
-    if (X.last_r > X.peak_r) X.peak_r = X.last_r;
-  }
+  if (xm_hw) xm_hw_analysis();      /* renders a 512-sample block for the bands */
 #endif
   o->level_l = X.last_l;
   o->level_r = X.last_r;

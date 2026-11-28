@@ -69,6 +69,17 @@ static void view_fill(int audio) {
     spectrum_on = fi.channels <= HEAVY_CHANNELS;
     fmt_set_analysis(spectrum_on);
     fmt_audio(&fa);
+    /* One level source for every format: the tap on the DAC FIFO write
+       (see menu_soc.v, 0x110). The format's own estimate is only a fallback
+       for bitstreams without the tap. */
+    {
+      uint32_t lv = MIX_LEVEL;
+      int32_t l = (int32_t) (lv & 0xFFFFu), r = (int32_t) (lv >> 16);
+      fa.level_l = l;
+      fa.level_r = r;
+      if (l > fa.peak_l) fa.peak_l = l;
+      if (r > fa.peak_r) fa.peak_r = r;
+    }
   }
 
   V.path = br.path;

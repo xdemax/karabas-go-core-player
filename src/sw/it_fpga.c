@@ -958,12 +958,7 @@ static void it_hw_analysis(void)
 
 void it_fpga_audio(fmt_audio_t *o) {
 #if IT_HW_MIX
-  if (it_hw) {
-    uint32_t lv;
-    it_hw_analysis();               /* renders a block for the analyzer bands */
-    lv = MIX_LEVEL;                 /* the RTL tap: the real output peak */
-    info_level((int32_t) (lv & 0xFFFFu), (int32_t) (lv >> 16));
-  }
+  if (it_hw) it_hw_analysis();      /* renders a block for the analyzer bands */
 #endif
   info_audio_get(o);
   o->volume = it_volume;

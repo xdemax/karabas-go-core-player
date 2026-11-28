@@ -648,10 +648,14 @@ wire aud_sid_we = aud_tick && sid_active;
 wire aud_mix_we = mix_out_valid && mix_out_ready;
 wire aud_any_we = aud_we || aud_sid_we || aud_mix_we;
 
-/* Output level tap: the peak |mix_l|/|mix_r| with a ~85 ms decay, so the CPU
-   (30 Hz UI) reads a real meter value instead of guessing from the voices.
-   Read 0x110 -> {peak_r, peak_l}. Two pipeline stages (the frame, then the
-   decayed peak) keep this logic off the mixer's critical paths. */
+wire [31:0] aud_wdat_m = sid_active ? {sid_l, sid_r} :
+                         aud_mix_we ? {mix_l, mix_r} : aud_wdat;
+
+/* Universal output level tap: everything that goes into the DAC FIFO, whatever
+   its source (HW mixer, SID, AY, CPU). The peak has a ~85 ms decay; the CPU
+   reads it at 0x110 as {peak_r, peak_l} and needs no per-format estimate.
+   Two register stages keep this off every source's critical path. */
+wire        tap_we = aud_any_we && !aud_full;
 reg  [15:0] tap_l, tap_r;
 reg  [15:0] mix_peak_l, mix_peak_r;
 reg  [15:0] mix_dec_l, mix_dec_r;
@@ -665,17 +669,15 @@ always @(posedge clk) begin
 		mix_peak_r <= 16'd0;
 		mix_dec_l <= 16'd0;
 		mix_dec_r <= 16'd0;
-	end else if (aud_mix_we) begin
-		tap_l <= mix_l;
-		tap_r <= mix_r;
+	end else if (tap_we) begin
+		tap_l <= aud_wdat_m[31:16];
+		tap_r <= aud_wdat_m[15:0];
 		mix_dec_l <= mix_peak_l - (mix_peak_l >> 12);
 		mix_dec_r <= mix_peak_r - (mix_peak_r >> 12);
 		mix_peak_l <= (tap_abs_l > mix_dec_l) ? tap_abs_l : mix_dec_l;
 		mix_peak_r <= (tap_abs_r > mix_dec_r) ? tap_abs_r : mix_dec_r;
 	end
 end
-wire [31:0] aud_wdat_m = sid_active ? {sid_l, sid_r} :
-                         aud_mix_we ? {mix_l, mix_r} : aud_wdat;
 
 kg_sdpram #(.DW(32), .AW(AUD_W)) aud_ram (
 	.clka(clk), .wea(aud_any_we && !aud_full), .addra(aud_wr), .dina(aud_wdat_m),
