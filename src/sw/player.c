@@ -210,6 +210,9 @@ static void np_copy(const fmt_module_t *m, const char *name) {
   np_title[i] = 0;
 }
 
+static int settings_dirty;
+static uint32_t settings_us;
+
 /* Persist the UI choices in /config/musicplayer.ini (the firmware rewrites it). */
 static void save_settings(void) {
   const char *name = (br.nent && br.sel >= 0 && br.sel < br.nent) ? br.ent[br.sel].name : "";
@@ -364,7 +367,7 @@ static void key(key_ev_t *e) {
       static const char *nm[6] = { "channels: plain", "channels: peak", "channels: flash",
                                    "channels: gradient", "channels: mirror", "channels: colour" };
       chan_style = (chan_style + 1) % 6;
-      save_settings();
+      settings_dirty = 1; settings_us = R_US;
       status(nm[chan_style]);
       draw_view();
       return;
@@ -502,6 +505,10 @@ void player_run(void) {
       uint8_t keys[6] = { (uint8_t) (k0 >> 8), (uint8_t) (k0 >> 16), (uint8_t) (k0 >> 24),
                           (uint8_t) k1, (uint8_t) (k1 >> 8), (uint8_t) (k1 >> 16) };
       for (int i = 0; i < 6; i++) if (keys[i] == K_F12) core_reset();
+    }
+    if (settings_dirty && (uint32_t) (R_US - settings_us) > 800000u) {
+      settings_dirty = 0;
+      save_settings();
     }
     fmt_service();
     if (playing && fmt_volume() != volume_setting) fmt_set_volume(volume_setting);

@@ -894,6 +894,7 @@ static void mir_zone(int bx, int a, int b, int down) {
 
 static void update_spectrum_alt(const player_view_t *v) {
   int center = SP_BASE - SP_H / 2;
+  int gy[3] = { SP_BASE - 40, SP_BASE - 80, SP_BASE - 120 };
   for (int i = 0; i < SP_BARS; i++) {
     int si = (i * (FMT_BANDS - 1)) / (SP_BARS - 1);
     int t = v->bands[si];
@@ -909,31 +910,23 @@ static void update_spectrum_alt(const player_view_t *v) {
     if (t > nv) nv = t;
     else { nv -= 14; if (nv < t) nv = t; }
     disp_bands[i] = nv;
-    int peak = peak_bands[i];
-    if (nv > peak) { peak = nv; peak_hold[i] = 6; }
-    else if (peak_hold[i] > 0) peak_hold[i]--;
-    else { peak -= 4; if (peak < nv) peak = nv; }
-    if (peak < 0) peak = 0;
-    peak_bands[i] = peak;
 
     int bx = SP_X + i * SP_STEP;
-    int oh = old * SP_H / 255 / 2;
     int nh = nv * SP_H / 255 / 2;
 
-    if (cap_lo[i] > 0) {
-      spec_erase_col(bx, center - cap_lo[i], center - cap_lo[i] + 1);
-      spec_erase_col(bx, center + cap_lo[i] - 1, center + cap_lo[i]);
-      cap_lo[i] = 0;
-    }
-    if (nh > oh) { mir_zone(bx, oh, nh, 0); mir_zone(bx, oh, nh, 1); }
-    else if (nh < oh) {
-      spec_erase_col(bx, center - oh, center - nh);
-      spec_erase_col(bx, center + nh, center + oh);
+    /* Repaint the whole column every frame: an incremental erase of the mirror
+       and its caps left alternating frames with stale pixels (the flicker). */
+    gfx_fill(bx, center - SP_H / 2, SP_BW, SP_H, c_panel);
+    for (int g = 0; g < 3; g++)
+      if (gy[g] >= center - SP_H / 2 && gy[g] < center + SP_H / 2)
+        gfx_fill(bx, gy[g], SP_BW, 1, c_grid);
+    if (nh > 0) {
+      mir_zone(bx, 0, nh, 0);
+      mir_zone(bx, 0, nh, 1);
     }
     if (nh > 1) {
       gfx_fill(bx, center - nh - 1, SP_BW, 1, c_spec);
       gfx_fill(bx, center + nh, SP_BW, 1, c_spec);
-      cap_lo[i] = nh + 1;
     }
   }
 }
