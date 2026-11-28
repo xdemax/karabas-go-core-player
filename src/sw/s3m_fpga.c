@@ -486,7 +486,7 @@ static void s3m_tick_effects(s3m_module_t *m) {
       }
     }
     if (eff == 0x08 || eff == 0x0B) {              /* Hxy/Kxy vibrato on the period */
-      if (!tick) {
+      if (!tick && eff == 0x08) {                  /* Kxy's parameter is the volume slide */
         if (par >> 4) v->vib_speed = (par & 0xF0) >> 2;
         if (par & 15) v->vib_depth = par & 15;
       }
@@ -597,6 +597,7 @@ static int s3m_seq_tick(void) {
     for (int i = 0; i < m->chn; i++) {
       m->vox[i].eff = 0;
       m->vox[i].cut_tick = -1;
+      m->vox[i].note_delay = -1;   /* an SDx this row never reached its tick */
     }
     uint8_t ord_idx = m->orders[m->order];
     if (ord_idx < 0xFF && ord_idx < m->npat && m->pat[ord_idx].data) {

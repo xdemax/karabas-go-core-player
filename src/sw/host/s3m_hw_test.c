@@ -259,6 +259,43 @@ static void test_effects(void)
   s3m_seq_tick();                                   /* tick 2 */
   CHECK(s3m_mod.vox[0].vol_out == 0, "SC2 must cut at tick 2");
 
+  // SDx with x >= speed never plays: it must not stay armed into a later row
+  rows_default(0xFF);
+  pat_rows[0][0] = 0x40; pat_rows[0][1] = 1; pat_rows[0][3] = 0x13; pat_rows[0][4] = 0xD6;
+  pat_rows[1][3] = 0x01; pat_rows[1][4] = 0x08;     /* A08: 8 ticks in the next row */
+  seq_setup(4);
+  seq_run(4);                                       /* row 0: ticks 0..3, no note */
+  CHECK(!s3m_mod.vox[0].active, "SD6 must not play in a 4-tick row");
+  seq_run(7);                                       /* row 1: ticks 0..6 under speed 8 */
+  CHECK(!s3m_mod.vox[0].active, "a stale SDx must not fire in the next row");
+
+  // Kxy keeps the vibrato parameters of the last Hxy (its parameter is the slide)
+  rows_default(0xFF);
+  seq_setup(6);
+  {
+    s3m_voice_t *v = &s3m_mod.vox[0];
+    v->active = 1; v->vol = 64; v->vol_out = 64; v->smp = 0;
+    v->vib_speed = 7; v->vib_depth = 3;
+    v->eff = 0x0B; v->par = 0x35;                   /* K35: +3 volume, 5 not a depth */
+    s3m_mod.tick = 0;
+    s3m_tick_effects(&s3m_mod);
+    CHECK(v->vib_speed == 7 && v->vib_depth == 3,
+          "Kxy must not overwrite the vibrato: %d/%d", v->vib_speed, v->vib_depth);
+    s3m_mod.tick = 1;
+    s3m_tick_effects(&s3m_mod);
+    CHECK(v->vol == 64, "K35 must not slide without a D part");
+    v->eff = 0x08; v->par = 0x24;                   /* H24 sets it */
+    s3m_mod.tick = 0;
+    s3m_tick_effects(&s3m_mod);
+    CHECK(v->vib_speed == 8 && v->vib_depth == 4, "Hxy sets the vibrato: %d/%d",
+          v->vib_speed, v->vib_depth);
+    v->eff = 0x0B; v->par = 0x35;
+    s3m_mod.tick = 0;
+    s3m_tick_effects(&s3m_mod);
+    CHECK(v->vib_speed == 8 && v->vib_depth == 4,
+          "Kxy after Hxy must keep 8/4, got %d/%d", v->vib_speed, v->vib_depth);
+  }
+
   // per-tick effects driven directly: D, I tremor, R tremolo, Q retrig
   rows_default(0xFF);
   seq_setup(6);
