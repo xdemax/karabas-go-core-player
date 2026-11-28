@@ -548,6 +548,8 @@ static void it_release(void) {
 /* Walk the song once without mixing: run ticks until the end or until an order repeats
  * (a real loop). This gives the true length in ms instead of "orders / total orders",
  * which made the progress bar jump when the song uses order jumps. */
+static int it_len_loop;   /* the probe stopped on a repeated order: the song loops */
+
 static uint32_t it_probe_duration(it_player_t *p, uint32_t rate)
 {
   uint8_t seen[32];
@@ -563,7 +565,7 @@ static uint32_t it_probe_duration(it_player_t *p, uint32_t rate)
     if (o != last) {                       /* an order spans many ticks */
       if (o >= 0 && o < 256) {
         uint8_t bit = (uint8_t) (1u << (o & 7));
-        if (seen[o >> 3] & bit) break;     /* back to an order we already played: loop */
+        if (seen[o >> 3] & bit) { it_len_loop = 1; break; }  /* a repeated order: the song loops */
         seen[o >> 3] |= bit;
       }
       last = o;
@@ -638,6 +640,7 @@ int it_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress
   cfg.out_gain = 112;
   it_cfg = cfg;
   it_player_init(&it_pl, &it_mod, &it_cfg);
+  it_len_loop = 0;
   info_track_ms(0, it_probe_duration(&it_pl, it_mixrate));
   it_player_init(&it_pl, &it_mod, &it_cfg);   /* undo the probe */
   it_elapsed_rem = 0;
@@ -863,6 +866,14 @@ void it_fpga_service(void) {
      ~0.5 s) the player killed it after total+1.5 s and jumped to the next file.
      A song now ends only when the replayer says so. */
   if (it_pl.finished) {
+    it_active = 0;
+    it_ended = 1;
+  }
+  /* A module that jumps back to an order it already played loops forever. The
+     probe measured one pass, so stop after it (with a small margin): the bar
+     and the playback then agree. Songs that really finish are left alone. */
+  if (!it_ended && it_len_loop && info_total_ms() &&
+      info_elapsed_ms() > info_total_ms() + 1500u) {
     it_active = 0;
     it_ended = 1;
   }
