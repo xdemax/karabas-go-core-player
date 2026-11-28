@@ -483,18 +483,9 @@ static void it_hw_service(void)
     if (it_pl.finished) break;
   }
 
-  /* no mixer tap exists: level/peak are an estimate from the voice volumes,
-     the per-channel VU bars below are exact (they come from the replayer) */
-  {
-    int iv = 0, i;
-    for (i = 0; i < it_pl.nv_hi; i++) {
-      const it_voice_t *x = &it_pl.vox[i];
-      if (x->state == IT_VS_FREE || x->state == IT_VS_DYING) continue;
-      if (x->out_vol > iv) iv = x->out_vol;
-    }
-    if (iv > 256) iv = 256;
-    info_level(iv << 7, iv << 7);
-  }
+  /* The level/peak come from the analysis block rendered in it_fpga_audio()
+     (it_hw_analysis). The old "loudest out_vol << 7" estimate pinned the meter
+     at full scale whenever any voice played, so it never rose or fell. */
   info_track_ms(it_hw_elapsed_us / 1000u, info_total_ms());
 }
 
