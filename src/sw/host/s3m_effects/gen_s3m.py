@@ -26,16 +26,16 @@ LOOP = 64
 SAMPLE_RATE = 48000
 
 
-def sample_bytes(kind="sine", amp=100):
+def sample_bytes(kind="sine", length=LOOP, amp=100):
     if kind == "stereo":
-        base = sample_bytes("sine", amp)
+        base = sample_bytes("sine", length, amp)
         return base + base          # S3M stereo: L block then R block
     out = bytearray()
-    for i in range(LOOP):
+    for i in range(length):
         if kind == "square":
-            v = amp if i < LOOP // 2 else -amp
+            v = amp if (i % length) < length // 2 else -amp
         else:
-            v = int(round(amp * math.sin(2.0 * math.pi * i / LOOP)))
+            v = int(round(amp * math.sin(2.0 * math.pi * i / length)))
         out.append((v + 128) & 0xFF)     # ffi=2: unsigned 8-bit PCM
     return bytes(out)
 
@@ -66,7 +66,7 @@ def row_bytes(cells, chn=1):
     return bytes(data)
 
 
-def build_case(name, rows, patterns=None, orders=None, sample="sine"):
+def build_case(name, rows, patterns=None, orders=None, sample="sine", spec=None):
     """rows: list of (note, eff, par) for pattern 0. patterns: extra patterns.
 
     Every pattern is padded to 64 rows (ST3 has fixed 64-row patterns).
@@ -90,14 +90,21 @@ def build_case(name, rows, patterns=None, orders=None, sample="sine"):
     if orders is None:
         orders = list(range(len(pats)))
     orders = list(orders) + [0xFF]
-    return make_s3m(name, pat_blocks, orders, sample)
+    return make_s3m(name, pat_blocks, orders, sample, spec)
 
 
-def make_s3m(title, pat_blocks, orders, sample_kind="sine"):
+def make_s3m(title, pat_blocks, orders, sample_kind="sine", spec=None):
+    spec = spec or {}
+    smp_len = int(spec.get("len", LOOP))
+    loop_start = int(spec.get("loop_start", 0))
+    loop_end = int(spec.get("loop_end", smp_len))
+    c5 = int(spec.get("c5", C2SPD))
+    mv = int(spec.get("mv", 0))
+    cwtv = int(spec.get("cwtv", 0x1320))
     npat = len(pat_blocks)
     insnum = 1
     ordnum = len(orders)
-    pcm = sample_bytes(sample_kind)
+    pcm = sample_bytes(sample_kind, smp_len)
     stereo = sample_kind == "stereo"
 
     hdr = bytearray(0x60)
@@ -107,13 +114,13 @@ def make_s3m(title, pat_blocks, orders, sample_kind="sine"):
     hdr[0x1D] = 0x10
     struct.pack_into("<HHH", hdr, 0x20, ordnum, insnum, npat)
     struct.pack_into("<H", hdr, 0x26, 0)          # flags
-    struct.pack_into("<H", hdr, 0x28, 0x1320)     # cwtv (ST3.20)
+    struct.pack_into("<H", hdr, 0x28, cwtv)       # cwtv (ST3.20 by default)
     struct.pack_into("<H", hdr, 0x2A, 2)          # ffi: unsigned 8-bit (newVersion)
     hdr[0x2C:0x30] = b"SCRM"
     hdr[0x30] = 64                                # global volume
     hdr[0x31] = SPEED
     hdr[0x32] = BPM
-    hdr[0x33] = 0                                 # master volume 0 -> libopenmpt mono preamp
+    hdr[0x33] = mv                                # master mix volume (0 = mono preamp)
     hdr[0x34] = 0
     hdr[0x35] = 0                                 # no default pan table
 
@@ -132,12 +139,12 @@ def make_s3m(title, pat_blocks, orders, sample_kind="sine"):
     ih = bytearray(80)
     ih[0] = 1
     ih[1:13] = b"SAMPLE.RAW\x00\x00"
-    struct.pack_into("<I", ih, 16, LOOP)
-    struct.pack_into("<I", ih, 20, 0)
-    struct.pack_into("<I", ih, 24, LOOP)
+    struct.pack_into("<I", ih, 16, smp_len)
+    struct.pack_into("<I", ih, 20, loop_start)
+    struct.pack_into("<I", ih, 24, loop_end)
     ih[28] = 64
     ih[31] = 1 | (2 if stereo else 0)             # looped, maybe stereo
-    struct.pack_into("<I", ih, 32, C2SPD)
+    struct.pack_into("<I", ih, 32, c5)
     ih[48:76] = b"SINE LOOP\x00".ljust(28, b"\x00")
     body += ih
 
@@ -178,9 +185,10 @@ C00 = (None, "C", 0x00)
 CASES = {}
 
 
-def add(name, rows, patterns=None, orders=None, sample="sine", note="", tags=None):
+def add(name, rows, patterns=None, orders=None, sample="sine", note="", tags=None,
+        spec=None):
     CASES[name] = dict(rows=rows, patterns=patterns, orders=orders,
-                       sample=sample, note=note, tags=tags or [])
+                       sample=sample, note=note, tags=tags or [], spec=spec)
 
 
 def eff_rows(letter, par, repeats=3, start=None):
@@ -286,6 +294,28 @@ add("SC3", [(N, None, 0), (None, "S", 0xC3), (N, None, 0), (N, None, 0), C00],
     note="SC3 note cut at tick 3")
 add("SC0", [(N, None, 0), (None, "S", 0xC0), (N, None, 0), (N, None, 0), C00],
     note="SC0 must not cut (ST3)")
+# ---- cases for the behaviours found while matching libopenmpt ----------
+# period table and octave arithmetic over the whole range
+add("OCTAVES", [(0x20, None, 0), (0x30, None, 0), (0x40, None, 0),
+                (0x50, None, 0), (0x60, None, 0), (0x70, None, 0), C00],
+    note="C-2..C-7: ST3 period table across octaves")
+# a loop with a non-zero start and a long note: the wrap must keep the fraction
+add("LOOPMID", [(0x40, None, 0)] + [(None, None, 0)] * 30,
+    note="2048-frame sample, loop 1024..2048, long note",
+    spec=dict(len=2048, loop_start=1024, loop_end=2048))
+# vibrato memory: H00 repeats the last parameters
+add("H00MEM", [(0x40, None, 0), (None, "H", 0x48), (None, "H", 0x00),
+               (None, "H", 0x00), (None, "H", 0x00), C00],
+    note="H48 then H00: vibrato memory")
+# surround on/off
+add("SURR", [(0x40, None, 0), (None, "S", 0x91), (None, "H", 0x44),
+             (0x44, None, 0), (None, "S", 0x90), (None, "H", 0x44), C00],
+    note="S91 surround on, S90 off")
+# the output period is clamped to 64: Fxx pushes way past it
+# (No synthetic period-limit case: libopenmpt's decision to cut a note whose
+#  period passes the minimum depends on tracker detection (kST3LimitPeriod),
+#  which a hand-made module cannot reproduce faithfully.  Real modules keep the
+#  period within range; the clamp itself is covered by s3m_hw_test.)
 add("SD2V", [(N, None, None, 40), (None, "S", 0xD2), (N, None, None, 20), C00],
     note="SD2 note delay with a volume column (the column must win)")
 add("M20N04", [(N, None, 0), (None, "M", 0x20), (None, "M", 0x00),
@@ -337,12 +367,12 @@ def simulate_segments(case):
 def write_case(outdir, name, sample_override=None):
     c = CASES[name]
     data = build_case(name, c["rows"], c["patterns"], c["orders"],
-                      sample_override or c["sample"])
+                      sample_override or c["sample"], c.get("spec"))
     os.makedirs(outdir, exist_ok=True)
     spath = os.path.join(outdir, name + ".s3m")
     with open(spath, "wb") as f:
         f.write(data)
-    info = dict(name=name, effect=c["note"], rows=c["rows"],
+    info = dict(name=name, effect=c["note"], rows=c["rows"], spec=c.get("spec"),
                 segments=simulate_segments(c), sample_rate=SAMPLE_RATE,
                 bpm=BPM)
     jpath = os.path.join(outdir, name + ".json")
