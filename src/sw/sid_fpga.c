@@ -60,6 +60,11 @@ typedef struct {
   uint8_t ad[3], sr[3];
   uint8_t env_state[3];       /* 0 off, 1 attack, 2 decay, 3 sustain, 4 release */
   uint32_t env[3];
+  /* OSC3 (0x1b) is the voice 3 phase MSB in the real chip.  The SoC exposes no
+   * SID read port, so the phase is advanced from the wall clock and the tuned
+   * frequency (freq steps of 1/2^24 per SID cycle, i.e. per microsecond). */
+  uint32_t osc3_phase, osc3_us;
+  int frame_hz;
   uint32_t sample_acc;
   uint32_t samples_per_tick;
   int hz;
@@ -160,11 +165,14 @@ no_loop:
 }
 
 /* The FPGA does not expose the voices, so the channel meters follow a model of the
- * ADSR envelope built from the registers the tune writes (a level, not just the gate). */
-static uint32_t sid_env_step(uint8_t nibble) {
+ * ADSR envelope built from the registers the tune writes (a level, not just the gate).
+ * The attack row is the 8580 table; decay and release go through the exponential
+ * counter and take about 3x as long for the same nibble, like the chip. */
+static uint32_t sid_env_step(uint8_t nibble, int exponential) {
   static const uint16_t ms[16] = { 2, 8, 16, 24, 38, 56, 68, 80,
                                    100, 250, 500, 800, 1000, 3000, 5000, 8000 };
   uint32_t t = ms[nibble & 15];
+  if (exponential) t *= 3u;
   uint32_t hz = sid.hz > 0 ? (uint32_t) sid.hz : 50u;
   return (65535u * 1000u) / (t * hz);
 }
@@ -172,9 +180,9 @@ static uint32_t sid_env_step(uint8_t nibble) {
 static void sid_env_tick(void) {
   for (int v = 0; v < 3; v++) {
     uint32_t sus = (uint32_t) (sid.sr[v] >> 4) * 4369u;   /* 0..65535 */
-    uint32_t atk = sid_env_step(sid.ad[v] >> 4);
-    uint32_t dec = sid_env_step(sid.ad[v] & 15);
-    uint32_t rel = sid_env_step(sid.sr[v] & 15);
+    uint32_t atk = sid_env_step(sid.ad[v] >> 4, 0);
+    uint32_t dec = sid_env_step(sid.ad[v] & 15, 1);
+    uint32_t rel = sid_env_step(sid.sr[v] & 15, 1);
     switch (sid.env_state[v]) {
       case 1:
         sid.env[v] += atk;
@@ -219,14 +227,16 @@ static void sid_io_write(uint16_t addr, uint8_t val) {
 
 static uint8_t sid_io_read(uint16_t addr) {
   uint32_t r = addr - 0xd400;
-  if (r == 0x1b) {                 /* OSC3: a random byte, as the noise source */
-    static uint32_t lfsr = 0x1d872b41u;
-    uint32_t bit = ((lfsr >> 22) ^ (lfsr >> 17) ^ lfsr) & 1u;
-    lfsr = (lfsr << 1) | bit;
-    return (uint8_t) (lfsr >> 8);
+  if (r == 0x1b) {                 /* OSC3: the voice 3 phase MSB */
+    uint32_t dt = R_US - sid.osc3_us;
+    sid.osc3_us = R_US;
+    uint32_t freq = (uint32_t) sid.shadow[0x0e] | ((uint32_t) sid.shadow[0x0f] << 8);
+    uint32_t p = sid.osc3_phase + freq * dt;      /* freq steps per SID cycle (us) */
+    sid.osc3_phase = p & 0xffffffu;
+    return (uint8_t) (sid.osc3_phase >> 16);
   }
-  if (r == 0x1c)                   /* ENV3: crude gate-derived envelope */
-    return sid.gate[2] ? 0xff : 0x00;
+  if (r == 0x1c)                   /* ENV3: the voice 3 envelope level */
+    return (uint8_t) (sid.env[2] >> 8);
   return 0;
 }
 
@@ -353,17 +363,23 @@ int sid_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
   sid.last_l = sid.last_r = 0;
   sid.peak_l = sid.peak_r = 0;
   memset(sid.vu, 0, sizeof(sid.vu));
-  /* PSID flags bits 2-3: 1 PAL, 2 NTSC. */
-  int hz = (((flags >> 2) & 3) == 2) ? 60 : 50;
-  if (is_rsid) hz = 60;                /* the RSID environment is CIA timer A at 60 Hz */
+  /* PSID flags bits 2-3: 1 PAL, 2 NTSC.  The same flag picks the CIA clock and
+   * the frame rate; RSID runs from the frame interrupt, so it follows the flag
+   * too (it used to be pinned to 60 Hz even on PAL). */
+  int ntsc = (((flags >> 2) & 3) == 2);
+  uint32_t cia_clock = ntsc ? 1022730u : 985248u;
+  int hz = ntsc ? 60 : 50;
   sid.samples_per_tick = (uint32_t) ((48000 + hz / 2) / hz);
   sid.hz = hz;
+  sid.frame_hz = hz;
   sid.last_us = R_US;
   sid.time_acc = 0;
   sid.sample_acc = 0;
   sid.sid_regs_written = 0;
   sid.play_calls = 0;
   sid.last_tap = 0;
+  sid.osc3_phase = 0;
+  sid.osc3_us = R_US;
   memset(sid.gate, 0, sizeof(sid.gate));
   memset(sid.ad, 0, sizeof(sid.ad));
   memset(sid.sr, 0, sizeof(sid.sr));
@@ -400,10 +416,12 @@ int sid_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
   }
 
   /* A CIA-timed song programs timer A; the latch tells the real interrupt rate.
-   * Without this every such tune played at a flat 60 Hz (wrong tempo). */
-  if (start_song >= 1 && start_song <= 32 && (speed & (1u << (start_song - 1)))) {
+   * Without this every such tune played at a flat 60 Hz (wrong tempo).  RSID
+   * sets its own CIA up in its init, which this player does not run, so keep
+   * the frame rate from the flags there. */
+  if (!is_rsid && start_song >= 1 && start_song <= 32 && (speed & (1u << (start_song - 1)))) {
     uint16_t latch = (uint16_t) (sid.cpu->mem[0xdc04] | (sid.cpu->mem[0xdc05] << 8));
-    int hz2 = latch ? (int) (985248u / ((uint32_t) latch + 1u)) : 60;
+    int hz2 = latch ? (int) (cia_clock / ((uint32_t) latch + 1u)) : 60;
     if (hz2 < 1) hz2 = 1;
     if (hz2 > 400) hz2 = 400;
     sid.hz = hz2;
@@ -595,7 +613,7 @@ void sid_fpga_info(fmt_info_t *o) {
   o->pattern = 0;
   o->row = 0;
   o->song_len = sid.songs;
-  o->speed = 50;
+  o->speed = sid.frame_hz ? sid.frame_hz : 50;
   o->bpm = 0;
   o->size = sid.size;
 }
