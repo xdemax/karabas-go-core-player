@@ -651,38 +651,32 @@ wire aud_any_we = aud_we || aud_sid_we || aud_mix_we;
 wire [31:0] aud_wdat_m = sid_active ? {sid_l, sid_r} :
                          aud_mix_we ? {mix_l, mix_r} : aud_wdat;
 
-/* Universal output level tap: everything that goes into the DAC FIFO, whatever
-   its source (HW mixer, SID, AY, CPU). The peak has a ~85 ms decay; the CPU
-   reads it at 0x110 as {peak_r, peak_l} and needs no per-format estimate.
-   Two register stages keep this off every source's critical path. */
+/* Universal output level: a one-pole average of |frame| (a VU, not a peak)
+   taken from everything that goes into the DAC FIFO - HW mixer, SID, AY or the
+   CPU. ~85 ms time constant at 48 kHz. Read 0x110 -> {avg_r, avg_l}.
+   Two register stages keep it off every source's critical path; it also decays
+   on the audio tick, so a track change does not leave the meter hanging. */
 wire        tap_we = aud_any_we && !aud_full;
 reg  [15:0] tap_l, tap_r;
-reg  [15:0] mix_peak_l, mix_peak_r;
-reg  [15:0] mix_dec_l, mix_dec_r;
+reg  [15:0] mix_avg_l, mix_avg_r;
 wire [15:0] tap_abs_l = tap_l[15] ? (~tap_l + 16'd1) : tap_l;
 wire [15:0] tap_abs_r = tap_r[15] ? (~tap_r + 16'd1) : tap_r;
+wire signed [16:0] mix_dl = $signed({1'b0, tap_abs_l}) - $signed({1'b0, mix_avg_l});
+wire signed [16:0] mix_dr = $signed({1'b0, tap_abs_r}) - $signed({1'b0, mix_avg_r});
 always @(posedge clk) begin
 	if (reset) begin
 		tap_l <= 16'd0;
 		tap_r <= 16'd0;
-		mix_peak_l <= 16'd0;
-		mix_peak_r <= 16'd0;
-		mix_dec_l <= 16'd0;
-		mix_dec_r <= 16'd0;
+		mix_avg_l <= 16'd0;
+		mix_avg_r <= 16'd0;
 	end else if (tap_we) begin
 		tap_l <= aud_wdat_m[31:16];
 		tap_r <= aud_wdat_m[15:0];
-		mix_dec_l <= mix_peak_l - (mix_peak_l >> 12);
-		mix_dec_r <= mix_peak_r - (mix_peak_r >> 12);
-		mix_peak_l <= (tap_abs_l > mix_dec_l) ? tap_abs_l : mix_dec_l;
-		mix_peak_r <= (tap_abs_r > mix_dec_r) ? tap_abs_r : mix_dec_r;
+		mix_avg_l <= mix_avg_l + (mix_dl >>> 12);
+		mix_avg_r <= mix_avg_r + (mix_dr >>> 12);
 	end else if (aud_tick) begin
-		/* no writes (track change, stop, loading): let the peak fall too, or
-		   the meter would hang at the previous track's level */
-		mix_peak_l <= mix_dec_l;
-		mix_peak_r <= mix_dec_r;
-		mix_dec_l <= mix_peak_l - (mix_peak_l >> 12);
-		mix_dec_r <= mix_peak_r - (mix_peak_r >> 12);
+		mix_avg_l <= mix_avg_l - (mix_avg_l >> 12);
+		mix_avg_r <= mix_avg_r - (mix_avg_r >> 12);
 	end
 end
 
@@ -1092,7 +1086,7 @@ always @(posedge clk) begin
 				default: ;
 			endcase
 		end else if (io_off == 12'h110) begin
-			io_dat <= { mix_peak_r, mix_peak_l };   // the mixer's output level tap
+			io_dat <= { mix_avg_r, mix_avg_l };     // the DAC output level (VU)
 		end else if (HW_MIXER != 0 && io_mix) begin
 			io_dat <= mix_rdat;                  // 0xE0..0xFC, mixer_mmio
 		end else if (HW_MIXER != 0 && io_ld) begin
