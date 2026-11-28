@@ -251,6 +251,12 @@ int main(void)
     ch->pan = 128;
     ch->lgain = 64 * 127;
     ch->rgain = 64 * 128;
+    /* the software mixer ramps to the target; measure the settled gain */
+    ch->cgl = ch->lgain;
+    ch->cgr = ch->rgain;
+    ch->tgain_l = ch->lgain;
+    ch->tgain_r = ch->rgain;
+    ch->rleft = 0;
     mix(64);
 
     uint64_t sw2 = 0;

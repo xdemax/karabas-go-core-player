@@ -27,6 +27,7 @@
 #define XM_SMP 256
 #define XM_CHUNK 64
 #define XM_MIXBUF 128
+#define XM_RAMP 240            /* FT2: 5 ms of volume ramping at 48 kHz */
 
 typedef struct {
   const uint8_t *data;
@@ -74,7 +75,10 @@ typedef struct {
   int is_stereo, ltype;
   int trem_vol, tremor_off;             // per-tick modifications
   int vib_on, trem_on;
-  int mix_vol, lgain, rgain;
+  int mix_vol, lgain, rgain;   // lgain/rgain are the per-tick targets
+  int cgl, cgr;                // current Q gain in the software mixer
+  int tgain_l, tgain_r;        // target the ramp is heading for
+  int dgl, dgr, rleft;         // ramp step and samples left
   int vol_slide, pan_slide;
   int row_ins, row_note, pend_note, pend_ins, note_delay;
 } xchan_t;
@@ -964,6 +968,13 @@ static void chan_update_vol(xchan_t *ch) {
       int pr = pan < 256 ? xmpan[pan] : 65536;
       ch->lgain = (3 * v * pl) / 512;
       ch->rgain = (3 * v * pr) / 512;
+      if (ch->lgain != ch->tgain_l || ch->rgain != ch->tgain_r) {
+        ch->dgl = (ch->lgain - ch->cgl) / XM_RAMP;
+        ch->dgr = (ch->rgain - ch->cgr) / XM_RAMP;
+        ch->rleft = XM_RAMP;
+        ch->tgain_l = ch->lgain;
+        ch->tgain_r = ch->rgain;
+      }
     }
   }
   {
@@ -1821,10 +1832,9 @@ static int xm_solo_ch(void) {
 #endif
 
 static void mix(int n) {
-  // Channel-major: for each channel keep pos/step/gains in registers and add a block into the
-  // stereo accumulators. The accumulators are interleaved (L,R), and a block that does not reach
-  // the sample end takes the branch-free path. Above 28 active voices the quietest ones are
-  // skipped: a dense 32-channel section must not starve the 48 kHz FIFO.
+  // Channel-major.  Gains ramp towards the tick's target (FT2 volume ramping,
+  // 5 ms in CompatibleFT2 mode, ProcessRamping in Sndmix.cpp); without it every
+  // envelope step and volume slide is a click.
   if (n > XM_MIXBUF) n = XM_MIXBUF;
   for (int i = 0; i < n; i++) { mixbuf[2 * i] = 0; mixbuf[2 * i + 1] = 0; }
 
@@ -1864,154 +1874,70 @@ static void mix(int n) {
 
   for (int c = 0; c < X.chn; c++) {
     xchan_t *ch = &X.ch[c];
-    int lg = ch->lgain, rg = ch->rgain;
-    if (!ch->active || (lg | rg) == 0) continue;
-#ifdef HOST
-    if (xm_solo_ch() >= 0 && c != xm_solo_ch()) continue;
-#endif
-    uint64_t pos = ch->pos;
-    uint32_t step = ch->step, end = ch->end, loop = ch->loop, llen = ch->llen;
+    int gl, gr, dl, dr, rl;
+    if (!ch->active || (ch->lgain | ch->rgain | ch->cgl | ch->cgr) == 0) continue;
     if (mix_skip[c]) {
-      // A voice dropped by the limiter still has to keep its sample position for the next block.
+      // A voice dropped by the limiter still has to keep its sample position
+      // and its ramp state for the next block.
+      uint64_t pos = ch->pos;
+      uint32_t end = ch->end, loop = ch->loop, llen = ch->llen;
       for (int i = 0; i < n; i++) {
-        uint32_t over;
         uint32_t idx = (uint32_t) (pos >> 16);
         if (idx >= end) {
+          uint32_t over;
           if (!llen) { ch->active = 0; break; }
           over = idx - end;
           if (over >= llen) over %= llen;
           pos = ((uint64_t) (loop + over) << 16) | (pos & 0xFFFF);
         }
-        pos += step;
+        pos += ch->step;
       }
       ch->pos = pos;
+      ch->cgl = ch->lgain;
+      ch->cgr = ch->rgain;
+      ch->rleft = 0;
       continue;
     }
     if (ch->is_stereo || (ch->llen && ch->ltype == 2)) {
       mix_slow(ch, n);
       continue;
     }
-    const uint8_t *data = ch->data;
-    uint64_t last = (uint64_t) pos + (uint64_t) step * (uint32_t) (n - 1);
-    if ((last >> 16) < end) {
-      int i = 0;
-      if (X.interp) {
-        for (; i + 1 < n; i += 2) {
-          uint32_t idx0 = (uint32_t) (pos >> 16);
-          uint32_t fr0 = (pos >> 8) & 0xFFu;
-          int a0 = (int8_t) data[idx0];
-          int b0 = s_next(data, idx0, end, loop, llen, a0);
-          int s = a0 + (((b0 - a0) * (int32_t) fr0) >> 8);
-          mixbuf[2 * i] += (s * lg) >> 8;
-          mixbuf[2 * i + 1] += (s * rg) >> 8;
-          pos += step;
-          uint32_t idx1 = (uint32_t) (pos >> 16);
-          uint32_t fr1 = (pos >> 8) & 0xFFu;
-          int a1 = (int8_t) data[idx1];
-          int b1 = s_next(data, idx1, end, loop, llen, a1);
-          s = a1 + (((b1 - a1) * (int32_t) fr1) >> 8);
-          mixbuf[2 * i + 2] += (s * lg) >> 8;
-          mixbuf[2 * i + 3] += (s * rg) >> 8;
-          pos += step;
-        }
-        if (i < n) {
-          uint32_t idx0 = (uint32_t) (pos >> 16);
-          uint32_t fr0 = (pos >> 8) & 0xFFu;
-          int a0 = (int8_t) data[idx0];
-          int b0 = s_next(data, idx0, end, loop, llen, a0);
-          int s = a0 + (((b0 - a0) * (int32_t) fr0) >> 8);
-          mixbuf[2 * i] += (s * lg) >> 8;
-          mixbuf[2 * i + 1] += (s * rg) >> 8;
-          pos += step;
-        }
-      } else {
-        for (; i + 1 < n; i += 2) {
-          int s = (int8_t) data[(uint32_t) (pos >> 16)];
-          mixbuf[2 * i] += (s * lg) >> 8;
-          mixbuf[2 * i + 1] += (s * rg) >> 8;
-          pos += step;
-          s = (int8_t) data[pos >> 16];
-          mixbuf[2 * i + 2] += (s * lg) >> 8;
-          mixbuf[2 * i + 3] += (s * rg) >> 8;
-          pos += step;
-        }
-        if (i < n) {
-          int s = (int8_t) data[(uint32_t) (pos >> 16)];
-          mixbuf[2 * i] += (s * lg) >> 8;
-          mixbuf[2 * i + 1] += (s * rg) >> 8;
-          pos += step;
-        }
-      }
-    } else {
-      if (X.interp) {
-        for (int i = 0; i < n; i += 2) {
+    gl = ch->cgl; gr = ch->cgr; dl = ch->dgl; dr = ch->dgr; rl = ch->rleft;
+    {
+      uint64_t pos = ch->pos;
+      uint32_t step = ch->step, end = ch->end, loop = ch->loop, llen = ch->llen;
+      const uint8_t *data = ch->data;
+      for (int i = 0; i < n; i++) {
+        uint32_t idx;
+        int s;
+        if (rl) { gl += dl; gr += dr; rl--; }
+        idx = (uint32_t) (pos >> 16);
+        if (idx >= end) {
           uint32_t over;
-          uint32_t idx = (uint32_t) (pos >> 16);
-          if (idx >= end) {
-            if (!llen) { ch->active = 0; break; }
-            over = idx - end;
-            if (over >= llen) over %= llen;
-            pos = ((uint64_t) (loop + over) << 16) | (pos & 0xFFFF);
-            idx = loop + over;
-          }
-          uint32_t fr = (pos >> 8) & 0xFFu;
-          int a = (int8_t) data[idx];
-          int b = s_next(data, idx, end, loop, llen, a);
-          int s = a + (((b - a) * (int32_t) fr) >> 8);
-          mixbuf[2 * i] += (s * lg) >> 8;
-          mixbuf[2 * i + 1] += (s * rg) >> 8;
-          pos += step;
-          if (i + 1 < n) {
-            idx = pos >> 16;
-            if (idx >= end) {
-              if (!llen) { ch->active = 0; break; }
-              over = idx - end;
-              if (over >= llen) over %= llen;
-              pos = ((uint64_t) (loop + over) << 16) | (pos & 0xFFFF);
-              idx = loop + over;
-            }
-            fr = (pos >> 8) & 0xFFu;
-            a = (int8_t) data[idx];
-            b = (idx + 1 < end) ? (int8_t) data[idx + 1] : a;
-            s = a + (((b - a) * (int32_t) fr) >> 8);
-            mixbuf[2 * i + 2] += (s * lg) >> 8;
-            mixbuf[2 * i + 3] += (s * rg) >> 8;
-            pos += step;
-          }
+          if (!llen) { ch->active = 0; break; }
+          over = idx - end;
+          if (over >= llen) over %= llen;
+          pos = ((uint64_t) (loop + over) << 16) | (pos & 0xFFFF);
+          idx = loop + over;
         }
-      } else {
-        for (int i = 0; i < n; i += 2) {
-          uint32_t over;
-          uint32_t idx = (uint32_t) (pos >> 16);
-          if (idx >= end) {
-            if (!llen) { ch->active = 0; break; }
-            over = idx - end;
-            if (over >= llen) over %= llen;
-            pos = ((uint64_t) (loop + over) << 16) | (pos & 0xFFFF);
-            idx = loop + over;
+        if (X.interp) {
+          s = s_next(data, idx, end, loop, llen, (int8_t) data[idx]);
+          {
+            int a = (int8_t) data[idx];
+            uint32_t fr = (uint32_t) (pos >> 8) & 0xFFu;
+            s = a + (((s - a) * (int32_t) fr) >> 8);
           }
-          int s = (int8_t) data[idx];
-          mixbuf[2 * i] += (s * lg) >> 8;
-          mixbuf[2 * i + 1] += (s * rg) >> 8;
-          pos += step;
-          if (i + 1 < n) {
-            idx = pos >> 16;
-            if (idx >= end) {
-              if (!llen) { ch->active = 0; break; }
-              over = idx - end;
-              if (over >= llen) over %= llen;
-              pos = ((uint64_t) (loop + over) << 16) | (pos & 0xFFFF);
-              idx = loop + over;
-            }
-            s = (int8_t) data[idx];
-            mixbuf[2 * i + 2] += (s * lg) >> 8;
-            mixbuf[2 * i + 3] += (s * rg) >> 8;
-            pos += step;
-          }
+        } else {
+          s = (int8_t) data[idx];
         }
+        mixbuf[2 * i] += (s * gl) >> 8;
+        mixbuf[2 * i + 1] += (s * gr) >> 8;
+        pos += step;
       }
+      ch->pos = pos;
     }
-    ch->pos = pos;
+    ch->cgl = gl; ch->cgr = gr;
+    ch->dgl = dl; ch->dgr = dr; ch->rleft = rl;
   }
 }
 
