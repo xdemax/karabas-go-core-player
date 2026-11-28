@@ -1,4 +1,5 @@
 // S3M and IT through MikMod: one complete tracker engine, not a per-effect port.
+#include "player_info.h"
 #include <string.h>
 #include "mikmod_fpga.h"
 #include "mikmod.h"
@@ -173,6 +174,8 @@ void mikmod_info(fmt_info_t *o) {
   o->size = 0;
 }
 void mikmod_audio(fmt_audio_t *o) {
+  info_channel_reset();
+  for (int i = 0; i < FMT_CHANNELS; i++) info_channel(i, vu[i]);
   o->level_l = last_l;
   o->level_r = last_r;
   o->peak_l = peak_l;

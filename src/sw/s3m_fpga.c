@@ -771,6 +771,8 @@ void s3m_fpga_info(fmt_info_t *o) {
 }
 
 void s3m_fpga_audio(fmt_audio_t *o) {
+  info_channel_reset();
+  for (int i = 0; i < FMT_CHANNELS; i++) info_channel(i, s3m_vu[i]);
   o->level_l = s3m_last_l;
   o->level_r = s3m_last_r;
   o->peak_l = s3m_peak_l;

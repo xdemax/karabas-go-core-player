@@ -478,6 +478,8 @@ void stm_fpga_info(fmt_info_t *o) {
   o->speed = S.speed; o->bpm = 125; o->size = S.size;
 }
 void stm_fpga_audio(fmt_audio_t *o) {
+  info_channel_reset();
+  for (int i = 0; i < FMT_CHANNELS; i++) info_channel(i, S.vu[i]);
   o->level_l = S.last_l; o->level_r = S.last_r;
   o->peak_l = S.peak_l; o->peak_r = S.peak_r;
   S.peak_l = S.peak_r = 0;

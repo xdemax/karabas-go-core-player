@@ -1696,6 +1696,8 @@ static void xm_hw_analysis(void)
 #endif
 
 void fpga_xm_audio(fmt_audio_t *o) {
+  info_channel_reset();
+  for (int i = 0; i < X.chn; i++) info_channel(i, X.vu[i]);
 #if IT_HW_MIX
   if (xm_hw) xm_hw_analysis();      /* renders a 512-sample block for the bands */
 #endif

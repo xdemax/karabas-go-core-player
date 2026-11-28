@@ -1,4 +1,5 @@
 // PSID/RSID parser and replayer: runs 6502 code, writes to SID registers via MMIO
+#include "player_info.h"
 #include <string.h>
 #include <stdlib.h>
 #include "sid_fpga.h"
@@ -600,6 +601,8 @@ void sid_fpga_info(fmt_info_t *o) {
 }
 
 void sid_fpga_audio(fmt_audio_t *o) {
+  info_channel_reset();
+  for (int i = 0; i < FMT_CHANNELS; i++) info_channel(i, sid.vu[i]);
   if (!o) return;
   o->level_l = sid.last_l;
   o->level_r = sid.last_r;

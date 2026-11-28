@@ -42,5 +42,6 @@ void info_output_level(int32_t *l, int32_t *r); // the DAC tap (0x110), 0 while 
 void info_level(int32_t l, int32_t r);       // an estimate (HW path without a tap)
 void info_channel(int ch, int level);        // per-channel VU, 0..255
 void info_channel_reset(void);               // start a new VU snapshot
+const uint8_t *info_channels(void);          // the common per-channel snapshot (FMT_CHANNELS)
 void info_audio_get(fmt_audio_t *o);         // snapshot; clears the peaks
 void info_audio_reset(void);

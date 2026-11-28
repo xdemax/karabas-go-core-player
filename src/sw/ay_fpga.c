@@ -499,6 +499,8 @@ static void refresh_vu(void) {
 }
 
 void pt3_audio(fmt_audio_t *o) {
+  info_channel_reset();
+  for (int i = 0; i < FMT_CHANNELS; i++) info_channel(i, vu[i]);
   refresh_vu();
   o->level_l = last_l;
   o->level_r = last_r;

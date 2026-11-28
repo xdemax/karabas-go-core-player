@@ -446,6 +446,8 @@ void fpga_mod_info(fmt_info_t *o) {
 }
 
 void fpga_mod_audio(fmt_audio_t *o) {
+  info_channel_reset();
+  for (int i = 0; i < FMT_CHANNELS; i++) info_channel(i, s_vu[i]);
   o->level_l = s_last_l;
   o->level_r = s_last_r;
   o->peak_l = s_peak_l;

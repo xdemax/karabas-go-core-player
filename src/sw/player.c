@@ -148,7 +148,7 @@ static void view_fill(int audio) {
   V.peak_l = fa.peak_l; V.peak_r = fa.peak_r;
   V.spectrum = spectrum_on;
   memcpy(V.bands, fa.bands, sizeof(V.bands));
-  memcpy(V.vu, fa.vu, sizeof(V.vu));
+  memcpy(V.vu, info_channels(), sizeof(V.vu));
   V.volume = playing ? fa.volume : volume_setting;
   V.paused = fa.paused;
 

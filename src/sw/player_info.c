@@ -151,6 +151,7 @@ void info_level(int32_t l, int32_t r)
 }
 
 void info_channel_reset(void) { memset(vu, 0, sizeof(vu)); }
+const uint8_t *info_channels(void) { return vu; }
 
 void info_channel(int ch, int level)
 {

@@ -1,6 +1,7 @@
 // MP3 through the Helix fixed-point decoder (the same decoder karabas-megabuzz uses), without
 // an external codec chip. The file is staged in SDRAM, decoded a frame at a time and resampled
 // to the player's fixed 48 kHz output.
+#include "player_info.h"
 #include <string.h>
 #include "mp3_fpga.h"
 #include "helix/mp3dec.h"
@@ -263,6 +264,8 @@ void mp3_info(fmt_info_t *o) {
 }
 
 void mp3_audio(fmt_audio_t *o) {
+  info_channel_reset();
+  for (int i = 0; i < 2; i++) info_channel(i, vu[i]);
   o->level_l = last_l;
   o->level_r = last_r;
   o->peak_l = peak_l;
