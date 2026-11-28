@@ -494,7 +494,14 @@ static uint32_t s3m_master_gain(uint8_t mv) {
   return (uint32_t) ((pre * 8600) >> 10);
 }
 
-static void s3m_apply_period(s3m_voice_t *v) { v->step = s3m_step_from_period(v->per); }
+/* ST3 clamps only the final output period (Load_s3m.cpp:233-234: min 64,
+ * max 32767; Sndmix.cpp:2392), the channel's own period keeps sliding. */
+static void s3m_apply_period(s3m_voice_t *v) {
+  uint32_t p = v->per;
+  if (p < 64u) p = 64u;
+  else if (p > 32767u) p = 32767u;
+  v->step = s3m_step_from_period(p);
+}
 
 /* S1x: the note at or above the current pitch (libopenmpt's lower_bound on
  * the period table), i.e. glissando steps up as soon as the slid period drops
