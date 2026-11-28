@@ -57,7 +57,7 @@
             "name": "Spectrum",
             "key": "spec",
             "index": 1,
-            "default": "0",
+            "default": "LED",
             "options": [
                 "LED",
                 "Solid",
@@ -70,7 +70,7 @@
             "name": "Channels",
             "key": "chan",
             "index": 2,
-            "default": "0",
+            "default": "Plain",
             "options": [
                 "Plain",
                 "Peak",

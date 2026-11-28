@@ -21,7 +21,6 @@
 #include "src.h"
 #include "audio.h"
 #include "spi.h"
-#include "settings.h"
 
 #define ROWS ui_list_rows()
 #define HEAVY_CHANNELS 64       // up to 64 channels: two rows of 32 half-height bars
@@ -210,14 +209,7 @@ static void np_copy(const fmt_module_t *m, const char *name) {
   np_title[i] = 0;
 }
 
-static int settings_dirty;
-static uint32_t settings_us;
-
-/* Persist the UI choices in /config/musicplayer.ini (the firmware rewrites it). */
-static void save_settings(void) {
-  int rc = settings_save(spec_style, chan_style, volume_setting);
-  status(rc == 0 ? "cfg saved" : "cfg err");
-}
+static uint32_t osd_sw_last;
 
 static void np_begin(const fmt_module_t *m, const char *name) {
   np_on = 1; np_start = R_US; np_us = 0; info_begin();
@@ -367,7 +359,6 @@ static void key(key_ev_t *e) {
       static const char *nm[6] = { "channels: plain", "channels: peak", "channels: flash",
                                    "channels: gradient", "channels: mirror", "channels: colour" };
       chan_style = (chan_style + 1) % 6;
-      settings_dirty = 1; settings_us = R_US;
       status(nm[chan_style]);
       draw_view();
       return;
@@ -376,7 +367,6 @@ static void key(key_ev_t *e) {
       {
         int modes = (view_ch > 4) ? 3 : 4;
         spec_style = (spec_style + 1) % modes;
-        settings_dirty = 1; settings_us = R_US;
         static const char *nm[4] = { "analyzer: LED", "analyzer: solid", "analyzer: mirror",
                                      "analyzer: tracker notes" };
         status(nm[spec_style]);
@@ -403,7 +393,6 @@ static void key(key_ev_t *e) {
       if (v > 64) v = 64;
       volume_setting = v;
       fmt_set_volume(v);
-      settings_dirty = 1; settings_us = R_US;
       char b[20], *q = str_cpy(b, "volume ");
       u2s(q, (uint32_t) v, 0);
       status(b);
@@ -466,12 +455,14 @@ void player_run(void) {
   spi_div(2);
   fmt_init();
   {
-    int sv = -1, sp = spec_style, ch = chan_style;
-    if (settings_load(&sp, &ch, &sv) == 0) {
-      spec_style = sp;
-      chan_style = ch;
-      if (sv >= 0) volume_setting = sv;
-    }
+    /* The OSD items of core.json are sent by the firmware as SYS SETVAL: one
+       byte per "S" item in R_SW (S0 volume, S1 spec, S2 chan). */
+    uint32_t sw = R_SW;
+    int v = (int) (sw & 0xFFu), sp = (int) ((sw >> 8) & 0xFFu), ch = (int) ((sw >> 16) & 0xFFu);
+    if (v < 16) volume_setting = osd_vol[v];
+    if (sp <= 3) spec_style = sp;
+    if (ch <= 5) chan_style = ch;
+    osd_sw_last = sw;
   }
   int raw = (int) (R_SW & 0xFF);
   if (raw < 16) { osd_raw = raw; volume_setting = osd_vol[raw]; }
@@ -507,17 +498,23 @@ void player_run(void) {
                           (uint8_t) k1, (uint8_t) (k1 >> 8), (uint8_t) (k1 >> 16) };
       for (int i = 0; i < 6; i++) if (keys[i] == K_F12) core_reset();
     }
-    if (settings_dirty && (uint32_t) (R_US - settings_us) > 800000u) {
-      settings_dirty = 0;
-      save_settings();
-    }
     fmt_service();
+    {
+      uint32_t sw = R_SW;
+      if (sw != osd_sw_last) {
+        int v = (int) (sw & 0xFFu), sp = (int) ((sw >> 8) & 0xFFu), ch = (int) ((sw >> 16) & 0xFFu);
+        osd_sw_last = sw;
+        if (v < 16) volume_setting = osd_vol[v];
+        if (sp <= 3) spec_style = sp;
+        if (ch <= 5) chan_style = ch;
+        update_view();
+      }
+    }
     if (playing && fmt_volume() != volume_setting) fmt_set_volume(volume_setting);
     raw = (int) (R_SW & 0xFF);
     if (raw != osd_raw && raw < 16) {
       osd_raw = raw;
       volume_setting = osd_vol[raw];
-      settings_dirty = 1; settings_us = R_US;
       if (playing) fmt_set_volume(volume_setting);
     }
     if ((uint32_t) (R_US - mix_t0) >= 1000000u) {
