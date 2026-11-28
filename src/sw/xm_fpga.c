@@ -1667,7 +1667,7 @@ static void xm_hw_analysis(void)
   int c, i, k, pl = 0, pr = 0;
 
   if ((int32_t) (now - next_us) < 0) return;
-  next_us = now + 50000u;                      /* 20 Hz */
+  next_us = now + 33000u;                      /* 30 Hz, same as the panel */
   if (!X.active) return;
 
   for (c = 0; c < X.chn; c++) { spos[c] = X.ch[c].pos; sact[c] = (uint8_t) X.ch[c].active; }

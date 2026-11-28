@@ -55,6 +55,7 @@ static int log_enabled;
 static char dbg_all[64];
 
 static uint32_t mix_t0, mix_w0;
+static uint32_t audio_ps;          /* samples/s the CPU writes: 0 when the FPGA mixes */
 
 static const int osd_vol[16] = { 0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64 };
 
@@ -477,6 +478,7 @@ void player_run(void) {
        * underrun the FIFO is refilled in one burst, which otherwise showed 51k */
       if (!dt) dt = 1;
       wr = (uint32_t) ((uint64_t) wr * 1000000u / dt);
+      audio_ps = wr;
       if (log_enabled && plog_is_open()) {
         plog_num((uint32_t) ((R_US - np_start) / 1000000u));
         plog_str("s ");
@@ -496,7 +498,9 @@ void player_run(void) {
     // While a list key is held the player panel refreshes slowly (5 Hz); after the key is
     // released it goes back to 30 Hz, or 20 Hz for a dense 24+ channel module. The spectrum
     // analyzer is the expensive part of the UI and the mixer must keep the audio FIFO fed.
-    uint32_t panel_us = view_ch >= 20 ? 100000u : 33000u;
+    /* When the FPGA mixes (audio_ps == 0) the UI cannot starve the FIFO, so a
+       dense module gets the same 30 Hz panel as a narrow one. */
+    uint32_t panel_us = (view_ch >= 20 && audio_ps >= 1000u) ? 100000u : 33000u;
     if (np_on && (uint32_t) (R_US - np_us) >= panel_us &&
         ((uint32_t) (R_US - nav_t) >= 150000u || (uint32_t) (R_US - np_us) >= 200000u)) {
       np_us = R_US;
