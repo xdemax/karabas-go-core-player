@@ -679,7 +679,9 @@ static void run_effect(xchan_t *c, int tick) {
       if (first) c->pan = c->par > 255 ? 255 : c->par;
       break;
     case 0x09:
-      if (first && c->par && c->row_note >= 1 && c->row_note <= 96) {
+      // the offset runs together with the note: on tick 0, or on the delayed
+      // tick of an EDx note (Snd_fx.cpp:3698, triggerNote)
+      if (tick == c->note_delay && c->par && c->row_note >= 1 && c->row_note <= 96) {
         uint32_t off = (uint32_t) c->par << 8;
         uint32_t lim = c->llen ? c->end : c->len;
         if (off >= lim) c->active = 0;      // kFT2ST3OffsetOutOfRange
