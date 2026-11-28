@@ -80,8 +80,10 @@ def build_case(name, rows, patterns=None, orders=None, sample="sine"):
         data = bytearray()
         for i in range(64):
             if i < len(pr):
-                note, eff, par = pr[i]
-                data += row_bytes([note_cell(note, eff=eff, par=par)])
+                cell = pr[i]
+                note, eff, par = cell[0], cell[1], cell[2]
+                vol = cell[3] if len(cell) > 3 else None
+                data += row_bytes([note_cell(note, vol=vol, eff=eff, par=par)])
             else:
                 data.append(0)
         pat_blocks.append(bytes(data))
@@ -284,6 +286,10 @@ add("SC3", [(N, None, 0), (None, "S", 0xC3), (N, None, 0), (N, None, 0), C00],
     note="SC3 note cut at tick 3")
 add("SC0", [(N, None, 0), (None, "S", 0xC0), (N, None, 0), (N, None, 0), C00],
     note="SC0 must not cut (ST3)")
+add("SD2V", [(N, None, None, 40), (None, "S", 0xD2), (N, None, None, 20), C00],
+    note="SD2 note delay with a volume column (the column must win)")
+add("M20N04", [(N, None, 0), (None, "M", 0x20), (None, "M", 0x00),
+               (None, "M", 0x00), C00], note="Mxx channel volume, memory on 00")
 add("SB2", [(N, None, 0), (None, "S", 0xB0), (N + 2, None, 0), (N + 4, None, 0),
             (None, "S", 0xB2), (N + 5, None, 0), C00],
     note="SB2 pattern loop: rows 1..4 three times")
@@ -312,13 +318,14 @@ def simulate_segments(case):
     # drop the trailing C00 that only ends the song
     if rows and rows[-1] == C00:
         rows = rows[:-1]
-    if any(eff in ("B", "C") or (eff == "S" and par and (par >> 4) in (0xB, 0xE))
-           for (_, eff, par) in rows):
+    if any(r[1] in ("B", "C") or (r[1] == "S" and r[2] and (r[2] >> 4) in (0xB, 0xE))
+           for r in rows):
         return []
     segs = []
     pos = 0
     speed = SPEED
-    for i, (_, eff, par) in enumerate(rows):
+    for i, r in enumerate(rows):
+        eff, par = r[1], r[2]
         dur = int(round(speed * 120000.0 / BPM))
         segs.append({"row": i, "start": pos, "end": pos + dur})
         pos += dur
