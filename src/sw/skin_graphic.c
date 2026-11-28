@@ -50,6 +50,7 @@ static int list_row_h(void) { int s = cur_font_step; if (s < 0) s = 0; else if (
 #define SP_HI   170
 
 static uint8_t c_bg, c_panel, c_head, c_sel, c_accent, c_line, c_vu, c_hot, c_spec, c_grid, c_yellow, c_red, c_vud;
+static uint8_t c_cyan, c_violet, c_gold;
 static ramp_t r_text, r_dim, r_accent, r_ptext, r_pdim, r_paccent, r_pyellow, r_pgreen;
 
 static int last_sel = -1, last_top = -1, last_now = -1, last_paused = -1, last_font_step = -1;
@@ -91,6 +92,9 @@ static void col_init(void) {
   c_hot = gfx_color(0xffb454);
   c_spec = gfx_color(0x59b0ff);
   c_vud  = gfx_color(0x1f7a4d);
+  c_cyan   = gfx_color(0x40e0ff);
+  c_violet = gfx_color(0xb070ff);
+  c_gold   = gfx_color(0xffc21a);
   c_grid = gfx_color(0x1a2433);
   c_yellow = gfx_color(0xffd24a);
   c_red = gfx_color(0xff5a5a);
@@ -497,6 +501,8 @@ static void update_meter(int32_t peak, int y, int *disp) {
   }
 }
 
+static uint32_t chan_hit_us[FMT_CHANNELS];   /* the last strong hit of a channel */
+
 static void update_channels(const player_view_t *v) {
   if (!v->spectrum) {
     if (!chan_off) {
@@ -520,6 +526,7 @@ static void update_channels(const player_view_t *v) {
   int bw = 8, gap = 2;
   int dec = decay_units(&dyn_us, 110);      /* time-based, the panel rate varies */
   if (per * bw + (per - 1) * gap > PW) { bw = 5; gap = 1; }
+  uint32_t now = R_US;
   for (int r = 0; r < rows; r++) {
   int cnt = n - r * per;
   if (cnt > per) cnt = per;
@@ -535,10 +542,41 @@ static void update_channels(const player_view_t *v) {
     if (t > nv) nv = t;
     else { nv -= dec; if (nv < t) nv = t; }
     disp_ch[cc] = nv;
+
+    /* A strong hit: the bar runs through the rainbow for ~220 ms, then stays
+       gold for ~380 ms and goes back to the normal colour. */
+    int col = c_vu, force = 0;
+    if (t > 140 && (int) t - old > 60) chan_hit_us[cc] = now;
+    if (chan_hit_us[cc]) {
+      uint32_t ph = now - chan_hit_us[cc];
+      if (ph < 220000u) {
+        switch ((ph / 22000u) % 7u) {
+          case 0: col = c_red;    break;
+          case 1: col = c_hot;    break;
+          case 2: col = c_yellow; break;
+          case 3: col = c_vu;     break;
+          case 4: col = c_cyan;   break;
+          case 5: col = c_spec;   break;
+          default: col = c_violet; break;
+        }
+        force = 1;
+      } else if (ph < 600000u) {
+        col = c_gold;
+        force = 1;
+      } else {
+        chan_hit_us[cc] = 0;
+        force = 1;               /* one repaint back to the normal colour */
+      }
+    }
+
     int oh = h * old / 255;
     int nh = h * nv / 255;
-    if (nh > oh) gfx_fill(bx, base - nh, bw, nh - oh, c_vu);
-    else if (nh < oh) gfx_fill(bx, base - oh, bw, oh - nh, c_grid);
+    if (nh < oh) gfx_fill(bx, base - oh, bw, oh - nh, c_grid);
+    if (force) {
+      if (nh > 0) gfx_fill(bx, base - nh, bw, nh, col);
+    } else if (nh > oh) {
+      gfx_fill(bx, base - nh, bw, nh - oh, c_vu);
+    }
   }
   }
 }
