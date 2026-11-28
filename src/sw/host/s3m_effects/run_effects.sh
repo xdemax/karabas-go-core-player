@@ -1,6 +1,6 @@
 #!/bin/sh
 # Render every S3M effect case with our replayer and with libopenmpt 0.8.10
-# (openmpt123), then compare them segment by segment.
+# (the libopenmpt C API via host/ref_render), then compare them segment by segment.
 #
 #   sh src/sw/host/s3m_effects/run_effects.sh [case ...]
 #
@@ -23,12 +23,13 @@ else
   python3 "$GEN" --outdir "$OUT" --all >/dev/null
 fi
 
+# The reference comes from the libopenmpt C API (host/ref_render).
+cc -O2 -o host/ref_render host/ref_render.c -lopenmpt >/dev/null 2>&1
+
 render_pair() {
   name=$1
   ./host/render_s3m "$OUT/$name.s3m" "$OUT/$name.our.wav" 8 >/dev/null 2>&1
-  rm -f "$OUT/$name.s3m.wav"
-  ( cd "$OUT" && openmpt123 --render --no-float --dither 0 -q \
-      --samplerate 48000 "$name.s3m" >/dev/null 2>&1 )
+  ./host/ref_render "$OUT/$name.s3m" "$OUT/$name.s3m.wav" 8 >/dev/null 2>&1
 }
 
 render_pair control

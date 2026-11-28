@@ -485,7 +485,7 @@ static uint32_t s3m_period_for(int note, uint32_t c2spd) {
 /* libopenmpt's S3M sample pre-amp from the master mix volume byte: bit 7 is
  * "stereo", the low 7 bits 0..127 (0 means the default 48), clamped to 16,
  * and a mono module is scaled by 8/11.  The base constant was chosen once so
- * the absolute RMS matches openmpt123 (no per-file calibration). */
+ * the absolute RMS matches libopenmpt (no per-file calibration). */
 static uint32_t s3m_master_gain(uint8_t mv) {
   int pre;
   if (!(mv & 0x7Fu)) pre = 48;
@@ -1252,7 +1252,7 @@ static void s3m_mix_frame(int32_t *out_l, int32_t *out_r) {
     v->pos += v->step;
   }
 
-  /* gain calibrated against the openmpt render */
+  /* gain calibrated against libopenmpt */
   mix_l = (mix_l * (int32_t) m->master_gain) >> 8;
   mix_r = (mix_r * (int32_t) m->master_gain) >> 8;
   mix_l = s3m_soft_limit(mix_l);

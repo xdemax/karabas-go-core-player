@@ -1,6 +1,6 @@
 // Scream Tracker 1/2 modules (.stm): native parser and replayer.
 // Reference: https://gist.github.com/cs127/c0f5dffc9f4db2221a66fd9ffc1e3edb
-// and the openmpt123 render of the same file (the acceptance reference).
+// and the libopenmpt render of the same file (the acceptance reference).
 #include <string.h>
 #include "stm_fpga.h"
 #include "mixer.h"
