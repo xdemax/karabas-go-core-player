@@ -282,6 +282,9 @@ add("SA1", [(N, None, 0), (None, "S", 0xA1), (N, None, 0), (N, None, 0), C00],
     note="SA1 surround")
 add("SC3", [(N, None, 0), (None, "S", 0xC3), (N, None, 0), (N, None, 0), C00],
     note="SC3 note cut at tick 3")
+add("SB2", [(N, None, 0), (None, "S", 0xB0), (N + 2, None, 0), (N + 4, None, 0),
+            (None, "S", 0xB2), (N + 5, None, 0), C00],
+    note="SB2 pattern loop: rows 1..4 three times")
 add("SE1", [(N, None, 0), (None, "S", 0xE1), (N, None, 0), (N, None, 0), C00],
     note="SE1 pattern delay 1 row")
 
@@ -307,7 +310,7 @@ def simulate_segments(case):
     # drop the trailing C00 that only ends the song
     if rows and rows[-1] == C00:
         rows = rows[:-1]
-    if any(eff in ("B", "C") or (eff == "S" and par and (par >> 4) == 0xE)
+    if any(eff in ("B", "C") or (eff == "S" and par and (par >> 4) in (0xB, 0xE))
            for (_, eff, par) in rows):
         return []
     segs = []

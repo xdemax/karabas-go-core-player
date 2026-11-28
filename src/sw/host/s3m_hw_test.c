@@ -114,6 +114,9 @@ static void seq_setup(int speed)
   s3m_mod.pat_break = 0;
   s3m_mod.pat_delay = 0;
   s3m_mod.delay_hold = 0;
+  s3m_mod.loop_row = -1;
+  s3m_mod.loop_count = 0;
+  s3m_mod.loop_jump = -1;
   s3m_mod.panning[0] = 0x30;
   memset(seq_sample, 128, sizeof(seq_sample));
   s3m_mod.smp[0].data = seq_sample;

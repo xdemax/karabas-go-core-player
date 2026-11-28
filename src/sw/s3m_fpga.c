@@ -111,6 +111,10 @@ typedef struct {
   int order, row, tick, speed, bpm, tleft, spt;
   int pat_break, break_row, pos_jump;
   int pat_delay;           /* SEx: rows still to repeat */
+  int loop_row;            /* SBx: row to jump back to, -1 none (ST3 keeps
+                              one such state per module, not per channel) */
+  int loop_count;          /* SBx: repeats still to play */
+  int loop_jump;           /* SBx: the row to go back to after this row */
   int delay_hold;          /* the current tick 0 repeats the row (no decode) */
   int old_slides;          /* ST3 3.00 / flags bit 6: D slides on tick 0 too */
   int gvol, panning[32];
@@ -938,6 +942,23 @@ static void s3m_cell(s3m_module_t *m, int ch, uint8_t note, uint8_t instr,
                     case 0xE:                                   /* SEx pattern delay */
                       m->pat_delay = par & 0x0F;
                       break;
+                    case 0xB: {                                 /* SBx pattern loop */
+                      /* ST3 has no per-channel loop memory: the start row and
+                         the counter live in the module.  SB0 marks the start;
+                         SBx counts down and, when the count runs out, the next
+                         bare SB0 starts after the finished loop. */
+                      int n = par & 0x0F;
+                      if (!n) {
+                        m->loop_row = m->row;
+                      } else if (m->loop_count) {
+                        if (--m->loop_count == 0) m->loop_row = m->row + 1;
+                        else m->loop_jump = m->loop_row;
+                      } else {
+                        m->loop_count = n;
+                        if (m->loop_row >= 0) m->loop_jump = m->loop_row;
+                      }
+                      break;
+                    }
                     default: break;
                   }
                   break;
@@ -1070,6 +1091,9 @@ static int s3m_seq_tick(void) {
       m->order++;
       m->row = m->break_row;
       m->pat_break = 0;
+    } else if (m->loop_jump >= 0) {    /* SBx: go back to the loop start row */
+      m->row = m->loop_jump;
+      m->loop_jump = -1;
     } else {
       m->row++;
       if (m->row >= 64) { m->row = 0; m->order++; }
@@ -1924,6 +1948,9 @@ int s3m_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
   s3m_mod.break_row = 0;
   s3m_mod.pat_delay = 0;
   s3m_mod.delay_hold = 0;
+  s3m_mod.loop_row = -1;
+  s3m_mod.loop_count = 0;
+  s3m_mod.loop_jump = -1;
   s3m_mod.order = 0;
   s3m_mod.row = 0;
   s3m_mod.tick = s3m_mod.speed > 0 ? s3m_mod.speed - 1 : 0;
