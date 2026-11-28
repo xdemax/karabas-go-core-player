@@ -327,7 +327,7 @@ wire ld_start, ld_active, ld_end, ld_wr, ld_ready;
 wire [31:0] ld_addr, ld_size;
 wire [63:0] ld_ext;
 wire [7:0] ld_data;
-wire [15:0] sw;                    // S0 = the OSD volume (byte 0)
+wire [23:0] sw;                    // S0 = the OSD volume (byte 0)
 // the RPC mailbox of kg_mcu2 (target 08) for menu_soc
 wire [10:0] rpc_a;
 wire rpc_we;
@@ -362,7 +362,7 @@ menu_midi_mux midi_mux (
 );
 
 kg_mcu2 #(
-    .CAPS(16'h0210), .SW_N(2), .CS_FILTER(3), // CAPS bit 9 MIDI IN, bit 4 the core drives LD_READY (the menu program is loaded into the SRAM)
+    .CAPS(16'h0210), .SW_N(3), .SW_INIT(24'h00000F), .CS_FILTER(3), // CAPS bit 9 MIDI IN, bit 4 the core drives LD_READY (the menu program is loaded into the SRAM)
     .ENABLE_OSD(1), .ENABLE_PORTS(4'b0110), .PORT_IN_AW(6),
     .ENABLE_FT(1), .ENABLE_SD2(1),
     .ENABLE_RPC(1), .RPC_SERVICES(16'h000F)    // SYS, CFG, CORES, HID (karabas-go-firmware docs/link_v2.md 5.9)

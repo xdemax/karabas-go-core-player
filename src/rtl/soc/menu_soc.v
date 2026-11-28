@@ -95,7 +95,7 @@ module menu_soc #(
 	output wire ld_ready,
 
 	// HID (kg_mcu2)
-	input wire [15:0] sw,                    // the OSD switches S0..S1 (kg_mcu2 SW)
+	input wire [23:0] sw,                    // the OSD switches S0..S2 (kg_mcu2 SW)
 	input wire [55:0] kbd,
 	input wire kbd_wr,
 	input wire [7:0] ms_x,
@@ -1122,7 +1122,7 @@ always @(posedge clk) begin
 					ms_dz <= ms_wr ? sat_add(12'sd0, ms_z) : 12'sd0;
 				end
 				8'h40: io_dat <= us;
-				8'hb0: io_dat <= { 16'd0, sw };
+				8'hb0: io_dat <= { 8'd0, sw };
 				8'hb4: io_dat <= { 10'd0, irq_div, 4'd0, irq_src, irq_en };
 				8'hb8: io_dat <= { 31'd0, irq_pend };
 				8'hd0: begin
