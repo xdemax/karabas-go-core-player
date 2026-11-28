@@ -1134,9 +1134,9 @@ static int s3m_seq_tick(void) {
     if (tc) { int c = atoi(tc);
       if (c >= 0 && c < m->chn) {
         s3m_voice_t *v = &m->vox[c];
-        fprintf(stderr, "ROW t=%.4f ord=%d row=%d ch=%d per=%u pt=%u vol=%d c5=%u smp=%d pos=%u act=%d eff=%02x par=%02x base=%u spd=%d\n",
+        fprintf(stderr, "ROW t=%.4f ord=%d row=%d ch=%d per=%u pt=%u vol=%d c5=%u smp=%d pos=%u act=%d eff=%02x par=%02x base=%u spd=%d tk=%d\n",
                 s3m_dbg_frames / 48000.0, m->order, m->row, c, v->per, v->per_target,
-                v->vol, v->c2spd, v->smp, (unsigned) (v->pos >> 32), v->active, v->eff, v->par, v->per_base, m->speed);
+                v->vol, v->c2spd, v->smp, (unsigned) (v->pos >> 32), v->active, v->eff, v->par, v->per_base, m->speed, m->tick);
       } } }
 #endif
   s3m_tick_effects(m);
