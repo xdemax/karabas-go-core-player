@@ -335,6 +335,7 @@ static void test_effects(void)
     // Qxy retrigger: the sample restarts and the volume slides
     v->eff = 0x11; v->par = 0x72; v->retrig_speed = 2; v->retrig_slide = 7;
     v->vol = 64; v->vol_out = 64; v->pos = 0x00050000u;
+    v->retrig_pos = 1;                 /* tick 0 of the row already ran */
     s3m_mod.tick = 1; s3m_tick_effects(&s3m_mod);
     CHECK(v->pos == 0x00050000u, "Q must not retrigger before tick y");
     s3m_mod.tick = 2; s3m_tick_effects(&s3m_mod);

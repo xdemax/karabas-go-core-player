@@ -62,6 +62,7 @@ typedef struct {
   int offset_set;           /* the next note starts at `offset` */
   int retrig_speed;         /* Qxy: retrigger every y ticks (0 = off) */
   int retrig_slide;         /* Qxy: x volume change per retrigger */
+  int retrig_pos;           /* Qxy: ticks since the last retrigger */
   int trem_par, trem_pos;   /* Ixy tremor */
   int trm_spd, trm_dep, trm_pos;   /* Rxy tremolo */
   int cut_tick;             /* SCx: the tick that cuts, -1 none */
@@ -73,6 +74,11 @@ typedef struct {
   int32_t mix_vol, lgain, rgain;
   uint32_t vib_pos;
   int vib_speed, vib_depth;  // vibrato speed and depth
+  int vib_wave, trm_wave;    /* S3x/S4x: 0 sine, 1 ramp down, 2 square, 3 random */
+  int vib_noreset, trm_noreset; /* S3x/S4x bit 2: keep the phase on a new note */
+  int glissando;             /* S1x: tone portamento snaps to semitones */
+  int finetune;              /* S2x: 0..15, 8 = no change (per channel) */
+  int trm_fine;              /* S6x: the tremolo depth is applied at 1/4 */
   int vol_out;               // the volume the mixer uses (tremolo, tremor, channel volume)
   int vol_cur;               // smoothed volume, Q8 of 0..64
   int end_ramp;              // 64..0 while a one-shot sample fades out
@@ -334,6 +340,47 @@ static const uint8_t s3m_vibtab[128] = {
    98, 92, 86, 80, 74, 68, 62, 56, 50, 44, 37, 31, 25, 19, 13,  6
 };
 
+/* S3x/S4x waveforms. 64 steps, scaled by 2 so that a "delta" is in the same
+ * 0..255 range as s3m_vibtab and the existing depth formula keeps working.
+ * Sine is s3m_vibtab itself (256-step phase, sign from bit 7). */
+static const int16_t s3m_wave_ramp[64] = {
+      0,  -8, -16, -24, -32, -40, -48, -56, -64, -72, -80, -88, -96,-104,-112,-120,
+   -128,-136,-144,-152,-160,-168,-176,-184,-192,-200,-208,-216,-224,-232,-240,-248,
+    254, 246, 238, 230, 222, 214, 206, 198, 190, 182, 174, 166, 158, 150, 142, 134,
+    126, 118, 110, 102,  94,  86,  78,  70,  62,  54,  46,  38,  30,  22,  14,   6
+};
+static const int16_t s3m_wave_square[64] = {
+    254,254,254,254,254,254,254,254,254,254,254,254,254,254,254,254,
+    254,254,254,254,254,254,254,254,254,254,254,254,254,254,254,254,
+   -254,-254,-254,-254,-254,-254,-254,-254,-254,-254,-254,-254,-254,-254,-254,-254,
+   -254,-254,-254,-254,-254,-254,-254,-254,-254,-254,-254,-254,-254,-254,-254,-254
+};
+static const int16_t s3m_wave_random[64] = {
+    196,-254, -86, 176, 204,  82,-130,-188, 250,  40,-142,-172,-140, -64, -32,-192,
+     34, 144, 214, -10, 232,-138,-124, -80,  20,-122, 130, 218, -36, -76, -26,-152,
+    -46, 176,  42,-188,  16, 212,  42,-224,  12, 218,  40,-176, -60,  18,-254, 236,
+     84, -68, 178,  -8,-102,-144,  42, -58, 224, 246, 168,-202,-184, 196,-108,-190
+};
+
+/* S2x: S3MFineTuneTable[i] relative to 8363, Q16.  The ST3 table is not a
+ * clean exponential; using it verbatim keeps S2x in tune with libopenmpt. */
+static const uint32_t s3m_finetune_ratio[16] = {
+  61869, 62229, 62574, 63052, 63530, 64016, 64509, 64886,
+  65536, 65928, 66320, 66837, 67244, 67793, 68357, 68624
+};
+
+static int s3m_wave_delta(int wave, uint32_t pos) {
+  int p = (int) ((pos >> 2) & 0x3F);
+  switch (wave & 3) {
+    case 1: return s3m_wave_ramp[p];
+    case 2: return s3m_wave_square[p];
+    case 3: return s3m_wave_random[p];
+    default:
+      return ((pos & 0x80) ? -1 : 1) * (int) s3m_vibtab[pos & 0x7F];
+  }
+}
+
+
 static uint32_t s3m_step_from_period(uint32_t per) {
   if (!per) per = 1;
   uint32_t rate = (uint32_t) ((8363ull * 1712ull) / per);
@@ -356,7 +403,26 @@ static uint32_t s3m_period_for(int note, uint32_t c2spd) {
   return s3m_period_from_n12(n12, c2spd);
 }
 
+/* S2x: the channel finetune bends the sample's C-2 rate by the ST3 table. */
+static uint32_t s3m_tuned_c2spd(uint32_t c2spd, int finetune) {
+  if (finetune >= 0 && finetune < 16)
+    return (uint32_t) (((uint64_t) c2spd * s3m_finetune_ratio[finetune]) >> 16);
+  return c2spd;
+}
+
 static void s3m_apply_period(s3m_voice_t *v) { v->step = s3m_step_from_period(v->per); }
+
+/* S1x: the note at or above the current pitch (libopenmpt's lower_bound on
+ * the period table), i.e. glissando steps up as soon as the slid period drops
+ * below a semitone). */
+static uint32_t s3m_gliss_period(uint32_t per, uint32_t c2spd) {
+  for (int n = 0; n < 120; n++) {
+    uint32_t p = s3m_period_from_n12(n, c2spd);
+    if (p <= per) return p;
+  }
+  return s3m_period_from_n12(119, c2spd);
+}
+
 
 /* Start a note (the row decoder and the SDx note delay both call this). */
 static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
@@ -367,14 +433,17 @@ static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
     v->vol = m->smp[instr - 1].vol;
   }
   if (vol > 0 && vol <= 64) v->vol = vol;
-  /* Panning: the sample's own position when the module defines one, else the
-     channel's. The old code forced the centre on every note, which made the
-     whole module mono. */
-  if (v->smp >= 0 && v->smp < 99 && m->smp[v->smp].pan >= 0) v->pan = m->smp[v->smp].pan;
-  else v->pan = m->panning[ch];
-  v->surround = 0;
+  /* The sample's own panning wins on a new note; otherwise the note uses the
+     channel pan, which Xxx/S8x/Pxy update so it persists across notes. */
+  if (v->smp >= 0 && v->smp < 99 && m->smp[v->smp].pan >= 0) {
+    v->pan = m->smp[v->smp].pan;
+    v->surround = 0;
+  } else {
+    v->pan = m->panning[ch];
+  }
   if (note > 0 && note < 254) {
     uint32_t c2spd = (v->smp >= 0 && v->smp < 99) ? m->smp[v->smp].c2spd : 8363;
+    c2spd = s3m_tuned_c2spd(c2spd, v->finetune);
     const s3m_sample_t *sm = (v->smp >= 0 && v->smp < 99) ? &m->smp[v->smp] : 0;
     uint32_t start = v->offset_set ? ((uint32_t) v->offset << 8) : 0;
     v->offset_set = 0;
@@ -401,7 +470,10 @@ static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
     v->pos = start << 16;                    /* Oxx: start inside the sample */
     v->per = v->per_target = v->per_base = s3m_period_for(note, c2spd);
     s3m_apply_period(v);
-    v->vib_pos = 0;
+    if (!v->vib_noreset) v->vib_pos = 0;
+    if (!v->trm_noreset) v->trm_pos = 0;
+    v->trem_pos = 0;
+    v->retrig_pos = 0;
     v->end_ramp = 0;
     v->vol_cur = 0;
     v->active = 1;
@@ -409,8 +481,6 @@ static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
     v->cut = 0;
     v->cut_tick = -1;
     v->note_delay = -1;
-    v->trem_pos = 0;
-    v->trm_pos = 0;
   }
   v->vol_out = v->vol;
 }
@@ -479,22 +549,25 @@ static void s3m_tick_effects(s3m_module_t *m) {
     if (eff == 0x07 || eff == 0x0C) {              /* Gxy/Lxy tone portamento */
       if (tick) {
         uint32_t speed = (uint32_t) (v->porta_speed ? v->porta_speed : 1) * 4u;
-        if (v->per > v->per_target) v->per = (v->per - v->per_target > speed) ? v->per - speed : v->per_target;
-        else if (v->per < v->per_target) v->per = (v->per_target - v->per > speed) ? v->per + speed : v->per_target;
-        v->per_base = v->per;                     /* vibrato modulates the slid pitch */
+        uint32_t cur = v->per_base;               /* the continuous (unsnapped) slide */
+        if (cur > v->per_target) cur = (cur - v->per_target > speed) ? cur - speed : v->per_target;
+        else if (cur < v->per_target) cur = (v->per_target - cur > speed) ? cur + speed : v->per_target;
+        v->per_base = cur;
+        /* S1x: snap only the played period, so the slide keeps progressing */
+        v->per = v->glissando ? s3m_gliss_period(cur, v->c2spd) : cur;
         s3m_apply_period(v);
       }
     }
-    if (eff == 0x08 || eff == 0x0B) {              /* Hxy/Kxy vibrato on the period */
-      if (!tick && eff == 0x08) {                  /* Kxy's parameter is the volume slide */
+    if (eff == 0x08 || eff == 0x0B || eff == 0x15) {  /* Hxy/Kxy vibrato, Uxy fine */
+      if (!tick && (eff == 0x08 || eff == 0x15)) {     /* Kxy keeps the Hxy parameters */
         if (par >> 4) v->vib_speed = (par & 0xF0) >> 2;
         if (par & 15) v->vib_depth = par & 15;
       }
       if (tick) {
-        int amp = s3m_vibtab[v->vib_pos & 0x7F];
-        if ((int8_t) (v->vib_pos & 0xFF) < 0) amp = -amp;
-        int32_t d = ((int32_t) amp * v->vib_depth) >> 7;
-        d <<= 2;
+        int amp = s3m_wave_delta(v->vib_wave, v->vib_pos);
+        int32_t d;
+        if (eff == 0x15) d = ((int32_t) amp * v->vib_depth) >> 7;        /* Uxy: depth/4 */
+        else { d = ((int32_t) amp * v->vib_depth) >> 7; d <<= 2; }
         int32_t np = (int32_t) v->per_base + d;
         v->per = np > 0 ? (uint32_t) np : 1;
         s3m_apply_period(v);
@@ -512,30 +585,31 @@ static void s3m_tick_effects(s3m_module_t *m) {
       int inf = par ? par : v->trem_par;
       if (inf) {
         int on = (inf >> 4) + 1, off = (inf & 15) + 1;
-        if (tick) {
-          v->trem_pos %= (on + off);
-          if (v->trem_pos >= on) gate = 0;
-          v->trem_pos++;
-        }
+        v->trem_pos %= (on + off);
+        if (v->trem_pos >= on) gate = 0;
+        v->trem_pos++;
       }
     }
-    if (eff == 0x12) {                             /* Rxy tremolo */
+    if (eff == 0x12 || (eff == 0x13 && (par >> 4) == 0x06)) {  /* Rxy tremolo, S6x fine */
+      int fine = (eff == 0x13);
       if (!tick) {
         if (par & 0x0F) v->trm_dep = par & 0x0F;
-        if (par & 0xF0) v->trm_spd = (par & 0xF0) >> 2;
+        if (!fine && (par & 0xF0)) v->trm_spd = (par & 0xF0) >> 2;
+        v->trm_fine = fine;
       }
       {
-        int amp = s3m_vibtab[v->trm_pos & 0x7F];
-        if ((int8_t) (v->trm_pos & 0xFF) < 0) amp = -amp;
-        trem_add = ((int32_t) amp * v->trm_dep) >> 7;
+        int amp = s3m_wave_delta(v->trm_wave, v->trm_pos);
+        /* S6x: the same depth formula at 1/4 amplitude (>>2 on the depth) */
+        trem_add = fine ? (((int32_t) amp * v->trm_dep) >> 9)
+                        : (((int32_t) amp * v->trm_dep) >> 7);
         if (tick) v->trm_pos += (uint32_t) (v->trm_spd ? v->trm_spd : 1);
       }
     }
     if (eff == 0x0E) {                             /* Nxy channel volume slide */
       int inf = par ? par : v->chan_slide;
       int hi = inf >> 4, lo = inf & 15;
-      if (!hi) v->chan_vol -= lo;
-      else if (!lo) v->chan_vol += hi;
+      if (!hi) { if (tick) v->chan_vol -= lo; }
+      else if (!lo) { if (tick) v->chan_vol += hi; }
       else if (hi == 0x0F) { if (!tick) v->chan_vol -= lo; }
       else if (lo == 0x0F) { if (!tick) v->chan_vol += hi; }
       v->chan_vol = s3m_clampi(v->chan_vol, 0, 64);
@@ -549,21 +623,25 @@ static void s3m_tick_effects(s3m_module_t *m) {
       else if (hi == 0x0F) { if (!tick) pan += lo << 2; }
       else if (lo == 0x0F) { if (!tick) pan -= hi << 2; }
       v->pan = s3m_clampi(pan, 0, 255);
+      m->panning[ch] = v->pan;
     }
-    if (eff == 0x11 && v->retrig_speed > 0 && tick &&
-        (tick % v->retrig_speed) == 0) {            /* Qxy retrigger + volume */
-      int x = v->retrig_slide;
-      v->pos = 0;
-      switch (x) {
-        case 1: case 2: case 3: case 4: case 5: v->vol -= 1 << (x - 1); break;
-        case 6: v->vol = (2 * v->vol) / 3; break;
-        case 7: v->vol >>= 1; break;
-        case 9: case 10: case 11: case 12: case 13: v->vol += 1 << (x - 9); break;
-        case 14: v->vol = (3 * v->vol) >> 1; break;
-        case 15: v->vol <<= 1; break;
-        default: break;
+    if (eff == 0x11 && v->retrig_speed > 0) {        /* Qxy retrigger + volume */
+      /* the counter runs across rows: the first tick after a Q row retriggers */
+      if (v->retrig_pos && (v->retrig_pos % v->retrig_speed) == 0) {
+        int x = v->retrig_slide;
+        v->pos = 0;
+        switch (x) {
+          case 1: case 2: case 3: case 4: case 5: v->vol -= 1 << (x - 1); break;
+          case 6: v->vol = (2 * v->vol) / 3; break;
+          case 7: v->vol >>= 1; break;
+          case 9: case 10: case 11: case 12: case 13: v->vol += 1 << (x - 9); break;
+          case 14: v->vol = (3 * v->vol) >> 1; break;
+          case 15: v->vol <<= 1; break;
+          default: break;
+        }
+        v->vol = s3m_clampi(v->vol, 0, 64);
       }
-      v->vol = s3m_clampi(v->vol, 0, 64);
+      v->retrig_pos++;
     }
 
     /* the volume the mixer plays: base + tremolo, gated by tremor, scaled by
@@ -678,8 +756,8 @@ static int s3m_seq_tick(void) {
             if (note && (eff == 0x07 || eff == 0x0C) && v->active) {
               /* tone portamento: slide to the new note instead of retriggering */
               uint32_t c2 = (v->smp >= 0 && v->smp < 99) ? m->smp[v->smp].c2spd : 8363;
-              v->per_target = s3m_period_for(note, c2);
-              if (par) v->porta_speed = par;
+              v->per_target = s3m_period_for(note, v->c2spd ? v->c2spd : c2);
+              if (par && eff == 0x07) v->porta_speed = par;  /* Lxy's param is the vol slide */
             } else if (note) {
               s3m_note_on(m, ch, note, instr, vol);
             }
@@ -718,9 +796,31 @@ static int s3m_seq_tick(void) {
                 case 0x12: break;                                    /* Rxy tremolo */
                 case 0x13:                                            /* Sxx */
                   switch (s_cmd) {
-                    case 0x8: v->pan = (par & 0x0F) * 17; v->surround = 0; break;  /* S8x pan */
-                    case 0x9: v->pan = 128; v->surround = 1; break;                /* S9x surround */
-                    case 0xA: v->pan = 128; v->surround = 1; break;                /* SAx surround */
+                    case 0x1: v->glissando = (par & 0x0F) != 0; break;   /* S1x glissando */
+                    case 0x2:                                            /* S2x set finetune */
+                      if (par & 0x0F) v->finetune = par & 0x0F;
+                      if (v->active && v->smp >= 0 && v->smp < m->nsmp) {
+                        uint32_t c2 = s3m_tuned_c2spd(m->smp[v->smp].c2spd, v->finetune);
+                        v->c2spd = c2;
+                        v->per = v->per_target = v->per_base = s3m_period_for(v->note, c2);
+                        s3m_apply_period(v);
+                      }
+                      break;
+                    case 0x3:                                            /* S3x vibrato waveform */
+                      v->vib_wave = par & 0x03;
+                      v->vib_noreset = (par & 0x04) != 0;
+                      break;
+                    case 0x4:                                            /* S4x tremolo waveform */
+                      v->trm_wave = par & 0x03;
+                      v->trm_noreset = (par & 0x04) != 0;
+                      break;
+                    case 0x6: break;                                     /* S6x fine tremolo (tick handler) */
+                    case 0x8: v->pan = (par & 0x0F) * 17; v->surround = 0;
+                              m->panning[ch] = v->pan; break;               /* S8x pan */
+                    case 0x9: v->pan = 128; v->surround = 1;
+                              m->panning[ch] = v->pan; break;               /* S9x surround */
+                    case 0xA: v->pan = 128; v->surround = 1;
+                              m->panning[ch] = v->pan; break;               /* SAx surround */
                     case 0xC:                                   /* SCx note cut */
                       v->cut_tick = (par & 0x0F) ? (par & 0x0F) : 1;
                       break;
@@ -736,13 +836,16 @@ static int s3m_seq_tick(void) {
                     m->samples_per_tick = 120000u / (uint32_t) m->bpm;
                   }
                   break;
+                case 0x15: break;                           /* Uxy fine vibrato (tick handler) */
                 case 0x16:                                  /* Vxx global volume */
                   m->gvol = par > 64 ? 64 : par;
                   break;
                 case 0x18:                                  /* Xxx panning */
                   if (par > 128) { v->pan = 128; v->surround = 1; }
                   else { v->pan = (par == 128) ? 255 : par * 2; v->surround = 0; }
+                  m->panning[ch] = v->pan;
                   break;
+                case 0x17: case 0x19: break;   /* Wxy/Yxy are not ST3 commands, ignore */
                 default: break;
               }
             }
@@ -1614,6 +1717,11 @@ int s3m_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
     s3m_mod.vox[i].pan = s3m_mod.panning[i];
     s3m_mod.vox[i].cut_tick = -1;
     s3m_mod.vox[i].note_delay = -1;
+    s3m_mod.vox[i].finetune = 8;
+    s3m_mod.vox[i].glissando = 0;
+    s3m_mod.vox[i].vib_wave = s3m_mod.vox[i].trm_wave = 0;
+    s3m_mod.vox[i].vib_noreset = s3m_mod.vox[i].trm_noreset = 0;
+    s3m_mod.vox[i].trm_fine = 0;
   }
   
   s3m_mod.active = 1;
