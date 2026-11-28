@@ -658,11 +658,11 @@ static void s3m_tick_effects(s3m_module_t *m) {
       v->inc_zero = 1;
     }
 
-    /* The reference keeps nPeriod clean: vibrato/arpeggio modify a local copy
-       of the period for the tick (Sndmix.cpp ReadNote: period = chn.nPeriod,
-       then the effects change that copy).  Our v->per is the played value, so
-       a new row must start from the un-modulated base again. */
-    if (!tick && v->per_base) v->per = v->per_base;
+    /* The reference starts every tick from chn.nPeriod and lets arpeggio and
+       vibrato modify that copy (Sndmix.cpp ReadNote).  v->per is our played
+       copy, so it is reset to the base on every tick, not just on row start -
+       this is also what makes the arpeggio -> vibrato order compose. */
+    if (v->per_base) v->per = v->per_base;
 
     if (!eff) {
       v->vol_out = (v->cut ? 0 : s3m_clampi(v->vol, 0, 64)) * v->chan_vol / 64;
@@ -708,6 +708,13 @@ static void s3m_tick_effects(s3m_module_t *m) {
         s3m_apply_period(v);
       }
     }
+    if (eff == 0x0A) {                             /* Jxy arpeggio x/y semitones */
+      int x = par >> 4, y = par & 15;
+      int n12 = ((v->note >> 4) & 0x0F) * 12 + (v->note & 0x0F);
+      int t = tick % 3;
+      v->per = s3m_period_from_n12(n12 + (t == 1 ? x : t == 2 ? y : 0), v->c2spd);
+      s3m_apply_period(v);
+    }
     if (eff == 0x08 || eff == 0x0B || eff == 0x15) {  /* Hxy/Kxy vibrato, Uxy fine */
       if (!tick && (eff == 0x08 || eff == 0x15)) {     /* Kxy keeps the Hxy parameters */
         if (par >> 4) v->vib_speed = (par & 0xF0) >> 2;
@@ -718,18 +725,11 @@ static void s3m_tick_effects(s3m_module_t *m) {
         int32_t d;
         if (eff == 0x15) d = ((int32_t) amp * v->vib_depth) >> 7;        /* Uxy: depth/4 */
         else { d = ((int32_t) amp * v->vib_depth) >> 7; d <<= 2; }
-        int32_t np = (int32_t) v->per_base + d;
+        int32_t np = (int32_t) v->per + d;
         v->per = np > 0 ? (uint32_t) np : 1;
         s3m_apply_period(v);
         v->vib_pos += (uint32_t) (v->vib_speed ? v->vib_speed : 1);
       }
-    }
-    if (eff == 0x0A) {                             /* Jxy arpeggio x/y semitones */
-      int x = par >> 4, y = par & 15;
-      int n12 = ((v->note >> 4) & 0x0F) * 12 + (v->note & 0x0F);
-      int t = tick % 3;
-      v->per = s3m_period_from_n12(n12 + (t == 1 ? x : t == 2 ? y : 0), v->c2spd);
-      s3m_apply_period(v);
     }
     if (eff == 0x09) {                             /* Ixy tremor: on x+1, off y+1 */
       int inf = par ? par : v->trem_par;
