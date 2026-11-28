@@ -90,6 +90,9 @@ typedef struct {
   int trm_fine;              /* S6x: the tremolo depth is applied at 1/4 */
   int vol_out;               // the volume the mixer uses (tremolo, tremor, channel volume)
   int vol_cur;               // smoothed volume, Q8 of 0..64
+  int vol_ramp;              // 17-frame linear ramp position (-1 idle)
+  int vol_ramp_start;        // Q8 gain when the ramp started
+  int vol_ramp_tgt;          // Q8 target of the ramp
   int end_ramp;              // 64..0 while a one-shot sample fades out
 } s3m_voice_t;
 
@@ -467,6 +470,15 @@ static uint32_t s3m_gliss_period(uint32_t per, uint32_t c2spd) {
 }
 
 
+/* A fast volume reload (InstrumentChange / volume column): a linear 17-sample
+ * ramp from the current gain to the new one; a running ramp restarts from the
+ * value it has reached, so there is no step. */
+static void s3m_vol_ramp(s3m_voice_t *v, int vol) {
+  v->vol_ramp_tgt = (vol < 0 ? 0 : (vol > 64 ? 64 : vol)) << 8;
+  v->vol_ramp_start = v->vol_cur < 0 ? 0 : v->vol_cur;
+  v->vol_ramp = 0;                 /* restart from the gain reached so far */
+}
+
 /* Start a note (the row decoder and the SDx note delay both call this). */
 static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
   if (ch < 0 || ch >= 32) return;
@@ -475,6 +487,7 @@ static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
   v->mute_len = 0;
   v->inc_zero = 0;
   v->len_zero = 0;
+  v->vol_ramp = -1;
   if (instr <= 0) instr = v->ins;   /* a note without an instrument recalls it */
   if (instr > 0 && instr <= m->nsmp) {
     v->ins = instr;
@@ -540,6 +553,7 @@ static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
     v->retrig_pos = 0;
     v->end_ramp = 0;
     v->vol_cur = 0;
+    s3m_vol_ramp(v, v->vol);       /* 17-frame attack, like ST3 */
     v->active = 1;
     v->keyoff = 0;
     v->cut = 0;
@@ -830,7 +844,7 @@ static int s3m_seq_tick(void) {
             }
             if (has_vol && vol <= 64) {
               v->vol = vol;
-              v->vol_cur = v->vol << 8;   /* CHN_FASTVOLRAMP for the volume column */
+              s3m_vol_ramp(v, v->vol);    /* CHN_FASTVOLRAMP for the volume column */
             }
             if (cell_par) v->eff_mem = cell_par;
           } else {
@@ -859,8 +873,8 @@ static int s3m_seq_tick(void) {
               if (have_data) {
                 v->vol = ns->vol;
                 /* InstrumentChange reloads the volume without a new note:
-                   the reference ramps it fast (no slow fade-in). */
-                v->vol_cur = v->vol << 8;
+                   the reference ramps it in 17 samples. */
+                s3m_vol_ramp(v, v->vol);
               }
               if (porta && !sample_changed && !v->len_zero) {
                 path = 1; pname = "1736";
@@ -903,7 +917,7 @@ static int s3m_seq_tick(void) {
             }
             if (has_vol && vol <= 64) {                     /* 0 is a real volume */
               v->vol = vol;
-              v->vol_cur = v->vol << 8;   /* CHN_FASTVOLRAMP for the volume column */
+              s3m_vol_ramp(v, v->vol);    /* CHN_FASTVOLRAMP for the volume column */
             }
             if (note == 254) s3m_note_off(v);                /* ST3 key off */
 
@@ -1117,7 +1131,15 @@ static void s3m_mix_frame(int32_t *out_l, int32_t *out_r) {
     /* The volume used to jump at every tick (50 Hz), which buzzed; slide it per sample. */
     int vc = v->vol_cur, tgt = v->vol_out << 8;
     if (vc < 0) vc = 0;
-    vc += (tgt - vc) >> 4;
+    if (v->vol_ramp >= 0 && v->vol_ramp < 17) {
+      vc = v->vol_ramp_start +
+           (int) (((long long) (v->vol_ramp_tgt - v->vol_ramp_start) *
+                   v->vol_ramp) / 17);
+      v->vol_ramp++;
+      if (v->vol_ramp >= 17) { vc = v->vol_ramp_tgt; v->vol_ramp = -1; }
+    } else {
+      vc += (tgt - vc) >> 4;
+    }
     v->vol_cur = vc;
     int vol = (((vc >> 8) * m->gvol) >> 6);
     if (v->end_ramp) { vol = vol * v->end_ramp / 64; v->end_ramp--; }
@@ -1765,7 +1787,7 @@ static void s3m_init_panning(const uint8_t *buf, uint32_t size, s3m_module_t *m)
     uint8_t cp = read8(buf, 0x40 + i, size);
     int pan;
     if (dp == 0xFC) pan = (cp & 0x20) ? (cp & 0x0F) * 17 : 0x80;
-    else pan = stereo ? ((cp & 0x08) ? 0xC0 : 0x30) : 0x80;
+    else pan = stereo ? ((cp & 0x08) ? 204 : 51) : 0x80;
     if (cp == 0xFF) pan = 0x80;
     m->panning[i] = pan;
   }
@@ -1912,6 +1934,7 @@ int s3m_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
     s3m_mod.vox[i].prev_offset = 0;
     s3m_mod.vox[i].inc_zero = 0;
     s3m_mod.vox[i].mute_len = 0;
+    s3m_mod.vox[i].vol_ramp = -1;
   }
   
   s3m_mod.active = 1;

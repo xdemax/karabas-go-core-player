@@ -417,7 +417,10 @@ static void test_porta(void)
   CHECK(v->smp == 0, "early must keep the sample, got %d", v->smp);
   CHECK(v->c2spd == 16726, "early c2spd %u", (unsigned) v->c2spd);
   CHECK(v->vol == 32, "volume column wins, got %d", v->vol);
-  CHECK(v->vol_cur == (32 << 8), "volume column must ramp fast, got %d", v->vol_cur);
+  CHECK(v->vol_ramp == 0 && v->vol_ramp_start == 0 &&
+        v->vol_ramp_tgt == (32 << 8),
+        "volume column must start a 17-frame ramp (%d/%d/%d)",
+        v->vol_ramp, v->vol_ramp_start, v->vol_ramp_tgt);
   CHECK(v->per == per0, "early must not change per");
   CHECK(v->per_target == s3m_period_for(0x40, 16726), "early target %u",
         (unsigned) v->per_target);
@@ -479,15 +482,19 @@ static void test_porta(void)
   seq_run(1);
   CHECK(v->smp == 0, "same-sample porta keeps the sample");
   CHECK(v->vol == s3m_mod.smp[0].vol, "same-sample porta reloads volume %d", v->vol);
-  CHECK(v->vol_cur == (v->vol << 8), "instrument reload must ramp fast, got %d", v->vol_cur);
+  CHECK(v->vol_ramp == 0 && v->vol_ramp_tgt == (v->vol << 8),
+        "instrument reload must start a 17-frame ramp (%d/%d)",
+        v->vol_ramp, v->vol_ramp_tgt);
   CHECK(v->per == per0 && v->pos == pos0, "same-sample porta keeps per/pos");
 
-  // 7. a plain note still uses the slow fade-in (vol_cur = 0).
+  // 7. a plain note starts the 17-frame attack.
   rows_default(0xFF);
   pat_rows[0][0] = 0x40; pat_rows[0][1] = 1; pat_rows[0][2] = 0xFF;
   porta_setup(0, 0);
   seq_run(1);
-  CHECK(v->vol_cur == 0, "a note start keeps the fade-in, got %d", v->vol_cur);
+  CHECK(v->vol_cur == 0 && v->vol_ramp == 0 && v->vol_ramp_start == 0,
+        "a note start must begin a 17-frame attack (%d/%d)",
+        v->vol_cur, v->vol_ramp);
 
   // 7. natural end of a one-shot sets len_zero; a looped sample does not.
   porta_setup(99, 1);
@@ -595,9 +602,9 @@ static void test_loader(void)
     h[0x42] = 0x02; h[0x43] = 0xFF;
     memset(&s3m_mod, 0, sizeof(s3m_mod));
     s3m_init_panning(h, sizeof(h), &s3m_mod);
-    CHECK(s3m_mod.panning[0] == 0x30 && s3m_mod.panning[1] == 0xC0,
+    CHECK(s3m_mod.panning[0] == 51 && s3m_mod.panning[1] == 204,
           "ST3 split: %d/%d", s3m_mod.panning[0], s3m_mod.panning[1]);
-    CHECK(s3m_mod.panning[2] == 0x30, "bit 3 clear = left");
+    CHECK(s3m_mod.panning[2] == 51, "bit 3 clear = left");
     CHECK(s3m_mod.panning[3] == 0x80, "a disabled channel is centred");
     h[0x35] = 0xFC;                                  /* the ST3.2 table */
     h[0x40] = 0x2A; h[0x41] = 0x20 | 0x0F; h[0x42] = 0x01;
@@ -634,6 +641,7 @@ static void test_mix16(void)
   v->vol_out = 64;
   v->pan = 128;
   v->vol_cur = 64 << 8;
+  v->vol_ramp = -1;                   /* a steady voice, no attack ramp */
   v->end_ramp = 0;
   int32_t l, r;
   s3m_mix_frame(&l, &r);
@@ -865,6 +873,7 @@ int main(void)
       v->vol_out = 64;
       v->pan = 128;
       v->vol_cur = 64 << 8;
+      v->vol_ramp = -1;
       v->end_ramp = 0;
 
       uint64_t sw2 = 0;
