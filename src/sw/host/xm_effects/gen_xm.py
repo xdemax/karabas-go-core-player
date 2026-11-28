@@ -171,6 +171,8 @@ class Instrument:
             body[237] = self.autovib[2] & 0xFF
             body[238] = self.autovib[3] & 0xFF
             struct.pack_into("<H", body, 239, self.fade & 0xFFFF)
+        if not ns:
+            return bytes(body[:33])      # FT2: an empty instrument is 33 bytes
         hdrs = b""
         data = b""
         for s in self.samples:

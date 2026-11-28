@@ -64,10 +64,20 @@ int main(int argc, char **argv) {
     fprintf(stderr, "xm: %s\n", fpga_xm_error());
     return 1;
   }
+  uint32_t nextlog = 0;
+  int poslog = getenv("XM_POSLOG") != NULL;
   while (written < total) {
     uint32_t before = written;
     fpga_xm_service();
     if (written == before) break;   // no progress (should not happen)
+    if (poslog && written >= nextlog) {
+      fmt_info_t pi;
+      memset(&pi, 0, sizeof pi);
+      fpga_xm_info(&pi);
+      fprintf(stderr, "POS %u order %d row %d speed %d bpm %d\n",
+              written / 48000u, pi.order, pi.row, pi.speed, pi.bpm);
+      nextlog += 48000u;
+    }
   }
 
   long data = (long) written * 4;

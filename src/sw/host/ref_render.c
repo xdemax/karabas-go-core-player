@@ -39,11 +39,21 @@ int main(int argc, char **argv)
 
   int64_t total = (int64_t)(secs * RATE), done = 0;
   int16_t *buf = malloc(sizeof(int16_t) * 2 * (size_t) total);
+  int poslog = getenv("REF_POSLOG") != NULL;
+  int64_t nextlog = 0;
   while (done < total) {
     size_t n = (size_t)((total - done) > 4096 ? 4096 : (total - done));
     size_t got = openmpt_module_read_interleaved_stereo(mod, RATE, n, buf + done * 2);
     if (!got) break;
     done += (int64_t) got;
+    if (poslog && done >= nextlog) {
+      fprintf(stderr, "POS %lld order %d row %d speed %d bpm %g\n",
+              (long long)(done / RATE), openmpt_module_get_current_order(mod),
+              openmpt_module_get_current_row(mod),
+              openmpt_module_get_current_speed(mod),
+              openmpt_module_get_current_tempo2(mod));
+      nextlog += RATE;
+    }
   }
 
   FILE *f = fopen(argv[2], "wb");
