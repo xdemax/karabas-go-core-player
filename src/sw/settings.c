@@ -29,7 +29,18 @@ static int get_value(const uint8_t **q, const uint8_t *end, char *out, int cap) 
   return found;
 }
 
-int settings_load(char *dir, int dir_cap, char *file, int file_cap, int *volume) {
+static char *put_num(char *p, int v) {
+  char b[8], *q = b;
+  if (v < 0) v = 0;
+  if (v >= 100) { *q++ = (char) ('0' + (v / 100) % 10); }
+  if (v >= 10) { *q++ = (char) ('0' + (v / 10) % 10); }
+  *q++ = (char) ('0' + v % 10);
+  *q = 0;
+  return put(p, b);
+}
+
+int settings_load(char *dir, int dir_cap, char *file, int file_cap, int *volume,
+                  int *spec_style, int *chan_style) {
   if (dir_cap > 0) copy(dir, dir_cap, "/");
   if (file_cap > 0) file[0] = 0;
   *volume = -1;
@@ -40,6 +51,8 @@ int settings_load(char *dir, int dir_cap, char *file, int file_cap, int *volume)
   p = put(p, SECT); p = put(p, "dir");
   p = put(p, SECT); p = put(p, "file");
   p = put(p, SECT); p = put(p, "volume");
+  p = put(p, SECT); p = put(p, "spec");
+  p = put(p, SECT); p = put(p, "chan");
   uint8_t resp[192];
   uint16_t rn = 0;
   int rc = rpc_call(RPC_CFG, 0, req, (uint16_t) (p - req), resp, sizeof(resp), &rn, 1500);
@@ -58,10 +71,21 @@ int settings_load(char *dir, int dir_cap, char *file, int file_cap, int *volume)
     if (n > 64) n = 64;
     *volume = n;
   }
+  v[0] = 0;
+  if (get_value(&q, end, v, sizeof(v)) && v[0]) {
+    int n = atoi(v);
+    if (n >= 0 && n <= 3) *spec_style = n;
+  }
+  v[0] = 0;
+  if (get_value(&q, end, v, sizeof(v)) && v[0]) {
+    int n = atoi(v);
+    if (n >= 0 && n <= 5) *chan_style = n;
+  }
   return 0;
 }
 
-int settings_save(const char *dir, const char *file, int volume) {
+int settings_save(const char *dir, const char *file, int volume,
+                  int spec_style, int chan_style) {
   if (!rpc_enabled()) return -1;
   char num[8], *q = num;
   if (volume < 0) volume = 0;
@@ -75,6 +99,8 @@ int settings_save(const char *dir, const char *file, int volume) {
   p = put(p, SECT); p = put(p, "dir");  p = put(p, dir ? dir : "/");
   p = put(p, SECT); p = put(p, "file"); p = put(p, file ? file : "");
   p = put(p, SECT); p = put(p, "volume"); p = put(p, num);
+  p = put(p, SECT); p = put(p, "spec"); p = put_num(p, spec_style);
+  p = put(p, SECT); p = put(p, "chan"); p = put_num(p, chan_style);
   uint8_t resp[16];
   uint16_t rn = 0;
   int rc = rpc_call(RPC_CFG, 1, req, (uint16_t) (p - req), resp, sizeof(resp), &rn, 1500);

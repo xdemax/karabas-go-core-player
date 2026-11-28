@@ -21,6 +21,7 @@
 #include "src.h"
 #include "audio.h"
 #include "spi.h"
+#include "settings.h"
 
 #define ROWS ui_list_rows()
 #define HEAVY_CHANNELS 64       // up to 64 channels: two rows of 32 half-height bars
@@ -40,6 +41,7 @@ static uint32_t np_start, np_us;
 #define SPEC_STYLE 0
 #endif
 static int spec_style = SPEC_STYLE;
+static int chan_style;
 static uint32_t nav_t;
 static int view_ch;
 static int spectrum_on = 1;
@@ -96,6 +98,7 @@ static void view_fill(int audio) {
   fmt_grouped_list(fmt_list, sizeof(fmt_list));
   V.formats = fmt_list;
   V.spectrum_style = spec_style;
+  V.chan_style = chan_style;
   V.warning = fmt_warning();
   V.skin = skin_name();
   V.elapsed = np_on ? (uint32_t) ((R_US - np_start) / 1000000u) : 0;
@@ -135,6 +138,7 @@ static void view_fill(int audio) {
   view_ch = fi.channels;
   if (view_ch > 4 && spec_style == 3) spec_style = 0;
   V.spectrum_style = spec_style;
+  V.chan_style = chan_style;
   V.channels = fi.channels;
   V.samples = fi.samples;
   V.order = fi.order;
@@ -204,6 +208,12 @@ static void np_copy(const fmt_module_t *m, const char *name) {
   if (!t || !t[0]) t = name;
   for (i = 0; t && t[i] && i < (int) sizeof(np_title) - 1; i++) np_title[i] = t[i];
   np_title[i] = 0;
+}
+
+/* Persist the UI choices in /config/musicplayer.ini (the firmware rewrites it). */
+static void save_settings(void) {
+  const char *name = (br.nent && br.sel >= 0 && br.sel < br.nent) ? br.ent[br.sel].name : "";
+  settings_save(br.path, name, volume_setting, spec_style, chan_style);
 }
 
 static void np_begin(const fmt_module_t *m, const char *name) {
@@ -350,6 +360,15 @@ static void key(key_ev_t *e) {
     case K_PGDN: br.sel += ROWS; if (br.sel >= br.nent) br.sel = br.nent ? br.nent - 1 : 0; nav = 1; break;
     case K_HOME: br.sel = 0; nav = 1; break;
     case K_END: br.sel = br.nent ? br.nent - 1 : 0; nav = 1; break;
+    case K_C: {
+      static const char *nm[6] = { "channels: plain", "channels: peak", "channels: flash",
+                                   "channels: gradient", "channels: mirror", "channels: colour" };
+      chan_style = (chan_style + 1) % 6;
+      save_settings();
+      status(nm[chan_style]);
+      draw_view();
+      return;
+    }
     case K_A: {
       {
         int modes = (view_ch > 4) ? 3 : 4;
@@ -441,6 +460,15 @@ void player_run(void) {
   draw_view();
   spi_div(2);
   fmt_init();
+  {
+    char sd[FS_PATH_MAX], sf[FS_NAME_MAX];
+    int sv = -1, sp = spec_style, ch = chan_style;
+    if (settings_load(sd, sizeof sd, sf, sizeof sf, &sv, &sp, &ch) == 0) {
+      spec_style = sp;
+      chan_style = ch;
+      if (sv >= 0) volume_setting = sv;
+    }
+  }
   int raw = (int) (R_SW & 0xFF);
   if (raw < 16) { osd_raw = raw; volume_setting = osd_vol[raw]; }
   const char *ver = fmt_engine_version();

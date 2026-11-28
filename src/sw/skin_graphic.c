@@ -497,6 +497,20 @@ static void update_meter(int32_t peak, int y, int *disp) {
   }
 }
 
+static int chan_peak[FMT_CHANNELS];
+static uint32_t chan_flash[FMT_CHANNELS];
+static uint32_t note_ms_seen;
+static int chan_style_prev = -1;
+
+static int chan_colour(int cc) {
+  switch (cc & 3) {
+    case 0: return c_vu;
+    case 1: return c_spec;
+    case 2: return c_hot;
+    default: return c_yellow;
+  }
+}
+
 static void update_channels(const player_view_t *v) {
   if (!v->spectrum) {
     if (!chan_off) {
@@ -517,29 +531,83 @@ static void update_channels(const player_view_t *v) {
   if (n > FMT_CHANNELS) n = FMT_CHANNELS;
   if (!n) return;
   chan_geom(n, &rows, &per, &h, &base0);
-  int dec = decay_units(&dyn_us, 110);      /* ~the old 10/frame at 10 Hz */
+
+  if (v->chan_style != chan_style_prev) {
+    chan_style_prev = v->chan_style;
+    for (int i = 0; i < FMT_CHANNELS; i++) {
+      disp_ch[i] = 0;
+      chan_peak[i] = 0;
+      chan_flash[i] = 0;
+    }
+    note_ms_seen = 0;
+    gfx_fill(PX, 202, PW, 58, c_panel);
+    draw_channels_tracks(v);
+  }
+
+  uint32_t now = R_US;
+  {   /* note onsets: the flash style lights the channel for ~120 ms */
+    info_note_t ev[INFO_NOTE_RING];
+    int cnt = info_notes(ev, INFO_NOTE_RING);
+    for (int i = 0; i < cnt; i++) {
+      if (ev[i].ms < note_ms_seen && note_ms_seen - ev[i].ms > 1000u) note_ms_seen = 0;
+      if (ev[i].ms > note_ms_seen) {
+        if (ev[i].ch >= 0 && ev[i].ch < FMT_CHANNELS) chan_flash[ev[i].ch] = now + 120000u;
+        note_ms_seen = ev[i].ms;
+      }
+    }
+  }
+
+  int dec = decay_units(&dyn_us, 110);
+  int style = v->chan_style;
   int bw = 8, gap = 2;
   if (per * bw + (per - 1) * gap > PW) { bw = 5; gap = 1; }
   for (int r = 0; r < rows; r++) {
-  int cnt = n - r * per;
-  if (cnt > per) cnt = per;
-  int total = cnt * bw + (cnt - 1) * gap;
-  int x0 = PX + (PW - total) / 2;
-  int base = base0 + r * 28;
-  for (int c = 0; c < cnt; c++) {
-    int cc = r * per + c;
-    int bx = x0 + c * (bw + gap);
-    int t = v->vu[cc];
-    int old = disp_ch[cc];
-    int nv = old;
-    if (t > nv) nv = t;
-    else { nv -= dec; if (nv < t) nv = t; }
-    disp_ch[cc] = nv;
-    int oh = h * old / 255;
-    int nh = h * nv / 255;
-    if (nh > oh) gfx_fill(bx, base - nh, bw, nh - oh, c_vu);
-    else if (nh < oh) gfx_fill(bx, base - oh, bw, oh - nh, c_grid);
-  }
+    int cnt = n - r * per;
+    if (cnt > per) cnt = per;
+    int total = cnt * bw + (cnt - 1) * gap;
+    int x0 = PX + (PW - total) / 2;
+    int base = base0 + r * 28;
+    for (int c = 0; c < cnt; c++) {
+      int cc = r * per + c;
+      int bx = x0 + c * (bw + gap);
+      int t = v->vu[cc];
+      int nv = disp_ch[cc];
+      if (t > nv) nv = t;
+      else { nv -= dec; if (nv < t) nv = t; }
+      disp_ch[cc] = nv;
+      int peak = chan_peak[cc];
+      if (nv > peak) peak = nv;
+      else { peak -= dec / 2; if (peak < nv) peak = nv; }
+      chan_peak[cc] = peak;
+
+      int nh = h * nv / 255;
+      gfx_fill(bx, base - h, bw, h, c_grid);      /* repaint the whole bar */
+      if (style == 4) {                            /* mirrored around the middle */
+        int mid = base - h / 2, half = nh / 2;
+        if (half > 0) {
+          gfx_fill(bx, mid - half, bw, half, c_vu);
+          gfx_fill(bx, mid, bw, half, c_vu);
+        }
+      } else if (style == 3) {                     /* green / yellow / red thirds */
+        int h1 = h / 3, h2 = h * 2 / 3, a, b;
+        a = nh < h1 ? nh : h1;
+        if (a > 0) gfx_fill(bx, base - a, bw, a, c_vu);
+        if (nh > h1) { b = nh < h2 ? nh : h2; gfx_fill(bx, base - b, bw, b - h1, c_yellow); }
+        if (nh > h2) gfx_fill(bx, base - nh, bw, nh - h2, c_red);
+      } else if (style == 5) {                     /* one colour per channel */
+        if (nh > 0) gfx_fill(bx, base - nh, bw, nh, chan_colour(cc));
+      } else {
+        if (nh > 0) gfx_fill(bx, base - nh, bw, nh, c_vu);
+      }
+      if (style == 2 && (int32_t) (chan_flash[cc] - now) > 0 && nh > 0) {
+        int fh = nh > 4 ? 4 : nh;
+        gfx_fill(bx, base - nh, bw, fh, c_hot);
+      }
+      if (style == 1 && peak > 1) {                /* the peak-hold cap */
+        int ph = h * peak / 255;
+        if (ph > 1) gfx_fill(bx, base - ph, bw, 1, c_red);
+      }
+    }
   }
 }
 
@@ -794,7 +862,6 @@ static void update_spectrum(const player_view_t *v) {
 static void spec_erase_col(int bx, int y0, int y1) {
   if (y1 <= y0) return;
   gfx_fill(bx, y0, SP_BW, y1 - y0, c_panel);
-  int sdec = decay_units(&sp_us, 140);      /* ~the old 14/frame at 10 Hz */
   int gy[3] = { SP_BASE - 40, SP_BASE - 80, SP_BASE - 120 };
   for (int g = 0; g < 3; g++)
     if (gy[g] >= y0 && gy[g] < y1) gfx_fill(bx, gy[g], SP_BW, 1, c_grid);
