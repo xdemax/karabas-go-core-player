@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include "../fpga.h"
 #include "../audio.h"
 #include "../s3m_fpga.h"
@@ -54,6 +55,10 @@ int main(int argc, char **argv) {
   memcpy(h + 36, "data", 4);
   fwrite(h, 1, 44, out);
 
+  /* the engine keeps the samples in the SDRAM after the file: map it here */
+  { void *sd = mmap((void *) 0x10000000u, 32u << 20, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (sd != MAP_FAILED) { memcpy(sd, buf, n); free(buf); buf = sd; } }
   play_src_t src = { NULL, buf };
   if (s3m_fpga_start(&src, (uint32_t) n, NULL) != 0) {
     fprintf(stderr, "s3m: %s\n", s3m_fpga_error());

@@ -315,8 +315,21 @@ int s3m_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
   
   s3m_mod.chn = 0;
   
-  uint8_t *pcm_base = s3m_meta;
-  uint32_t pcm_size = sizeof(s3m_meta);
+  /* The samples must not live in a small static buffer: a normal module has
+     more than 32 KB of them. When the file itself is in the SDRAM (always on
+     the device), the samples go into the free window right after it. */
+  uint8_t *pcm_base;
+  uint32_t pcm_size;
+  {
+    uint32_t used = (size + 15u) & ~15u;
+    if (buf == (const uint8_t *) SDRAM_BASE && SDRAM_FILE_MAX > used) {
+      pcm_base = (uint8_t *) SDRAM_BASE + used;
+      pcm_size = SDRAM_FILE_MAX - used;
+    } else {
+      pcm_base = s3m_meta;
+      pcm_size = sizeof(s3m_meta);
+    }
+  }
   
   if (s3m_load_samples(buf, size, &s3m_mod, pcm_base, pcm_size) < 0) return -1;
   if (s3m_load_patterns(buf, size, &s3m_mod) < 0) return -1;
