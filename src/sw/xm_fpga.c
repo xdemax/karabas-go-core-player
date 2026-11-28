@@ -53,7 +53,8 @@ typedef struct {
   const uint8_t *data;
   const int16_t *hw_data;     // set when the hardware mixer can play this voice
   uint32_t len, loop, llen, end;
-  uint32_t pos, step;
+  uint64_t pos;              // 16.16, 64-bit: XM samples may exceed 65535 frames
+  uint32_t step;
   int note, vol, pan, active, smp, inst;
   int keyoff, notefade;
   int period, porta_dest, play_period;  // reference period units (linear: 1/64 semitone)
@@ -678,7 +679,7 @@ static void run_effect(xchan_t *c, int tick) {
         uint32_t off = (uint32_t) c->par << 8;
         uint32_t lim = c->llen ? c->end : c->len;
         if (off >= lim) c->active = 0;      // kFT2ST3OffsetOutOfRange
-        else { c->pos = off << 16; c->dir = 0; }
+        else { c->pos = (uint64_t) off << 16; c->dir = 0; }
       }
       break;
     case 0x0A:
@@ -969,7 +970,7 @@ static void chan_update_vol(xchan_t *ch) {
     int vu = 0;
     if (ch->active && v && ch->data && ch->len) {
       int span = X.spt > 0 ? X.spt : 1;
-      uint32_t idx = ch->pos >> 16;
+      uint32_t idx = (uint32_t) (ch->pos >> 16);
       for (int k = 0; k < 4; k++) {
         uint32_t j = idx + (uint32_t) (((uint64_t) ch->step * (uint32_t) (span * k) / 4u) >> 16);
         int t;
@@ -1307,7 +1308,7 @@ static void xm_hw_build(int i, uint32_t *w)
 
   /* the FPGA owns the running position: send W0 only when the sequencer really
      moved it (a note or a position effect) */
-  w[0] = xm_hw_seek[i] ? (ch->pos >> k) : xm_hw_shadow[i][0];
+  w[0] = xm_hw_seek[i] ? (uint32_t)((ch->pos >> k) & 0xFFFFFFFFu) : xm_hw_shadow[i][0];
   w[1] = step;
   w[2] = ((uint32_t)(cur_r & 0xFFFF) << 16) | (uint32_t)(cur_l & 0xFFFF);
   w[3] = (le << 16) | ls;
@@ -1373,7 +1374,7 @@ static void xm_hw_advance(int frames)
     uint64_t p;
     uint32_t idx, end;
     if (!ch->active || !ch->hw_data || !ch->len) continue;
-    p = (uint64_t)ch->pos + (uint64_t)ch->step * (uint32_t)frames;
+    p = ch->pos + (uint64_t)ch->step * (uint32_t)frames;
     idx = (uint32_t)(p >> 16);
     end = ch->end ? ch->end : ch->len;
     {
@@ -1398,10 +1399,10 @@ static void xm_hw_advance(int frames)
           uint32_t over = idx - end;
           if (over >= llen_w) over %= llen_w;
           p = ((uint64_t)(loop_w + over) << 16) | (p & 0xFFFFu);
-          ch->pos = (uint32_t)p;
+          ch->pos = p;
         }
       } else {
-        ch->pos = (uint32_t)p;
+        ch->pos = p;
       }
     }
   }
@@ -1417,7 +1418,7 @@ static uint32_t xm_hw_tick_q(void)
 /* close the previous tick, run the sequencer, commit, schedule the next one */
 static void xm_hw_tick(void)
 {
-  uint32_t ppos[XM_HW_VOICES];
+  uint64_t ppos[XM_HW_VOICES];
   int i, frames;
 
   if (xm_hw_tick_open) {
@@ -1794,7 +1795,7 @@ static void mix_slow(xchan_t *ch, int n) {
     if (pos < lo64) pos = lo64;
     if (pos >= end64) pos = end64 - 1;
   }
-  ch->pos = (uint32_t) pos;
+  ch->pos = (uint64_t) pos;
   ch->dir = (dir < 0);
 }
 
@@ -1810,6 +1811,14 @@ static inline int s_next(const uint8_t *d, uint32_t idx, uint32_t end,
     return (int8_t) d[loop + o];
   }
 }
+
+#ifdef HOST
+static int xm_solo = -2;
+static int xm_solo_ch(void) {
+  if (xm_solo == -2) { const char *e = getenv("XM_SOLO"); xm_solo = e ? atoi(e) : -1; }
+  return xm_solo;
+}
+#endif
 
 static void mix(int n) {
   // Channel-major: for each channel keep pos/step/gains in registers and add a block into the
@@ -1857,17 +1866,21 @@ static void mix(int n) {
     xchan_t *ch = &X.ch[c];
     int lg = ch->lgain, rg = ch->rgain;
     if (!ch->active || (lg | rg) == 0) continue;
-    uint32_t pos = ch->pos, step = ch->step, end = ch->end, loop = ch->loop, llen = ch->llen;
+#ifdef HOST
+    if (xm_solo_ch() >= 0 && c != xm_solo_ch()) continue;
+#endif
+    uint64_t pos = ch->pos;
+    uint32_t step = ch->step, end = ch->end, loop = ch->loop, llen = ch->llen;
     if (mix_skip[c]) {
       // A voice dropped by the limiter still has to keep its sample position for the next block.
       for (int i = 0; i < n; i++) {
         uint32_t over;
-        uint32_t idx = pos >> 16;
+        uint32_t idx = (uint32_t) (pos >> 16);
         if (idx >= end) {
           if (!llen) { ch->active = 0; break; }
           over = idx - end;
           if (over >= llen) over %= llen;
-          pos = ((loop + over) << 16) | (pos & 0xFFFF);
+          pos = ((uint64_t) (loop + over) << 16) | (pos & 0xFFFF);
         }
         pos += step;
       }
@@ -1884,7 +1897,7 @@ static void mix(int n) {
       int i = 0;
       if (X.interp) {
         for (; i + 1 < n; i += 2) {
-          uint32_t idx0 = pos >> 16;
+          uint32_t idx0 = (uint32_t) (pos >> 16);
           uint32_t fr0 = (pos >> 8) & 0xFFu;
           int a0 = (int8_t) data[idx0];
           int b0 = s_next(data, idx0, end, loop, llen, a0);
@@ -1892,7 +1905,7 @@ static void mix(int n) {
           mixbuf[2 * i] += (s * lg) >> 8;
           mixbuf[2 * i + 1] += (s * rg) >> 8;
           pos += step;
-          uint32_t idx1 = pos >> 16;
+          uint32_t idx1 = (uint32_t) (pos >> 16);
           uint32_t fr1 = (pos >> 8) & 0xFFu;
           int a1 = (int8_t) data[idx1];
           int b1 = s_next(data, idx1, end, loop, llen, a1);
@@ -1902,7 +1915,7 @@ static void mix(int n) {
           pos += step;
         }
         if (i < n) {
-          uint32_t idx0 = pos >> 16;
+          uint32_t idx0 = (uint32_t) (pos >> 16);
           uint32_t fr0 = (pos >> 8) & 0xFFu;
           int a0 = (int8_t) data[idx0];
           int b0 = s_next(data, idx0, end, loop, llen, a0);
@@ -1913,7 +1926,7 @@ static void mix(int n) {
         }
       } else {
         for (; i + 1 < n; i += 2) {
-          int s = (int8_t) data[pos >> 16];
+          int s = (int8_t) data[(uint32_t) (pos >> 16)];
           mixbuf[2 * i] += (s * lg) >> 8;
           mixbuf[2 * i + 1] += (s * rg) >> 8;
           pos += step;
@@ -1923,7 +1936,7 @@ static void mix(int n) {
           pos += step;
         }
         if (i < n) {
-          int s = (int8_t) data[pos >> 16];
+          int s = (int8_t) data[(uint32_t) (pos >> 16)];
           mixbuf[2 * i] += (s * lg) >> 8;
           mixbuf[2 * i + 1] += (s * rg) >> 8;
           pos += step;
@@ -1933,12 +1946,12 @@ static void mix(int n) {
       if (X.interp) {
         for (int i = 0; i < n; i += 2) {
           uint32_t over;
-          uint32_t idx = pos >> 16;
+          uint32_t idx = (uint32_t) (pos >> 16);
           if (idx >= end) {
             if (!llen) { ch->active = 0; break; }
             over = idx - end;
             if (over >= llen) over %= llen;
-            pos = ((loop + over) << 16) | (pos & 0xFFFF);
+            pos = ((uint64_t) (loop + over) << 16) | (pos & 0xFFFF);
             idx = loop + over;
           }
           uint32_t fr = (pos >> 8) & 0xFFu;
@@ -1954,7 +1967,7 @@ static void mix(int n) {
               if (!llen) { ch->active = 0; break; }
               over = idx - end;
               if (over >= llen) over %= llen;
-              pos = ((loop + over) << 16) | (pos & 0xFFFF);
+              pos = ((uint64_t) (loop + over) << 16) | (pos & 0xFFFF);
               idx = loop + over;
             }
             fr = (pos >> 8) & 0xFFu;
@@ -1969,12 +1982,12 @@ static void mix(int n) {
       } else {
         for (int i = 0; i < n; i += 2) {
           uint32_t over;
-          uint32_t idx = pos >> 16;
+          uint32_t idx = (uint32_t) (pos >> 16);
           if (idx >= end) {
             if (!llen) { ch->active = 0; break; }
             over = idx - end;
             if (over >= llen) over %= llen;
-            pos = ((loop + over) << 16) | (pos & 0xFFFF);
+            pos = ((uint64_t) (loop + over) << 16) | (pos & 0xFFFF);
             idx = loop + over;
           }
           int s = (int8_t) data[idx];
@@ -1987,7 +2000,7 @@ static void mix(int n) {
               if (!llen) { ch->active = 0; break; }
               over = idx - end;
               if (over >= llen) over %= llen;
-              pos = ((loop + over) << 16) | (pos & 0xFFFF);
+              pos = ((uint64_t) (loop + over) << 16) | (pos & 0xFFFF);
               idx = loop + over;
             }
             s = (int8_t) data[idx];
