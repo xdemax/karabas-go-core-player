@@ -1703,7 +1703,12 @@ void fpga_xm_audio(fmt_audio_t *o) {
       const xchan_t *ch = &X.ch[c];
       int b, add, v;
       if (!ch->active || !ch->hw_data) continue;
-      b = 28 + ((ch->note - 49) * 79) / 256;   /* ~3.7 bands per octave */
+      /* 96 XM notes over the 32 bands: low notes left, high notes right.
+         A Hz-based mapping put every note in the top third (C-4 = 8363 Hz). */
+      {
+        int n = (ch->note > 0) ? ch->note : 49;
+        b = (n - 1) * (FMT_BANDS - 1) / 95;
+      }
       if (b < 0) b = 0;
       if (b > FMT_BANDS - 1) b = FMT_BANDS - 1;
       add = ((int) xm_hw_gl[c] + (int) xm_hw_gr[c]) >> 6;   /* full voice ~127 */
