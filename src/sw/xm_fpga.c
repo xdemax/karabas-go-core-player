@@ -427,8 +427,21 @@ static void chan_update_vol(xchan_t *ch, int c) {
   ch->rgain = v * ch->pan;
   {
     int vu = 0;
-    if (ch->active && v && ch->data && ch->len && ch->smp >= 0 && ch->smp < X.nsmp)
-      vu = (int) X.smp[ch->smp].peak * v >> 5;
+    if (ch->active && v && ch->data && ch->len) {
+      /* the loudest of a few points across the coming tick: moves with the
+         music, unlike the single sample at pos (which jittered randomly) */
+      int span = X.spt > 0 ? X.spt : 1;
+      uint32_t idx = ch->pos >> 16;
+      for (int k = 0; k < 4; k++) {
+        uint32_t j = idx + (uint32_t) (((uint64_t) ch->step * (uint32_t) (span * k) / 4u) >> 16);
+        int t;
+        if (j >= ch->len) j = ch->loop < ch->len ? ch->loop : 0;
+        t = (int8_t) ch->data[j];
+        if (t < 0) t = -t;
+        if (t > vu) vu = t;
+      }
+      vu = vu * v >> 5;
+    }
     if (vu > 255) vu = 255;
     X.vu[c] = (uint8_t) vu;
   }

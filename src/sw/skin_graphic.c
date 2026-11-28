@@ -683,7 +683,14 @@ static void update_spectrum_alt(const player_view_t *v);
 
 static int spec_style_prev = -1;
 
+static uint32_t tracker_seq;
+
 static void update_tracker(const player_view_t *v) {
+  {
+    uint32_t sq = info_note_seq();
+    if (sq == tracker_seq) return;
+    tracker_seq = sq;
+  }
   static const char *nm[12] = { "C-", "C#", "D-", "D#", "E-", "F-",
                                 "F#", "G-", "G#", "A-", "A#", "B-" };
   info_note_t ev[INFO_NOTE_RING];
@@ -930,7 +937,6 @@ static void update_spectrum_alt(const player_view_t *v) {
   static uint32_t sp_alt_us;
   int mdec = decay_units(&sp_alt_us, 140);
   int center = SP_BASE - SP_H / 2;
-  int gy[3] = { SP_BASE - 40, SP_BASE - 80, SP_BASE - 120 };
   for (int i = 0; i < SP_BARS; i++) {
     int si = (i * (FMT_BANDS - 1)) / (SP_BARS - 1);
     int t = v->bands[si];
@@ -948,21 +954,14 @@ static void update_spectrum_alt(const player_view_t *v) {
     disp_bands[i] = nv;
 
     int bx = SP_X + i * SP_STEP;
+    int oh = old * SP_H / 255 / 2;
     int nh = nv * SP_H / 255 / 2;
-
-    /* Repaint the whole column every frame: an incremental erase of the mirror
-       and its caps left alternating frames with stale pixels (the flicker). */
-    gfx_fill(bx, center - SP_H / 2, SP_BW, SP_H, c_panel);
-    for (int g = 0; g < 3; g++)
-      if (gy[g] >= center - SP_H / 2 && gy[g] < center + SP_H / 2)
-        gfx_fill(bx, gy[g], SP_BW, 1, c_grid);
-    if (nh > 0) {
-      mir_zone(bx, 0, nh, 0);
-      mir_zone(bx, 0, nh, 1);
-    }
-    if (nh > 1) {
-      gfx_fill(bx, center - nh - 1, SP_BW, 1, c_spec);
-      gfx_fill(bx, center + nh, SP_BW, 1, c_spec);
+    if (nh > oh) {
+      mir_zone(bx, oh, nh, 0);
+      mir_zone(bx, oh, nh, 1);
+    } else if (nh < oh) {
+      spec_erase_col(bx, center - oh, center - nh);
+      spec_erase_col(bx, center + nh, center + oh);
     }
   }
 }
@@ -996,7 +995,7 @@ static void footer_meta(const player_view_t *v, char *out, int n) {
   const char *d = (v->debug && v->debug[0]) ? v->debug : "";
   const char *b = v->build ? v->build : "";
   for (; d[0] && i < n - 1; d++) out[i++] = *d;
-  if (d != (v->debug ? v->debug : "") && i < n - 1 && b[0]) out[i++] = ' ';
+  if (v->debug && v->debug[0] && b[0] && i < n - 1) out[i++] = ' ';
   for (; b[0] && i < n - 1; b++) out[i++] = *b;
   out[i] = 0;
 }

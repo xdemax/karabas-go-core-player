@@ -215,7 +215,8 @@ static uint32_t settings_us;
 
 /* Persist the UI choices in /config/musicplayer.ini (the firmware rewrites it). */
 static void save_settings(void) {
-  settings_save(spec_style, chan_style, volume_setting);
+  int rc = settings_save(spec_style, chan_style, volume_setting);
+  status(rc == 0 ? "cfg saved" : "cfg err");
 }
 
 static void np_begin(const fmt_module_t *m, const char *name) {
