@@ -50,7 +50,7 @@ static int list_row_h(void) { int s = cur_font_step; if (s < 0) s = 0; else if (
 #define SP_HI   170
 
 static uint8_t c_bg, c_panel, c_head, c_sel, c_accent, c_line, c_vu, c_hot, c_spec, c_grid, c_yellow, c_red, c_vud;
-static uint8_t c_cyan, c_violet, c_gold;
+static uint8_t c_cyan, c_violet, c_gold, c_white;
 static ramp_t r_text, r_dim, r_accent, r_ptext, r_pdim, r_paccent, r_pyellow, r_pgreen;
 
 static int last_sel = -1, last_top = -1, last_now = -1, last_paused = -1, last_font_step = -1;
@@ -95,6 +95,7 @@ static void col_init(void) {
   c_cyan   = gfx_color(0x40e0ff);
   c_violet = gfx_color(0xb070ff);
   c_gold   = gfx_color(0xffc21a);
+  c_white  = gfx_color(0xffffff);
   c_grid = gfx_color(0x1a2433);
   c_yellow = gfx_color(0xffd24a);
   c_red = gfx_color(0xff5a5a);
@@ -502,6 +503,7 @@ static void update_meter(int32_t peak, int y, int *disp) {
 }
 
 static uint32_t chan_hit_us[FMT_CHANNELS];   /* the last strong hit of a channel */
+static int chan_flash_h[FMT_CHANNELS];       /* the height of the explosion bar */
 
 static void update_channels(const player_view_t *v) {
   if (!v->spectrum) {
@@ -543,14 +545,21 @@ static void update_channels(const player_view_t *v) {
     else { nv -= dec; if (nv < t) nv = t; }
     disp_ch[cc] = nv;
 
-    /* A strong hit: the bar runs through the rainbow for ~220 ms, then stays
-       gold for ~380 ms and goes back to the normal colour. */
+    /* A strong hit: the bar shoots to its full height, white then gold (the
+       "explosion"), then runs through the rainbow on the level part, holds gold
+       and returns to the normal colour. */
     int col = c_vu, force = 0;
     if (t > 140 && (int) t - old > 60) chan_hit_us[cc] = now;
     if (chan_hit_us[cc]) {
       uint32_t ph = now - chan_hit_us[cc];
-      if (ph < 220000u) {
-        switch ((ph / 22000u) % 7u) {
+      if (ph < 90000u) {                     /* the explosion */
+        col = (ph < 45000u) ? c_white : c_gold;
+        gfx_fill(bx, base - h, bw, h, col);
+        chan_flash_h[cc] = h;
+        continue;
+      }
+      if (ph < 320000u) {
+        switch ((ph / 33000u) % 7u) {
           case 0: col = c_red;    break;
           case 1: col = c_hot;    break;
           case 2: col = c_yellow; break;
@@ -560,17 +569,21 @@ static void update_channels(const player_view_t *v) {
           default: col = c_violet; break;
         }
         force = 1;
-      } else if (ph < 600000u) {
+      } else if (ph < 700000u) {
         col = c_gold;
         force = 1;
       } else {
         chan_hit_us[cc] = 0;
-        force = 1;               /* one repaint back to the normal colour */
+        force = 1;
       }
     }
-
     int oh = h * old / 255;
     int nh = h * nv / 255;
+    if (chan_flash_h[cc]) {
+      int cf = chan_flash_h[cc];
+      if (cf > nh) gfx_fill(bx, base - cf, bw, cf - nh, c_grid);
+      chan_flash_h[cc] = 0;
+    }
     if (nh < oh) gfx_fill(bx, base - oh, bw, oh - nh, c_grid);
     if (force) {
       if (nh > 0) gfx_fill(bx, base - nh, bw, nh, col);
