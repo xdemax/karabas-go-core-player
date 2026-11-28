@@ -53,6 +53,7 @@ typedef struct {
   uint32_t per, per_target, per_base;   /* MikMod Amiga period state */
   uint32_t c2spd;
   int smp, vol, pan, active, keyoff;
+  int ins;                  /* the last instrument number (ST3 keeps it) */
   uint8_t eff, par;
   int porta_speed, vol_slide, tone_slide;   /* per-channel parameter memory (0 = repeat last) */
   int chan_vol;             /* Mxx/Nxy: channel volume 0..64 */
@@ -428,7 +429,9 @@ static uint32_t s3m_gliss_period(uint32_t per, uint32_t c2spd) {
 static void s3m_note_on(s3m_module_t *m, int ch, int note, int instr, int vol) {
   if (ch < 0 || ch >= 32) return;
   s3m_voice_t *v = &m->vox[ch];
+  if (instr <= 0) instr = v->ins;   /* a note without an instrument recalls it */
   if (instr > 0 && instr <= m->nsmp) {
+    v->ins = instr;
     v->smp = instr - 1;
     v->vol = m->smp[instr - 1].vol;
   }
@@ -753,10 +756,28 @@ static int s3m_seq_tick(void) {
               if (par) v->offset = par;
               v->offset_set = 1;
             }
+            if (!note && instr > 0 && instr <= m->nsmp) {
+              /* ST3: a lone instrument number reloads its volume but does not
+                 swap the sample that is already playing */
+              v->ins = instr;
+              if (m->smp[instr - 1].data && m->smp[instr - 1].len)
+                v->vol = m->smp[instr - 1].vol;
+            }
             if (note && (eff == 0x07 || eff == 0x0C) && v->active) {
-              /* tone portamento: slide to the new note instead of retriggering */
-              uint32_t c2 = (v->smp >= 0 && v->smp < 99) ? m->smp[v->smp].c2spd : 8363;
-              v->per_target = s3m_period_for(note, v->c2spd ? v->c2spd : c2);
+              /* tone portamento: slide to the new note instead of retriggering.
+                 An instrument in the cell reloads the volume; a different
+                 sample only changes the C-2 speed (ST3 keeps the old sample
+                 playing, kST3PortaSampleChange). */
+              if (instr > 0 && instr <= m->nsmp) {
+                const s3m_sample_t *ns = &m->smp[instr - 1];
+                v->ins = instr;
+                if (ns->data && ns->len) {
+                  v->vol = ns->vol;
+                  if (instr - 1 != v->smp)
+                    v->c2spd = s3m_tuned_c2spd(ns->c2spd, v->finetune);
+                }
+              }
+              v->per_target = s3m_period_for(note, v->c2spd);
               if (par && eff == 0x07) v->porta_speed = par;  /* Lxy's param is the vol slide */
             } else if (note) {
               s3m_note_on(m, ch, note, instr, vol);
