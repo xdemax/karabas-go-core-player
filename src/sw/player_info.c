@@ -132,6 +132,15 @@ void info_audio(int16_t l, int16_t r)
   if (r > peak_r) peak_r = r;
 }
 
+/* The universal level: the hardware tap on the DAC FIFO write (menu_soc.v).
+   Every format uses this one source; nothing is estimated per engine. */
+void info_output_level(int32_t *l, int32_t *r)
+{
+  uint32_t v = loading ? 0u : MIX_LEVEL;
+  *l = (int32_t) (v & 0xFFFFu);
+  *r = (int32_t) (v >> 16);
+}
+
 void info_level(int32_t l, int32_t r)
 {
   level_l = l; level_r = r;

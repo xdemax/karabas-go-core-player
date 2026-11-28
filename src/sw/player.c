@@ -73,8 +73,8 @@ static void view_fill(int audio) {
        (see menu_soc.v, 0x110). The format's own estimate is only a fallback
        for bitstreams without the tap. */
     {
-      uint32_t lv = info_loading() ? 0u : MIX_LEVEL;
-      int32_t l = (int32_t) (lv & 0xFFFFu), r = (int32_t) (lv >> 16);
+      int32_t l = 0, r = 0;
+      info_output_level(&l, &r);
       fa.level_l = l;
       fa.level_r = r;
       if (l > fa.peak_l) fa.peak_l = l;
@@ -512,9 +512,10 @@ void player_run(void) {
     // While a list key is held the player panel refreshes slowly (5 Hz); after the key is
     // released it goes back to 30 Hz, or 20 Hz for a dense 24+ channel module. The spectrum
     // analyzer is the expensive part of the UI and the mixer must keep the audio FIFO fed.
-    /* When the FPGA mixes (audio_ps == 0) the UI cannot starve the FIFO, so a
-       dense module gets the same 30 Hz panel as a narrow one. */
-    uint32_t panel_us = (view_ch >= 20 && audio_ps >= 1000u) ? 100000u : 33000u;
+    /* One rate for every format and channel count: the synthesis/UI costs the
+       same and the FPGA keeps the FIFO fed (the old 10 Hz fallback for >=20
+       channels existed only for the software mixer). */
+    uint32_t panel_us = 33000u;
     if (np_on && (uint32_t) (R_US - np_us) >= panel_us &&
         ((uint32_t) (R_US - nav_t) >= 150000u || (uint32_t) (R_US - np_us) >= 200000u)) {
       np_us = R_US;
