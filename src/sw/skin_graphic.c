@@ -443,6 +443,13 @@ static void update_progress(const player_view_t *v) {
       gfx_text_center(&f20, PX + PW / 2, 119, b, msg == 2 ? r_paccent : r_pdim);
     }
     if (load_x >= 0) { gfx_fill(PX + load_x, 114, PW / 4, 6, c_panel); load_x = -1; }
+    /* A new track is being loaded: the previous track's L/R bars must not stay
+       on screen (this is the common path for every format). */
+    if (disp_vu_l || disp_vu_r) {
+      disp_vu_l = disp_vu_r = 0;
+      gfx_fill(PX + 20, 132, PW - 20, 14, c_bg);
+      gfx_fill(PX + 20, 154, PW - 20, 14, c_bg);
+    }
     last_prog = -1;
     return;
   }
