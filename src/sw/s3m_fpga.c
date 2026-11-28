@@ -662,7 +662,7 @@ static void s3m_tick_effects(s3m_module_t *m) {
        of the period for the tick (Sndmix.cpp ReadNote: period = chn.nPeriod,
        then the effects change that copy).  Our v->per is the played value, so
        a new row must start from the un-modulated base again. */
-    if (!tick) v->per = v->per_base;
+    if (!tick && v->per_base) v->per = v->per_base;
 
     if (!eff) {
       v->vol_out = (v->cut ? 0 : s3m_clampi(v->vol, 0, 64)) * v->chan_vol / 64;
