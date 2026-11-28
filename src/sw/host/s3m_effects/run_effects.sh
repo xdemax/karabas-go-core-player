@@ -31,12 +31,7 @@ render_pair() {
       --samplerate 48000 "$name.s3m" >/dev/null 2>&1 )
 }
 
-if [ ! -f "$OUT/control.our.wav" ] || [ ! -f "$OUT/control.s3m.wav" ]; then
-  render_pair control
-fi
-GAIN=$(python3 "$CMP" --gain-only --ours "$OUT/control.our.wav" \
-                        --ref "$OUT/control.s3m.wav")
-echo "control gain offset: ${GAIN} dB (our mixer vs libopenmpt headroom)"
+render_pair control
 
 : > "$OUT/results.csv"
 for s3m in "$OUT"/*.s3m; do
@@ -47,7 +42,7 @@ for s3m in "$OUT"/*.s3m; do
   fi
   render_pair "$name"
   python3 "$CMP" --ours "$OUT/$name.our.wav" --ref "$OUT/$name.s3m.wav" \
-      --json "$OUT/$name.json" --label "$name" --gain-db "$GAIN" \
+      --json "$OUT/$name.json" --label "$name" \
       --csv "$OUT/results.csv" || true
 done
 

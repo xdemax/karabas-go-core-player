@@ -50,6 +50,7 @@ static void reset_fake(void)
   memset(s3m_hw_gr, 0, sizeof(s3m_hw_gr));
   s3m_mod.chn = 2;
   s3m_mod.gvol = 64;
+  s3m_mod.master_gain = 292;   /* the gain formula's base constant */
   for (int i = 0; i < 32; i++) { s3m_mod.vox[i].chan_vol = 64; s3m_mod.vox[i].cut_tick = -1; s3m_mod.vox[i].note_delay = -1; }
   s3m_mod.nsmp = 1;
   s3m_volume = 64;
@@ -499,6 +500,7 @@ static void test_mix16(void)
 int main(void)
 {
   s3m_mod.gvol = 64;
+  s3m_mod.master_gain = 292;
   s3m_volume = 64;
 
   // Q7.8 gain: the software formula scaled into the RTL MAC.

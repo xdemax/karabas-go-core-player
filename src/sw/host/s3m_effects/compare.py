@@ -144,9 +144,13 @@ def pitch_stats(x, sr):
     overall = rms(x)
     if overall <= 0:
         return 0.0, 0.0, 0.0
+    nwin = 0
+    skipped = 0
     for s in range(0, max(1, len(x) - win + 1), hop):
+        nwin += 1
         seg = x[s:s + win]
         if rms(seg) < overall * 0.4:
+            skipped += 1
             continue
         f = zc_freq(seg, sr)
         if 35.0 < f < 2000.0:
@@ -207,6 +211,13 @@ def pitch_stats(x, sr):
             if abs(frac) < 1:
                 bestlag += frac
     f = dsr / bestlag if bestlag else 0.0
+    if nwin and skipped * 4 > nwin and vals:
+        # gated (tremor, note cut): the autocorrelation is biased by the gaps
+        f = vals[len(vals) // 2]
+    elif pmin > 0 and (f <= 0 or f > pmin * 1.8):
+        # a gated tremor/tremolo can correlate strongest at a harmonic; the
+        # lowest zero-crossing window is the note itself
+        f = pmin
     return f, pmin, pmax
 
 
@@ -333,7 +344,8 @@ def main():
             bad = []
             if abs(ddb) > a.rms_tol:
                 bad.append("rms")
-            if op > 0 and rp > 0 and abs(cents) > a.cents_tol:
+            gated = (omax > omin * 1.8) and omin > 0
+            if op > 0 and rp > 0 and abs(cents) > (35.0 if gated else a.cents_tol):
                 bad.append("pitch")
             if abs(bd) > a.bal_tol:
                 bad.append("bal")

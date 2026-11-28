@@ -27,6 +27,9 @@ SAMPLE_RATE = 48000
 
 
 def sample_bytes(kind="sine", amp=100):
+    if kind == "stereo":
+        base = sample_bytes("sine", amp)
+        return base + base          # S3M stereo: L block then R block
     out = bytearray()
     for i in range(LOOP):
         if kind == "square":
@@ -93,6 +96,7 @@ def make_s3m(title, pat_blocks, orders, sample_kind="sine"):
     insnum = 1
     ordnum = len(orders)
     pcm = sample_bytes(sample_kind)
+    stereo = sample_kind == "stereo"
 
     hdr = bytearray(0x60)
     t = title.encode("ascii", "replace")[:27]
@@ -130,7 +134,7 @@ def make_s3m(title, pat_blocks, orders, sample_kind="sine"):
     struct.pack_into("<I", ih, 20, 0)
     struct.pack_into("<I", ih, 24, LOOP)
     ih[28] = 64
-    ih[31] = 1                                    # looped
+    ih[31] = 1 | (2 if stereo else 0)             # looped, maybe stereo
     struct.pack_into("<I", ih, 32, C2SPD)
     ih[48:76] = b"SINE LOOP\x00".ljust(28, b"\x00")
     body += ih
@@ -188,6 +192,14 @@ def eff_rows(letter, par, repeats=3, start=None):
 # control (also the gain reference)
 add("control", [(N, None, 0), (N, None, 0), (N, None, 0), (N, None, 0), C00],
     note="steady C-4, no effect")
+add("STEREO", [(N, None, 0), (N, None, 0), (N, None, 0), (N, None, 0), C00],
+    sample="stereo", note="stereo sample: L/R split, averaged to mono")
+
+# kST3EffectMemory: the memory is shared between the S3M effects
+add("D04E00", [(N, None, 0), (None, "D", 0x04), (None, "E", 0x00),
+               (None, "E", 0x00), C00], note="D04 then E00 (shared memory)")
+add("A03D00", [(N, None, 0), (None, "A", 0x03), (None, "D", 0x00),
+               (None, "D", 0x00), C00], note="A03 then D00 (shared memory)")
 
 # A: speed.  Row 1 switches speed, the following rows use it.
 add("A03", [(N, None, 0), (None, "A", 0x03), (N, None, 0), (N, None, 0), C00],
@@ -253,7 +265,7 @@ add("S32", [(N, None, 0), (None, "S", 0x32), (None, "H", 0x84),
             (None, "H", 0x84), C00], note="S32 square vibrato wave")
 add("S36", [(N, None, 0), (None, "S", 0x36), (None, "H", 0x84),
             (N, "H", 0x84), (N, "H", 0x84), C00],
-    note="S36 square, phase kept on a new note")
+    note="S36 square, bit 2 ignored (ST3 mask)")
 add("S40", [(N, None, 0), (None, "S", 0x40), (None, "R", 0x84),
             (None, "R", 0x84), C00], note="S40 sine tremolo wave")
 add("S41", [(N, None, 0), (None, "S", 0x41), (None, "R", 0x84),
