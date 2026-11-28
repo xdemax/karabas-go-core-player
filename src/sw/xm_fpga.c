@@ -1046,9 +1046,16 @@ static void chan_tick(xchan_t *ch, int tick) {
   if (ins) {
     ch->venv_pos = env_next(ins, 0, ch->venv_pos, ch->keyoff);
     ch->penv_pos = env_next(ins, 1, ch->penv_pos, ch->keyoff);
-    if ((ins->vtype & 1) && ins->nvol && ch->keyoff && !(ins->vtype & 4)) {
+    if ((ins->vtype & 1) && ins->nvol && !(ins->vtype & 4)) {
       int n = ins->nvol > 12 ? 12 : ins->nvol;
-      if (ch->venv_pos >= le16(ins->venv + (n - 1) * 4)) ch->notefade = 1;
+      if (ch->venv_pos >= le16(ins->venv + (n - 1) * 4)) {
+        // end of a non-looping volume envelope: FT2 starts the fade-out when
+        // the note was keyed off, and stops the channel outright when the
+        // last point is silent (Sndmix.cpp:1326-1340)
+        int lastv = le16(ins->venv + (n - 1) * 4 + 2);
+        if (ch->keyoff) ch->notefade = 1;
+        if (lastv == 0) { ch->notefade = 1; ch->fade = 0; }
+      }
     }
   }
 }
