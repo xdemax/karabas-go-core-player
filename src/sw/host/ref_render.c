@@ -31,7 +31,7 @@ int main(int argc, char **argv)
   openmpt_module *mod = openmpt_module_create2(openmpt_stream_get_file_callbacks(),
                                                mf, NULL, NULL, NULL, NULL, &err, &msg, NULL);
   if (!mod) { fprintf(stderr, "libopenmpt: %d %s\n", err, msg ? msg : ""); return 1; }
-  openmpt_module_set_repeat_count(mod, 0);
+  openmpt_module_set_repeat_count(mod, getenv("REF_REPEAT") ? atoi(getenv("REF_REPEAT")) : 0);
   /* Optional: match the player's linear interpolation for A/B runs. */
   if (getenv("REF_IL"))
     openmpt_module_set_render_param(mod, OPENMPT_MODULE_RENDER_INTERPOLATIONFILTER_LENGTH,

@@ -132,9 +132,17 @@ int main(void) {
   for (int i = 500; i < 1000 && i < outn; i++) if (out[i * 2]) late++;
   if (late < 400) FAIL("the loop is silent (%d/500)", late);
 
-  int guard = 0;
-  while (!fpga_xm_finished() && guard++ < 10000) fpga_xm_service();
-  if (!fpga_xm_finished()) FAIL("the song never reached its end");
+  // FT2 wraps the order list to the restart position instead of stopping
+  int guard = 0, wrapped = 0;
+  uint32_t last = 0;
+  while (!fpga_xm_finished() && guard++ < 300000) {
+    fpga_xm_service();
+    fpga_xm_position(&cur, &total);
+    if (cur < last && cur == 0) { wrapped = 1; break; }
+    last = cur;
+  }
+  if (fpga_xm_finished()) FAIL("the song stopped at the end instead of restarting");
+  if (!wrapped) FAIL("the order list did not wrap to the restart position");
 
   fpga_xm_stop();
   if (fpga_xm_active()) FAIL("still active after stop");
