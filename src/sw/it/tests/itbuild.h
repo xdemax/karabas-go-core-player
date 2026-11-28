@@ -17,6 +17,10 @@ typedef struct {
     int      instmode;
     uint8_t  nna, dct, dca;
     uint16_t fadeout;
+    uint8_t  ins_dfp;            /* instrument DfP 0x19 (0x80 = no pan) */
+    int8_t   pps;                /* pitch-pan separation */
+    uint8_t  ppc;                /* pitch-pan centre note */
+    uint8_t  smp_dfp[2];         /* sample DfP 0x2F: bit7 = use 0..127 */
     int      venv_n;             /* volume envelope: nodes (tick,value) */
     uint16_t venv_t[8]; uint8_t venv_v[8];
     uint8_t  venv_flags, venv_lpb, venv_lpe, venv_slb, venv_sle;
@@ -48,7 +52,8 @@ static size_t itb_build(uint8_t *f, size_t cap, const itb_cfg_t *c)
         off_i = pos; pos += 554; p = f + off_i;
         memcpy(p, "IMPI", 4);
         p[0x11] = c->nna; p[0x12] = c->dct; p[0x13] = c->dca; itb_p16(p + 0x14, c->fadeout);
-        p[0x18] = 128; p[0x19] = 0x80;
+        p[0x16] = (uint8_t)c->pps; p[0x17] = c->ppc;
+        p[0x18] = 128; p[0x19] = c->ins_dfp;
         for (i = 0; i < 120; i++) { p[0x40 + i * 2] = (uint8_t)i; p[0x41 + i * 2] = 1; }
         if (c->venv_n) {
             uint8_t *e = p + 0x130;
@@ -63,7 +68,7 @@ static size_t itb_build(uint8_t *f, size_t cap, const itb_cfg_t *c)
     for (k = 0; k < 2; k++) {
         uint8_t *p = f + off_s[k];
         memcpy(p, "IMPS", 4);
-        p[0x11] = 64; p[0x12] = 1 | 0x10; p[0x13] = 64; p[0x2E] = 1;
+        p[0x11] = 64; p[0x12] = 1 | 0x10; p[0x13] = 64; p[0x2E] = 1; p[0x2F] = c->smp_dfp[k];
         itb_p32(p + 0x30, 64); itb_p32(p + 0x34, 0); itb_p32(p + 0x38, 64);
         itb_p32(p + 0x3C, 8363); itb_p32(p + 0x48, (uint32_t)dp);
         for (i = 0; i < 64; i++) f[dp + i] = (uint8_t)(int8_t)(i < 32 ? i * 4 - 64 : 192 - i * 4);

@@ -120,6 +120,13 @@ static int env_ended_at_zero(const it_env_t *e, unsigned pos)
     return pos >= e->node[e->num - 1].tick && e->node[e->num - 1].value == 0;
 }
 
+/* past the last node (a looped envelope never finishes while looping) */
+static int env_finished(const it_env_t *e, unsigned pos)
+{
+    if (e->num == 0) return 1;
+    return pos >= e->node[e->num - 1].tick;
+}
+
 /* ======================================================================= */
 /* voice pool                                                              */
 /* ======================================================================= */
@@ -178,7 +185,8 @@ static void voice_keyoff(it_player_t *p, int i)
     it_voice_t *v = &p->vox[i];
     if (v->state == IT_VS_FREE || v->state == IT_VS_DYING || v->keyoff) return;
     v->keyoff = 1;
-    if (!v->ins) { vox_kill(p, i); return; }      /* sample mode: note off = cut */
+    /* sample mode: note off only releases the sustain loop (OCP itplay.c:1355);
+       the sample keeps playing its regular loop / tail. */
     voice_loop(v, &p->fm[i]);
 }
 
@@ -273,6 +281,8 @@ static void voice_tick(it_player_t *p, int i)
     }
 
     if (ins) {
+        const it_env_t *ve = &ins->vol;
+        int fade_on = 0;
         if ((ins->vol.flags & IT_ENV_ON) && !(v->env_off & 1)) {
             ev = env_eval(&ins->vol, v->env_pos[0]);
             end0 = env_ended_at_zero(&ins->vol, v->env_pos[0]);
@@ -281,8 +291,21 @@ static void voice_tick(it_player_t *p, int i)
             ep = env_eval(&ins->pan, v->env_pos[1]);
         if ((ins->pitch.flags & IT_ENV_ON) && !(ins->pitch.flags & IT_ENV_FILTER) && !(v->env_off & 4))
             ef = env_eval(&ins->pitch, v->env_pos[2]);
-        if ((v->keyoff || v->fadeflag) && ins->fadeout) {
-            uint32_t dec = (uint32_t)ins->fadeout * (ins->old_format ? 64u : 32u);
+        /* Note-off starts the fadeout only once the volume envelope stopped
+           holding the note: no envelope, looped envelope, or past its last
+           node (OCP itplay.c:1344-1358, MikMod mplayer.c:472). */
+        if (v->fadeflag) fade_on = 1;
+        else if (v->keyoff) {
+            if (!(ve->flags & IT_ENV_ON) || (v->env_off & 1)) fade_on = 1;
+            else if (ve->flags & IT_ENV_LOOP) fade_on = 1;
+            else if (env_finished(ve, v->env_pos[0])) fade_on = 1;
+        } else if ((ve->flags & IT_ENV_ON) && !(v->env_off & 1)
+                   && !(ve->flags & IT_ENV_LOOP) && env_finished(ve, v->env_pos[0])) {
+            fade_on = 1;            /* envelope ended by itself: fadeout starts */
+        }
+        if (fade_on && ins->fadeout) {
+            /* 1024/fadeout ticks from unity to silence, like the references */
+            uint32_t dec = (uint32_t)ins->fadeout * (ins->old_format ? 128u : 64u);
             v->fade = v->fade > dec ? v->fade - dec : 0;
         }
     }
@@ -295,14 +318,13 @@ static void voice_tick(it_player_t *p, int i)
     b = b * p->gv >> 7;
     b = (b * (uint32_t)ev) >> 14;
     b = (b * (v->fade >> 4)) >> 12;
-    b = b * p->mv >> 7;
     vol = (int)(b >> 6);
     vol = clampi((int)(((int64_t)vol * p->out_gain) >> 8), 0, 256);
 
     /* pan */
     pan = v->pan256;
     if (ep) pan += ep * (128 - absi(pan - 128)) / (32 * 256);
-    if (ins && ins->pps) pan += ((int)v->note - (int)ins->ppc) * ins->pps / 8;
+    if (ins && ins->pps) pan += ((int)v->note - (int)ins->ppc) * ins->pps / 256;
     pan = clampi(pan, 0, 256);
     if (v->surround || !(p->m->flags & IT_F_STEREO)) pan = 128;
     else pan = 128 + (pan - 128) * (int)p->sep / 128;
@@ -351,8 +373,9 @@ static void apply_defaults(it_player_t *p, it_chn_t *ch, const it_sample_t *s, c
     int vol = s->vol, pan = -1;
     if (ins && ins->rv) vol += ((int)(rnd(p) % (2u * ins->rv + 1u)) - (int)ins->rv) * vol / 100;
     ch->vol = (uint8_t)clampi(vol, 0, 64);
-    /* IT: instrument DfP bit7 = use its pan; sample DfP bit7 = pan disabled */
-    if (!(s->dfp & 0x80)) pan = s->dfp & 0x7F;
+    /* IT: instrument DfP bit7 set = use instrument pan; sample DfP bit7 set
+       = use the sample's pan (MikMod load_it.c:701, OCP itplay.c:220). */
+    if (s->dfp & 0x80) pan = s->dfp & 0x7F;
     if (ins && (ins->dfp & 0x80)) pan = ins->dfp & 0x7F;
     if (pan >= 0) { ch->pan = (uint8_t)clampi(pan, 0, 64); ch->surround = 0; }
     if (ins && ins->rp)
@@ -388,6 +411,8 @@ static void note_on(it_player_t *p, unsigned ci, unsigned n, int set_def)
     const it_instrument_t *ins; const it_sample_t *s;
     unsigned smpno = 0, ntr = n;
     uint32_t off = 0;
+    uint16_t carry[3] = { 0, 0, 0 };
+    int have_carry = 0, vi;
 
     if (!resolve_sample(p, ch, n, &ins, &smpno, &ntr)) return;
     s = &p->m->smp[smpno - 1];
@@ -398,6 +423,14 @@ static void note_on(it_player_t *p, unsigned ci, unsigned n, int set_def)
         ch->last_note = (uint8_t)n;
         if (set_def) apply_defaults(p, ch, s, ins);
         return;
+    }
+
+    /* IT_ENV_CARRY: the new instrument keeps the envelope position of the
+       voice it replaces (OCP itplay.c:349-355). Snapshot before NNA steals it. */
+    if (ins && ch->vidx >= 0 && p->vox[ch->vidx].state == IT_VS_MASTER) {
+        const it_voice_t *pv = &p->vox[ch->vidx];
+        carry[0] = pv->env_pos[0]; carry[1] = pv->env_pos[1]; carry[2] = pv->env_pos[2];
+        have_carry = 1;
     }
 
     if (p->instmode) do_nna(p, ci, ins, smpno, ntr);
@@ -413,7 +446,13 @@ static void note_on(it_player_t *p, unsigned ci, unsigned n, int set_def)
         off = ((uint32_t)prm << 8) + ((uint32_t)ch->hi_off << 16);
         if (off >= s->length) off = s->loop_mode ? s->loop_begin : s->length;   /* see PLAYER_NOTES */
     }
-    voice_start(p, ci, s, smpno, ins, ch->inst, n, ntr, off);
+    vi = voice_start(p, ci, s, smpno, ins, ch->inst, n, ntr, off);
+    if (have_carry && ins) {
+        it_voice_t *nv = &p->vox[vi];
+        if (ins->vol.flags   & IT_ENV_CARRY) nv->env_pos[0] = carry[0];
+        if (ins->pan.flags   & IT_ENV_CARRY) nv->env_pos[1] = carry[1];
+        if (ins->pitch.flags & IT_ENV_CARRY) nv->env_pos[2] = carry[2];
+    }
 
     if (!(ch->vib_wave & 4)) ch->vib_pos = 0;
     if (!(ch->trm_wave & 4)) ch->trm_pos = 0;
@@ -452,10 +491,11 @@ static void chn_note(it_player_t *p, unsigned ci, const it_cell_t *c)
 static int slide_d(int val, int max, unsigned prm, int t0)
 {
     unsigned hi = prm >> 4, lo = prm & 15u;
-    if (lo == 0)          { if (!t0) val += (int)hi; }
-    else if (hi == 0)     { if (!t0) val -= (int)lo; }
-    else if (lo == 0xF)   { if (t0)  val += (int)hi; }
+    /* fine DxF/DFx first: 0xF0..0xFF is fine, 0x00..0x0F is a tick slide */
+    if (lo == 0xF)        { if (t0)  val += (int)hi; }
     else if (hi == 0xF)   { if (t0)  val -= (int)lo; }
+    else if (lo == 0)     { if (!t0) val += (int)hi; }
+    else if (hi == 0)     { if (!t0) val -= (int)lo; }
     return clampi(val, 0, max);
 }
 
@@ -643,10 +683,11 @@ static void chn_fx(it_player_t *p, unsigned ci, unsigned tick)
         int pan = ch->pan;
         if (prm) ch->m_pans = (uint8_t)prm; else prm = ch->m_pans;
         hi = prm >> 4; lo = prm & 15u;
-        if (lo == 0)            { if (!t0) pan -= (int)hi; }
-        else if (hi == 0)       { if (!t0) pan += (int)lo; }
-        else if (lo == 0xF)     { if (t0)  pan -= (int)hi; }
+        /* fine slides first, same rule as slide_d */
+        if (lo == 0xF)          { if (t0)  pan -= (int)hi; }
         else if (hi == 0xF)     { if (t0)  pan += (int)lo; }
+        else if (lo == 0)       { if (!t0) pan -= (int)hi; }
+        else if (hi == 0)       { if (!t0) pan += (int)lo; }
         ch->pan = (uint8_t)clampi(pan, 0, 64); ch->surround = 0;
         break; }
     case 17: {                                                                    /* Q */
@@ -782,6 +823,7 @@ static void row_start(it_player_t *p)
         int has = (p->present[ci >> 5] >> (ci & 31u)) & 1u;
         const it_cell_t *c = &p->cells[ci];
         ch->cmd = 0; ch->param = 0; ch->has_vcol = 0; ch->cut_tick = 0; ch->nd_pending = 0;
+        ch->rtg_cnt = 0;                       /* Qxy counts from the row start */
         if (!has) continue;
         if (c->flags & IT_CF_CMD) { ch->cmd = c->cmd; ch->param = c->param; }
         if (c->flags & IT_CF_VOL) { ch->vcol = c->vol; ch->has_vcol = 1; }
