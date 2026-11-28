@@ -376,6 +376,16 @@ static int s3m_load_samples(const uint8_t *buf, uint32_t size, s3m_module_t *m,
 static const uint16_t s3m_freqtab[12] = {
   1712,1616,1524,1440,1356,1280,1208,1140,1076,1016,960,907
 };
+/* libopenmpt's ModSinusTable (Tables.cpp:341): 64 entries, +-127.  Vibrato
+ * and tremolo use exactly this table and the same depth shifts, so the pitch
+ * modulation (and its mean, which 1/period makes non-zero) matches. */
+static const int8_t s3m_sinus[64] = {
+   0, 12, 25, 37, 49, 60, 71, 81, 90, 98,106,112,117,122,125,126,
+ 127,126,125,122,117,112,106, 98, 90, 81, 71, 60, 49, 37, 25, 12,
+   0,-12,-25,-37,-49,-60,-71,-81,-90,-98,-106,-112,-117,-122,-125,-126,
+-127,-126,-125,-122,-117,-112,-106,-98,-90,-81,-71,-60,-49,-37,-25,-12
+};
+
 static const uint8_t s3m_vibtab[128] = {
     0,  6, 13, 19, 25, 31, 37, 44, 50, 56, 62, 68, 74, 80, 86, 92,
    98,103,109,115,120,126,131,136,142,147,152,157,162,167,171,176,
@@ -417,13 +427,12 @@ static const uint32_t s3m_finetune_ratio[16] = {
 };
 
 static int s3m_wave_delta(int wave, uint32_t pos) {
-  int p = (int) ((pos >> 2) & 0x3F);
+  int p = (int) (pos & 0x3F);
   switch (wave & 3) {
-    case 1: return s3m_wave_ramp[p];
-    case 2: return s3m_wave_square[p];
-    case 3: return s3m_wave_random[p];
-    default:
-      return ((pos & 0x80) ? -1 : 1) * (int) s3m_vibtab[pos & 0x7F];
+    case 1: return s3m_wave_ramp[p] >> 1;      /* our tables are +-254: /2 */
+    case 2: return s3m_wave_square[p] >> 1;
+    case 3: return s3m_wave_random[p] >> 1;
+    default: return s3m_sinus[p];              /* exactly the reference table */
   }
 }
 
@@ -721,14 +730,15 @@ static void s3m_tick_effects(s3m_module_t *m) {
     }
     if (eff == 0x08 || eff == 0x0B || eff == 0x15) {  /* Hxy/Kxy vibrato, Uxy fine */
       if (!tick && (eff == 0x08 || eff == 0x15)) {     /* Kxy keeps the Hxy parameters */
-        if (par >> 4) v->vib_speed = (par & 0xF0) >> 2;
-        if (par & 15) v->vib_depth = par & 15;
+        if (par >> 4) v->vib_speed = par >> 4;
+        if (par & 15) v->vib_depth = (eff == 0x15) ? (par & 15) << 2   /* kST3VibratoMemory */
+                                                   : (par & 15) << 2;
       }
       if (tick) {
         int amp = s3m_wave_delta(v->vib_wave, v->vib_pos);
-        int32_t d;
-        if (eff == 0x15) d = ((int32_t) amp * v->vib_depth) >> 7;        /* Uxy: depth/4 */
-        else { d = ((int32_t) amp * v->vib_depth) >> 7; d <<= 2; }
+        /* Sndmix.cpp:1738: vdelta = -(delta * depth) / (1 << vdepth),
+           vdepth = 6 (Hxy) or 8 (Uxy); depth is stored *4 like the reference. */
+        int32_t d = (((int32_t) amp * v->vib_depth) >> ((eff == 0x15) ? 8 : 6));
         int32_t np = (int32_t) v->per + d;
         v->per = np > 0 ? (uint32_t) np : 1;
         s3m_apply_period(v);
@@ -754,8 +764,9 @@ static void s3m_tick_effects(s3m_module_t *m) {
       {
         int amp = s3m_wave_delta(v->trm_wave, v->trm_pos);
         /* S6x: the same depth formula at 1/4 amplitude (>>2 on the depth) */
-        trem_add = fine ? (((int32_t) amp * v->trm_dep) >> 9)
-                        : (((int32_t) amp * v->trm_dep) >> 7);
+        /* Same scale as the reference (delta +-127, attenuation 1<<6). */
+        trem_add = fine ? (((int32_t) amp * v->trm_dep) >> 8)
+                        : (((int32_t) amp * v->trm_dep) >> 6);
         if (tick) v->trm_pos += (uint32_t) (v->trm_spd ? v->trm_spd : 1);
       }
     }
