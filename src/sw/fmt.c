@@ -117,6 +117,9 @@ void fmt_service(void) {
   audio_tap_drain();                  /* the analyzer sees the DAC output of any engine */
   for (unsigned i = 0; i < NENG; i++)
     if (engines[i]->service) engines[i]->service();
+  /* the software engines write their samples in bursts, so the tap's ring only
+     holds the tail of the burst: drain again right after them */
+  audio_tap_drain();
 }
 
 int fmt_finished(void) { return fpga_finished(); }
