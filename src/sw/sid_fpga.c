@@ -466,7 +466,6 @@ void sid_fpga_service(void) {
     sid_out[n * 2] = (int16_t)((int32_t) l * sid.vol / 64);
     sid_out[n * 2 + 1] = (int16_t)((int32_t) r * sid.vol / 64);
 #else
-    analysis_push(l, r);
     audio_note_written(1);              /* the MIX indicator counts the played samples */
 #endif
     n++;

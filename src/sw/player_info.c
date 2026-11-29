@@ -129,7 +129,7 @@ int info_notes(info_note_t *out, int max)
 
 void info_audio(int16_t l, int16_t r)
 {
-  analysis_push(l, r);
+  /* the analyzer reads the DAC output tap (audio_tap_drain) for every format */
   level_l = l; level_r = r;
   if (l < 0) l = (int16_t)-l;
   if (r < 0) r = (int16_t)-r;

@@ -114,6 +114,7 @@ void fmt_init(void) {
 }
 
 void fmt_service(void) {
+  audio_tap_drain();                  /* the analyzer sees the DAC output of any engine */
   for (unsigned i = 0; i < NENG; i++)
     if (engines[i]->service) engines[i]->service();
 }

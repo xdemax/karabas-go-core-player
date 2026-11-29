@@ -1952,6 +1952,7 @@ static void xm_hw_service(void)
   uint32_t now = R_US;
   int guard = 0;
 
+
   /* how much the sequencer was behind its own schedule when it ran */
   {
     int32_t d = (int32_t) (now - xm_hw_next_us);
@@ -3230,24 +3231,7 @@ void fpga_xm_audio(fmt_audio_t *o) {
   o->level_r = X.last_r;
   o->peak_l = X.peak_l;
   o->peak_r = X.peak_r;
-#if IT_HW_MIX
-  if (xm_hw) {
-    /* The FPGA mixes, so there is no output buffer to analyse here.  The old
-       software render of 512 frames through the 32-channel mixer took 28 ms
-       inside the panel update on the board and the sequencer ran only once per
-       screen - the picture must not touch the sound, so the bands are the
-       per-channel levels the tick already computed. */
-    int chn = X.chn > 0 ? X.chn : 1;
-    /* map a channel level (0..255) into the analyzer's display window: the
-       skin subtracts 85 and scales by 255/85, so a silent channel is 85 (empty)
-       and a full one 170 (full bar) */
-    for (int b = 0; b < FMT_BANDS; b++) {
-      int vu = X.vu[b * chn / FMT_BANDS];
-      o->bands[b] = (uint8_t) (85 + vu * 85 / 255);
-    }
-  } else
-#endif
-  analysis_bands(o->bands, FMT_BANDS);
+  analysis_bands(o->bands, FMT_BANDS);   /* the tap feeds the ring in the service */
   memcpy(o->vu, X.vu, sizeof(o->vu));
   o->volume = X.vol;
   o->paused = X.paused;

@@ -1899,45 +1899,6 @@ static int s3m_hw_compat_expand(void)
   return 1;
 }
 
-/* No mixer tap exists: once per 33 ms render a real 512-sample block from the
- * current voice states with the software mixer, saved/restored so the
- * sequencer positions stay untouched, and feed it to the analyzer. The output
- * L/R level is not estimated here: player.c takes it from the DAC tap
- * (info_output_level). */
-static void s3m_hw_analysis(void)
-{
-  if (!analysis_enabled() || s3m_paused) return;
-  static uint32_t next_us;
-  struct saved { uint32_t pos; int active, vol_cur, end_ramp; } save[S3M_HW_VOICES];
-  uint32_t now = R_US;
-  int c, i;
-
-  if ((int32_t)(now - next_us) < 0) return;
-  next_us = now + 33000u;                      /* 30 Hz, same as the panel */
-  if (!s3m_active) return;
-
-  for (c = 0; c < S3M_HW_VOICES; c++) {
-    save[c].pos = s3m_mod.vox[c].pos;
-    save[c].active = s3m_mod.vox[c].active;
-    save[c].vol_cur = s3m_mod.vox[c].vol_cur;
-    save[c].end_ramp = s3m_mod.vox[c].end_ramp;
-  }
-  for (i = 0; i < S3M_OUT_MAX; i++) {
-    int32_t l, r;
-    s3m_mix_frame(&l, &r);
-    l = (l * s3m_volume) >> 6;
-    r = (r * s3m_volume) >> 6;
-    if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
-    if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
-    analysis_push((int16_t)l, (int16_t)r);
-  }
-  for (c = 0; c < S3M_HW_VOICES; c++) {
-    s3m_mod.vox[c].pos = save[c].pos;
-    s3m_mod.vox[c].active = save[c].active;
-    s3m_mod.vox[c].vol_cur = save[c].vol_cur;
-    s3m_mod.vox[c].end_ramp = save[c].end_ramp;
-  }
-}
 #endif /* IT_HW_MIX */
 
 /* The ST3.2 default pan table lives in the header only when the "pantable"
@@ -2268,19 +2229,10 @@ void s3m_fpga_info(fmt_info_t *o) {
 void s3m_fpga_audio(fmt_audio_t *o) {
   info_channel_reset();
   for (int i = 0; i < FMT_CHANNELS; i++) info_channel(i, s3m_vu[i]);
-#if IT_HW_MIX
-  /* Bands only: the L/R level is the universal DAC tap in player.c, so the
-     per-format estimate is left empty when the FPGA mixes. */
-  if (s3m_hw) {
-    s3m_hw_analysis();
-  } else
-#endif
-  {
-    o->level_l = s3m_last_l;
-    o->level_r = s3m_last_r;
-    o->peak_l = s3m_peak_l;
-    o->peak_r = s3m_peak_r;
-  }
+  o->level_l = s3m_last_l;
+  o->level_r = s3m_last_r;
+  o->peak_l = s3m_peak_l;
+  o->peak_r = s3m_peak_r;
   o->volume = s3m_volume;
   o->paused = s3m_paused;
   for (int i = 0; i < FMT_CHANNELS; i++) o->vu[i] = s3m_vu[i];

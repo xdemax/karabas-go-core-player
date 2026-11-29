@@ -591,6 +591,12 @@ wire signed [15:0] sid_r = sid_sat16(sid_scaled_r);
 reg [9:0] sid_tap_wr = 10'd0, sid_tap_rd = 10'd0;
 reg [31:0] sid_tap [0:1023];
 
+// Output tap: every frame written into the DAC FIFO (the hardware mixer, SID,
+// AY or the CPU), in a small ring the CPU drains for the one spectrum analyzer.
+// 256 frames = 5.3 ms at 48 kHz.
+reg [7:0] out_tap_wr = 8'd0, out_tap_rd = 8'd0;
+reg [31:0] out_tap [0:255];
+
 // ------------------------------------------------------------------ SPI
 
 // 0x50 W the byte to send (a transfer starts), R { busy, the byte received }
@@ -714,6 +720,7 @@ always @(posedge clk) begin
 		aud_under <= 16'd0;
 		ay_tap_wr <= 10'd0;
 		sid_tap_wr <= 10'd0;
+		out_tap_wr <= 8'd0;
 	end else begin
 		if (aud_stats_clr) begin
 			aud_drop <= 16'd0;
@@ -723,6 +730,12 @@ always @(posedge clk) begin
 			if (aud_tick && aud_empty && !ay_active) aud_under <= aud_under + 1'b1;
 		end
 		if (aud_any_we && !aud_full) aud_wr <= aud_wr + 1'b1;
+		// One analyzer for every format: the tap takes whatever goes into the
+		// DAC FIFO - the hardware voice mixer, SID, AY or the CPU.
+		if (aud_any_we && !aud_full) begin
+			out_tap[out_tap_wr] <= aud_wdat_m;
+			out_tap_wr <= out_tap_wr + 8'd1;
+		end
 		if (aud_tick) begin
 			ay_tap[ay_tap_wr] <= {ay_l, ay_r};
 			ay_tap_wr <= ay_tap_wr + 10'd1;
@@ -1085,6 +1098,12 @@ always @(posedge clk) begin
 				8'h14: begin halted <= 1'b1; show <= 1'b0; launch_clr <= 1'b1; launch_wait <= 1'b1; end
 				default: ;
 			endcase
+		end else if (io_off == 12'h114) begin
+			// the mixer tap: the next frame, then the pointer moves
+			io_dat <= out_tap[out_tap_rd];
+			out_tap_rd <= out_tap_rd + 8'd1;
+		end else if (io_off == 12'h118) begin
+			io_dat <= { 24'd0, (out_tap_wr - out_tap_rd) };   // frames waiting
 		end else if (io_off == 12'h110) begin
 			io_dat <= { mix_avg_r, mix_avg_l };     // the DAC output level (VU)
 		end else if (HW_MIXER != 0 && io_mix) begin

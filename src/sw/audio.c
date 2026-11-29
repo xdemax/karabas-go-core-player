@@ -1,8 +1,28 @@
 #include "audio.h"
+#include "analysis.h"
 #include "mmio.h"
 
 int audio_free(void) { return (int) (MMIO(0x74) & 0xFFFF); }
 uint16_t audio_drop(void) { return (uint16_t) (MMIO(0x78) & 0xFFFF); }
+/* The hardware mixer's tap (menu_soc 0x114/0x118): the frames it puts into the
+   DAC FIFO, readable by the CPU for the analyzer. */
+int audio_tap_count(void) { return (int) (MMIO(0x118) & 0xFFu); }
+uint32_t audio_tap_read(void) { return MMIO(0x114); }
+
+/* One analyzer for every format: drain the output tap into the analysis ring.
+ * The tap holds everything that goes into the DAC FIFO - the hardware mixer,
+ * SID, AY or the CPU - so no player has to push its own samples. */
+void audio_tap_drain(void)
+{
+  int n;
+  if (!analysis_enabled()) return;
+  n = audio_tap_count();
+  if (n > 240) n = 240;                 /* the ring wrapped: take the newest */
+  while (n-- > 0) {
+    uint32_t v = audio_tap_read();
+    analysis_push((int16_t) (v >> 16), (int16_t) v);
+  }
+}
 uint16_t audio_under(void) { return (uint16_t) (MMIO(0x7c) & 0xFFFF); }
 void audio_reset_stats(void) { MMIO(0x78) = 1; }
 

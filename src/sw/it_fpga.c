@@ -936,41 +936,7 @@ void it_fpga_info(fmt_info_t *o) {
   o->size = it_file_size;
 }
 
-#if IT_HW_MIX
-/* No mixer tap exists: once per 33 ms render a real 512-sample block from the
- * voice mirror with the same fm_mix the software path uses, feed it to the
- * analyzer/levels, then restore the voices so the replayer is untouched. */
-static void it_hw_analysis(void)
-{
-  static uint32_t next_us;
-  static fm_voice_t save[FM_MAX_VOICES];
-  static int16_t abuf[512 * 2];
-  uint32_t now = R_US;
-  int n, i;
-
-  if (!it_hw || !it_active) return;
-  if ((int32_t) (now - next_us) < 0) return;
-  next_us = now + 33000u;                      /* 30 Hz, same as the panel */
-  n = it_pl.nv_hi;
-  if (n > FM_MAX_VOICES) n = FM_MAX_VOICES;
-  if (n <= 0) return;
-
-  memcpy(save, it_pl.fm, sizeof(fm_voice_t) * (size_t) n);
-  fm_mix(abuf, 512, it_pl.fm, n);
-  for (i = 0; i < 512; i++) {
-    int32_t l = (int32_t) abuf[2 * i] * it_volume;
-    int32_t r = (int32_t) abuf[2 * i + 1] * it_volume;
-    info_audio((int16_t) ((l + ((l >> 31) & 63)) >> 6),
-               (int16_t) ((r + ((r >> 31) & 63)) >> 6));
-  }
-  memcpy(it_pl.fm, save, sizeof(fm_voice_t) * (size_t) n);
-}
-#endif
-
 void it_fpga_audio(fmt_audio_t *o) {
-#if IT_HW_MIX
-  if (it_hw) it_hw_analysis();      /* renders a block for the analyzer bands */
-#endif
   info_audio_get(o);
   o->volume = it_volume;
   o->paused = it_paused;
