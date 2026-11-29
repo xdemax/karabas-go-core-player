@@ -92,6 +92,7 @@ typedef struct {
   int amiga;                  // only Amiga notes: SONG_AMIGALIMITS/PT mode
   int tempo2;                 // kMODTempoOnSecondTick
   int maxpan;                 // the highest 8xx/E8x parameter (sync-marker check)
+  int ptmode;                 // ProTracker mode: no vibrato/tremolo on tick 0
   int loops;                  // wraps at the end of the order list (restart order)
   int active, ended;
   char err[48];
@@ -183,7 +184,9 @@ static void set_sample(mod_chan_t *c, int inst) {
 /* Start a note (new pitch, sample restarted from its beginning). */
 static void note_start(mod_chan_t *ch, int c, uint16_t period) {
   ch->period = period;
-  if (M.oneshot && ch->loop_start == 0) ch->loop_len = ch->len;
+  /* kMODOneShotLoops: a *looped* sample whose loop starts at 0 plays the whole
+     sample (the reference only widens the loop end of an existing loop). */
+  if (M.oneshot && ch->loop_start == 0 && ch->loop_len) ch->loop_len = ch->len;
   ch->target = 0;
   ch->note = (uint8_t) note_of(period);
   ch->pos = 0;
@@ -202,6 +205,31 @@ static uint16_t snap_period(int per) {
     if (d < bd) { bd = d; best = periods[i]; }
   }
   return (uint16_t) best;
+}
+
+/* ModSinusTable / ModRandomTable of the reference (Tables.cpp), +-127 */
+static const int8_t mod_sin[64] = {
+  0,12,25,37,49,60,71,81,90,98,106,112,117,122,125,126,
+  127,126,125,122,117,112,106,98,90,81,71,60,49,37,25,12,
+  0,-12,-25,-37,-49,-60,-71,-81,-90,-98,-106,-112,-117,-122,-125,-126,
+  -127,-126,-125,-122,-117,-112,-106,-98,-90,-81,-71,-60,-49,-37,-25,-12
+};
+static const int8_t mod_rand[64] = {
+  98,-127,-43,88,102,41,-65,-94,125,20,-71,-86,-70,-32,-16,-96,
+  17,72,107,-5,116,-69,-62,-40,10,-61,65,109,-18,-38,-13,-76,
+  -23,88,21,-94,8,106,21,-112,6,109,20,-88,-30,9,-127,118,
+  42,-34,89,-4,-51,-72,21,-29,112,123,84,-101,-92,98,-54,-95
+};
+
+/* GetVibratoDelta (Sndmix.cpp:834) for the classic tables */
+static int ref_vib_delta(int type, int pos) {
+  pos &= 0x3F;
+  switch (type & 3) {
+    case 1: return (pos < 32 ? 0 : 255) - pos * 4;
+    case 2: return pos < 32 ? 127 : -127;
+    case 3: return mod_rand[pos];
+    default: return mod_sin[pos];
+  }
 }
 
 /* Vibrato/tremolo waveform value at phase pos (0..63), like ProTracker:
@@ -251,10 +279,20 @@ static void parse_row(void) {
     /* EDx has to be known before the note starts: the whole event waits. */
     if (eff == 0xE && ex == 0xD && ey) {
       /* EDx note delay: the sample/note wait for tick x (OCP PlayNote defers
-       * the whole event, instrument included). */
+       * the whole event, instrument included).  A delay beyond the row
+       * (kMODOutOfRangeNoteDelay) is still heard in ProTracker: the pitch is
+       * taken, the sample is not retriggered (Sndmix.cpp:691-701). */
       ch->dly_on = 1;
       ch->dly_inst = (uint8_t) inst;
       ch->dly_period = periods[note_from_pattern((uint32_t) period * 4)];
+      if (M.ptmode && ey >= M.speed && period) {
+        int n = note_from_pattern((uint32_t) period * 4);
+        ch->period = periods[n];
+        ch->note = (uint8_t) n;
+        ch->dly_on = 0;
+        ch->dly_inst = 0;
+        ch->dly_period = 0;
+      }
     } else {
       if (inst) set_sample(ch, inst);
       if (period) {
@@ -426,12 +464,14 @@ static void apply_tick(void) {
         break;
       case 0x4:
       case 0x6:
-        if (M.tick > 0 && ch->vib_depth) {
-          ch->vib_pos = (uint8_t) ((ch->vib_pos + ch->vib_speed) & 63);
-          int d = wave_delta(ch->vib_type, ch->vib_pos, ch->vib_depth, 7);
-          per += d;
+        if (ch->vib_depth && !(M.ptmode && M.tick == 0)) {
+          /* ProcessVibrato: delta = (-vdelta * depth) / 64, DoFreqSlide does
+             period -= delta; the depth is (param & 0x0F) * 4 */
+          int d = ref_vib_delta(ch->vib_type, ch->vib_pos);
+          per += (d * (ch->vib_depth * 4)) / 64;
           if (per < 56) per = 56;
           if (per > 13696) per = 13696;
+          if (M.tick > 0) ch->vib_pos = (uint8_t) ((ch->vib_pos + ch->vib_speed) & 63);
         }
         if (ch->eff == 0x4) break;
         /* 6xy: fall through to the volume slide */
@@ -442,12 +482,13 @@ static void apply_tick(void) {
         }
         break;
       case 0x7:                                    /* tremolo */
-        if (ch->trem_depth) {
-          int d = wave_delta(ch->trem_type, ch->trem_pos, ch->trem_depth, 6);
-          vout = (int) ch->vol + d;
+        if (ch->trem_depth && !(M.ptmode && M.tick == 0)) {
+          /* ProcessTremolo: vol += (delta * depth) / 32, depth = (param&0xF)*4 */
+          int d = ref_vib_delta(ch->trem_type, ch->trem_pos);
+          vout = (int) ch->vol + (d * (ch->trem_depth * 4)) / 32;
           if (vout < 0) vout = 0; else if (vout > 64) vout = 64;
+          if (M.tick > 0) ch->trem_pos = (uint8_t) ((ch->trem_pos + (ch->trem_speed ? ch->trem_speed : 1)) & 63);
         }
-        if (M.tick > 0) ch->trem_pos = (uint8_t) ((ch->trem_pos + (ch->trem_speed ? ch->trem_speed : 1)) & 63);
         break;
       case 0x5:
         if (M.tick > 0 && ch->target && ch->port_speed) {
@@ -910,6 +951,7 @@ static int parse_mod(uint32_t size) {
         (!memcmp(sig, "M.K.", 4) || !memcmp(sig, "M!K!", 4) || !memcmp(sig, "PATT", 4))) {
       M.sample_swap = 1;
       M.tempo2 = 1;
+      M.ptmode = 1;
       /* maxPanning < ENABLE_MOD_PANNING_THRESHOLD: the 8xx bytes are sync
          markers, ProTracker never panned with them */
       if (M.maxpan < 0x30) {

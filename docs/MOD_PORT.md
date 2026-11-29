@@ -45,7 +45,7 @@ OpenCubicPlayer `xmlmod.c`; он заменяется целиком, стары
 | A13 | Load_mod.cpp:600-620 | Startrekker: E-команды = макросы (игнор), `Fxx > 0x1F` → 0x1F | нет | — |
 | A14 | Load_mod.cpp:600-640 | `E0x` LED-фильтр: считать переходы, при массовых переходах игнорировать E0x | нет | — |
 | A15 | Load_mod.cpp:640-660, Snd_fx.cpp:3671 | модель темпа: `M&K!`/`FEST`/`N.T.`/`FLTx` → vblank (любой Fxx = speed), иначе CIA (Fxx < 0x20 = speed). Детект `definitelyCIA` по содержимому (длинные сэмплы, Fxx-tempo, ноты вне Amiga) — не сделан | флаг `M.vblank` + Fxx по нему | ≈ (детект — —) |
-| A16 | Load_mod.cpp:660-680 | флаги поведения: `kMODOutOfRangeNoteDelay`, `kMODOneShotLoops` (петля, начинающаяся с 0, играет один раз), `kFT2MODTremoloRampWaveform`; M.K. + одна Amiga-нота → длина сэмпла растягивается до `nLoopEnd` | нет | — |
+| A16 | Load_mod.cpp:660-680, Snd_fx.cpp:1891 | флаги поведения: `kMODOutOfRangeNoteDelay` (EDx за пределы ряда: берётся высота, сэмпл не перезапускается), `kMODOneShotLoops` (**петля** с началом 0 играет весь сэмпл), `kFT2MODTremoloRampWaveform` (не сделан) | `M.tempo2`, `M.oneshot`, EDx-ветка | ≈ |
 | A17 | Load_mod.cpp:690-710 | `M.K.` эвристики: Tetramed (`00 11 55 33 22 11`), TakeTracker (XOR-строка) — только для имени трекера | нет | — |
 | A18 | Load_mod.cpp:430-440 | преамп `Clamp(256/ch, 32, 128)` | `pre = clamp(256/chn,32,128)` в `mod_service`, уровень совпал (0.03 dB) | ≈ (`m_nMinPeriod/м_nMaxPeriod` — —) |
 | A19 | Sndfile.cpp:2130-2145 | панорама LRRL: `0x40`/`0xC0` (флаг `SNDMIX_MAXDEFAULTPAN` в 0.8.10 не используется) | 0x40/0xC0 | = |
@@ -60,8 +60,8 @@ OpenCubicPlayer `xmlmod.c`; он заменяется целиком, стары
 | B3 | Sndmix.cpp:714 | `kMODTempoOnSecondTick`: Fxx при speed 1 на втором тике | нет | — |
 | B4 | Snd_fx.cpp:679/825 | vblank-модули: Fxx ставит скорость и в ProcessEffects, и в TickEffects | нет | — |
 | B5 | Sndmix.cpp:1457-1610 | Amiga-лимиты периода (`SONG_AMIGALIMITS`/PT mode) | нет | — |
-| B6 | Snd_fx.cpp:4915 | vibrato depth×4, таблицы ProTracker (64 шага ±255) | ≈ | ≈ |
-| B7 | Snd_fx.cpp:5235 | tremolo depth×4, `kFT2MODTremoloRampWaveform` | ≈ | ≈ |
+| B6 | Snd_fx.cpp:4915, Sndmix.cpp:1658 | vibrato: delta = (-GetVibratoDelta * depth×4)/64 в единицах ×4, PT-режим не вибрирует на тике 0 | `ref_vib_delta()`, `mod_sin/mod_rand` | = |
+| B7 | Sndmix.cpp:916-960 | tremolo: vol += (delta * depth×4)/32; ramp-квирк FT2 — не сделан | `ref_vib_delta()` | ≈ |
 | B8 | Snd_fx.cpp:4740-4870 | тон-портаменто, `kMODSampleSwap`-режимы | ≈ | ≈ |
 | B9 | Snd_fx.cpp:5896 | offset: `9xx` без инструмента применяется (`kMODSampleSwap`/PT) | нет | — |
 | B10 | Snd_fx.cpp:6511 | `E6x`-петля, `kFT2PatternLoopWithJumps` | нет | — |
