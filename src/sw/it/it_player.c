@@ -4,6 +4,7 @@
  */
 #include "it_player.h"
 #include "it_tables.h"
+#include "it_slide_tables.h"
 #include <string.h>      /* init only (memset) - not used in the tick path */
 
 #define LF_MAX   9000
@@ -25,13 +26,24 @@ static uint32_t rnd(it_player_t *p) { p->rng = p->rng * 1664525u + 1013904223u; 
 /* ======================================================================= */
 /* pitch                                                                   */
 /* ======================================================================= */
+/* The reference stores pitch as a frequency in Hertz for IT in both slide
+ * modes (Snd_fx.cpp:6684 GetPeriodFromNote, kPeriodsAreHertz), so effects are
+ * ratios on it (DoFreqSlide). */
 static int32_t note_pitch(const it_player_t *p, unsigned note, uint32_t c5)
 {
-    if (p->linear) return ((int32_t)note - 60) * 64;
-    {
-        uint32_t per = ((8363u * ((uint32_t)s3m_tab[note % 12] << 5)) >> (note / 12)) / (c5 ? c5 : 8363u);
-        return (int32_t)clampi((int)(per > PER_MAX ? PER_MAX : per), PER_MIN, PER_MAX);
-    }
+    /* GetPeriodFromNote (Snd_fx.cpp:6667) with kPeriodsAreHertz: the period of
+       IT is a frequency in Hertz,
+         freq = muldiv(c5, LinearSlideUpTable[(note%12)*16] << (note/12),
+                       65536 << 5) = c5 * 2^((note-60)/12),
+       and a pattern byte N plays at 2^((N-60)/12) of the sample's C5Speed
+       (measured: byte 60 = C5Speed; the ref's internal note is N+1 and it
+       subtracts NOTE_MIN=1 before this formula). */
+    uint64_t num;
+    (void) p;
+    if (note > 119) note = 119;
+    if (!c5) c5 = 8363;
+    num = (uint64_t) c5 * (it_lin_up[(note % 12) * 16] << (note / 12));
+    return (int32_t) (num / (65536ull << 5));
 }
 
 static uint32_t scale_freq(uint32_t f, int32_t lf)
@@ -45,28 +57,76 @@ static uint32_t scale_freq(uint32_t f, int32_t lf)
     return v > 0x3FFFFFFu ? 0x3FFFFFFu : (uint32_t)v;
 }
 
+/* `pitch` is the frequency in Hertz (period = frequency for IT), `extra` is the
+ * per-tick modulation in 1/768 octave (arpeggio, vibrato, pitch envelope). */
 static uint32_t calc_freq(const it_player_t *p, const it_sample_t *s, int32_t pitch, int32_t extra)
 {
-    if (p->linear) return scale_freq(s->c5speed, pitch + extra);
-    {
-        uint32_t per = pitch < PER_MIN ? PER_MIN : (uint32_t)pitch;
-        return scale_freq((uint32_t)(((uint64_t)8363u * 1712u) / per), extra);
+    (void) p; (void) s;
+    return scale_freq(pitch > 0 ? (uint32_t) pitch : 1u, extra);
+}
+
+/* DoFreqSlide (Snd_fx.cpp:6238) for IT: kPeriodsAreHertz, so a linear slide is
+ * a ratio table step on the frequency and the Amiga branch is the Paula
+ * formula.  Returns nothing; the period is the channel's pitch. */
+static int32_t muldivr32(int32_t a, uint32_t b, uint32_t c)
+{
+    return (int32_t) ((((int64_t) a * (int64_t) b) + (int64_t) c / 2) / (int64_t) c);
+}
+
+static void do_freq_slide(it_chn_t *ch, const it_player_t *p, int amount)
+{
+    int32_t period = ch->pitch;
+    if (!period || !amount) return;
+    if (p->linear) {
+        uint32_t abs = (uint32_t) (amount < 0 ? -amount : amount);
+        int32_t old = period;
+        if (abs < 16) {
+            period = muldivr32(period, amount > 0 ? it_fine_up[abs] : it_fine_dn[abs], 65536u);
+        } else {
+            abs /= 4u;
+            while (abs > 0) {
+                uint32_t n = abs > 255u ? 255u : abs;
+                period = muldivr32(period, amount > 0 ? it_lin_up[n] : it_lin_dn[n], 65536u);
+                abs -= n;
+            }
+        }
+        if (period == old) {
+            if (amount > 0) period++;
+            else if (period > 1) period--;
+        }
+    } else {
+        const int64_t base = (int64_t) 1712 * 8363;
+        if (amount < 0) {
+            period = (int32_t) ((base * period) / ((int64_t) period * (int64_t) (-amount) + base));
+        } else {
+            int64_t div = base - (int64_t) period * amount;
+            if (div <= 0) { period = 0x7FFFFFFF; }
+            else period = (int32_t) ((base * period) / div);
+        }
     }
+    if (period < 1) period = 1;
+    ch->pitch = period;
 }
 
 static void pitch_slide(it_chn_t *ch, const it_player_t *p, int up, int amt)
 {
-    if (p->linear) ch->pitch = clampi(ch->pitch + (up ? amt : -amt), LF_MIN, LF_MAX);
-    else           ch->pitch = clampi(ch->pitch + (up ? -amt : amt), PER_MIN, PER_MAX);
+    do_freq_slide(ch, p, up ? amt : -amt);
 }
 
 static void tone_porta(it_chn_t *ch, const it_player_t *p, int amt)
 {
-    int up_dir = p->linear ? (ch->target > ch->pitch) : (ch->target < ch->pitch);
-    int dist   = absi(ch->target - ch->pitch);
-    if (dist == 0) return;
-    if (amt >= dist) { ch->pitch = ch->target; return; }
-    pitch_slide(ch, p, up_dir, amt);
+    /* ch->target == 0 means "no portamento target": the reference keeps
+     * nPortamentoDest only while a portamento is in progress, clears it when
+     * the target is reached (kITPortaTargetReached, Snd_fx.cpp:4867) and with
+     * plain notes / instrument-only cells (kITClearPortaTarget, :2166,:1924). */
+    if (!ch->target || ch->target == ch->pitch) return;
+    if (ch->pitch < ch->target) {
+        do_freq_slide(ch, p, amt);
+        if (ch->pitch >= ch->target) { ch->pitch = ch->target; ch->target = 0; }
+    } else {
+        do_freq_slide(ch, p, -amt);
+        if (ch->pitch <= ch->target) { ch->pitch = ch->target; ch->target = 0; }
+    }
 }
 
 /* ======================================================================= */
@@ -437,7 +497,8 @@ static void note_on(it_player_t *p, unsigned ci, unsigned n, int set_def)
     else if (ch->vidx >= 0) vox_kill(p, ch->vidx);
 
     if (set_def) apply_defaults(p, ch, s, ins);
-    ch->pitch = ch->target = note_pitch(p, ntr, s->c5speed);
+    ch->pitch = note_pitch(p, ntr, s->c5speed);
+    ch->target = 0;
     ch->last_note = (uint8_t)n;
 
     if (ch->cmd == 15) {
@@ -471,6 +532,7 @@ static void chn_note(it_player_t *p, unsigned ci, const it_cell_t *c)
         if (c->inst >= 1 && c->inst <= lim) { ch->inst = c->inst; set_def = 1; }
     }
     if (!(c->flags & IT_CF_NOTE)) {
+        if (set_def) ch->target = 0;               /* kITClearPortaTarget (Snd_fx.cpp:1924) */
         if (set_def && ch->vidx >= 0) {            /* instrument without note: defaults only */
             const it_instrument_t *ins; unsigned smpno, ntr;
             if (resolve_sample(p, ch, ch->last_note < 120 ? ch->last_note : 0, &ins, &smpno, &ntr))

@@ -20,7 +20,8 @@ TICK = 960            # 48000 * 5 / (2 * 125)
 SPEED = 6
 ROW = TICK * SPEED
 
-# IT note: 0 = C-0, 60 = C-5 (the "middle C" sample rate reference)
+# IT pattern note byte 60 plays at the sample's C5Speed (measured against
+# libopenmpt).
 NOTE_C5 = 60
 
 
