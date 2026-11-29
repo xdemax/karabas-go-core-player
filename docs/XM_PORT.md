@@ -18,8 +18,8 @@
 |---|---|---|---|---|
 | A1 | Load_xm.cpp:611-700 | детект трекера (verFT2Clone/verNewModPlug/verPlayerPRO/verConfirmed) | — | ≠ |
 | A2 | Load_xm.cpp:1045-1056 | MixLevels: CompatibleFT2 для FT2, Original для остальных | всегда CompatibleFT2 | ≠ |
-| A3 | Load_xm.cpp:713-716 | пустой список ордеров → ордер 0 | читаем как есть | ≠ |
-| A4 | Load_xm.cpp:240-330 | rows clamp 1024, packedSize=0 → пустой, усечённые ячейки = 0 | rows не клампятся | ≠ |
+| A3 | Load_xm.cpp:713-716 | пустой список ордеров → ордер 0 | `X.empty_orders` в `parse_xm` | = |
+| A4 | Load_xm.cpp:240-330 | rows clamp 1024, packedSize=0 → пустой, усечённые ячейки = 0 | rows clamp + `read_cell` | = |
 | A5 | Load_xm.cpp:900-940 | XM < 0x0104: паттерны после инструментов, старые флаги | — | — |
 | A6 | Load_xm.cpp:1045-1100 | extended properties влияют на детект | не читаем | ≠ (через A1/A2) |
 | A7 | XMTools.cpp:370-415 | 16-bit/8-bit, stereo split, loop/ping-pong, pan, finetune, relnote | есть | = |
@@ -29,7 +29,7 @@
 | A11 | Sndmix.cpp:1290 | kFT2PanSustainRelease | sustain clamp в `env_value/env_next` | = |
 | A12 | XMTools.cpp:221-227 | autovibrato type/sweep/depth/rate | есть | = |
 | A13 | Load_xm.cpp:760-800 | пустой инструмент 33 байта, isz<29, isz=0→263 | есть | = |
-| A14 | XMTools.cpp:259-272 | keymap: слот 0 = «нет сэмпла» | оставляем прежний сэмпл | ≠ |
+| A14 | XMTools.cpp:259-272 | keymap: невалидный слот после remap = слот 0 | `ins_sample` | = |
 | A15 | XMTools.cpp:178-199 | fadeOut, autovib в инструменте | есть | = |
 
 ### B. Нота/инструмент (Snd_fx.cpp NoteChange/InstrumentChange)
@@ -39,11 +39,11 @@
 | B1 | Snd_fx.cpp:6662-6750 | GetPeriodFromNote: linear/Amiga, finetune&~7, clamp | есть | = |
 | B2 | Snd_fx.cpp:6752-6790 | GetFreqFromPeriod: XMLinearTable + FT2-октава | есть | = |
 | B3 | Sndmix.cpp:2268 | clamp периода 1..31999 (l), 16-bit wrap | есть | = |
-| B4 | Snd_fx.cpp:1958-2190 | note+transpose clamp 12..131, kFT2Transpose (вне диапазона — игнор) | клампим | ≠ |
+| B4 | Snd_fx.cpp:1958-2190 | kFT2Transpose: вне диапазона нота игнорируется | `do_note_cell` | = |
 | B5 | Snd_fx.cpp:1560-1660,1830-1950 | InstrumentChange: keymap, vol reload, pan, envelopes | ≈ | ≈ |
-| B6 | Snd_fx.cpp:1855-1875 | porta+instr: keyoff/notefade сбросить | не сбрасываем | ≠ |
+| B6 | Snd_fx.cpp:1855-1875 | porta+instr: keyoff/notefade сбросить | `do_note_cell` | = |
 | B7 | Snd_fx.cpp:1968-1995 | нота без инструмента: vol/pan/env не трогать | так же | ≈ |
-| B8 | Snd_fx.cpp:1972-1990 | битый keymap с инструментом → pModSample=nullptr, тишина | оставляем звучать | ≠ |
+| B8 | Snd_fx.cpp:1972-1990 | инструмент без ноты на пустом канале не стартует | `do_note_cell` | = |
 | B9 | Snd_fx.cpp:1663-1680 | nVolume из сэмпла, SMP_NODEFAULTVOLUME | есть | = |
 | B10 | Snd_fx.cpp:1692-1705 | pan сэмпла только при bUpdVol | есть | = |
 | B11 | Snd_fx.cpp:3024-3065 | K00 глотает ноту; note-off без env = cut, с env = release | ≈ | ≈ |
@@ -108,7 +108,7 @@
 
 ## Как проверять
 
-- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (59 кейсов)
+- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (62 кейса)
 - Наш рендер: `host/render_xm song.xm out.wav 15` (`XM_SOLO=<n>`, `XM_TRACE_CH=<n>`)
 - Эталон: `host/ref_render song.xm out.wav 15` (libopenmpt API; `REF_IL` — фильтр)
 - Корреляция: `/tmp/opencode/corr ours ref 15 3000`
