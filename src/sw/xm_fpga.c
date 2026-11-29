@@ -3212,59 +3212,24 @@ void fpga_xm_info(fmt_info_t *o) {
   o->size = X.size;
 }
 
-#if IT_HW_MIX
-/* No mixer tap exists. Once per 50 ms render a real 512-sample block from the
- * current voice states (the software mixer, saved/restored so the sequencer
- * positions are untouched) and feed it to the analyzer. It is what the voices
- * would produce, so the spectrum is real, with harmonics and all bands. */
-static void xm_hw_analysis(void)
-{
-  static uint32_t next_us;
-  uint32_t spos[XM_CH];
-  uint8_t sact[XM_CH];
-  uint32_t now = R_US;
-  int32_t og = X.vol;
-  int c, i, k, pl = 0, pr = 0;
-
-  if ((int32_t) (now - next_us) < 0) return;
-  next_us = now + 33000u;                      /* 30 Hz, same as the panel */
-  if (!X.active) return;
-
-  for (c = 0; c < X.chn; c++) { spos[c] = X.ch[c].pos; sact[c] = (uint8_t) X.ch[c].active; }
-  for (k = 0; k < 512; k += XM_MIXBUF) {
-    int n = 512 - k;
-    if (n > XM_MIXBUF) n = XM_MIXBUF;
-    mix(n);
-    for (i = 0; i < n; i++) {
-      int32_t l = (mixbuf[2 * i] * og) >> 6;
-      int32_t r = (mixbuf[2 * i + 1] * og) >> 6;
-      int32_t al, ar;
-      if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
-      if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
-      analysis_push((int16_t) l, (int16_t) r);
-      al = l < 0 ? -l : l;
-      ar = r < 0 ? -r : r;
-      if (al > pl) pl = al;
-      if (ar > pr) pr = ar;
-    }
-  }
-  for (c = 0; c < X.chn; c++) { X.ch[c].pos = spos[c]; X.ch[c].active = sact[c]; }
-  X.last_l = pl; X.last_r = pr;
-  if (pl > X.peak_l) X.peak_l = pl;
-  if (pr > X.peak_r) X.peak_r = pr;
-}
-#endif
-
 void fpga_xm_audio(fmt_audio_t *o) {
   info_channel_reset();
   for (int i = 0; i < X.chn; i++) info_channel(i, X.vu[i]);
-#if IT_HW_MIX
-  if (xm_hw) xm_hw_analysis();      /* renders a 512-sample block for the bands */
-#endif
   o->level_l = X.last_l;
   o->level_r = X.last_r;
   o->peak_l = X.peak_l;
   o->peak_r = X.peak_r;
+#if IT_HW_MIX
+  if (xm_hw) {
+    /* The FPGA mixes, so there is no output buffer to analyse here.  The old
+       software render of 512 frames through the 32-channel mixer took 28 ms
+       inside the panel update on the board and the sequencer ran only once per
+       screen - the picture must not touch the sound, so the bands are the
+       per-channel levels the tick already computed. */
+    int chn = X.chn > 0 ? X.chn : 1;
+    for (int b = 0; b < FMT_BANDS; b++) o->bands[b] = X.vu[b * chn / FMT_BANDS];
+  } else
+#endif
   analysis_bands(o->bands, FMT_BANDS);
   memcpy(o->vu, X.vu, sizeof(o->vu));
   o->volume = X.vol;
