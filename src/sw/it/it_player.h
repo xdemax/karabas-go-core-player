@@ -61,7 +61,7 @@ typedef struct {
     it_cell_t nd_cell;
     uint8_t  cut_tick;                   /* SCx, 0 = none */
     /* note state */
-    uint8_t  inst, last_note, vol, cvol, pan, surround, muted;
+    uint8_t  inst, last_note, vol, cvol, pan, surround, muted, cut0;
     int32_t  pitch, target;
     int32_t  mod_lf;
     /* memories */

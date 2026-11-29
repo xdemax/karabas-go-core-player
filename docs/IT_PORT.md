@@ -75,3 +75,32 @@ dB, центы, баланс — как у XM/MOD).
 - Корреляция: `corr ours.wav ref.wav <sec> <maxlag>`.
 - Клетки паттернов: `openmpt_module_get_pattern_row_channel_command` против
   нашего разбора (как в XM).
+
+## Найдено и исправлено (проверено против libopenmpt)
+
+| что | эталон | проверка |
+|---|---|---|
+| тик = `(rate*5)/(tempo*2)` **с отбрасыванием дробной части**, без накопления остатка | Sndfile.cpp:1853, :1873 | `gen_it.py --probe onsets`: у эталона строка ровно 3*937 = 2811 сэмплов, у нас было 2812/2813 (дрейф 0.05 %, 20 с рендер рассыпается) |
+| файлы ModPlug/OpenMPT-compat (`cwtv 0x0217/cmwt 0x0200` + reserved=0 и др. ветки) играются с `MixLevels::Original` и `m_playBehaviour.reset()` | Load_it.cpp:1000, 1214-1241 | `mpt_base`, `mpt_nch22`: преамп `128*mv/PreAmpTable[clamp(nch,1,31)/2]`; на En-trance (22 канала) эталон был тише ровно на 64/172 = 8.6 дБ |
+| при сбросе поведений цель тон-портамента ставится каждой нотой и не сбрасывается при достижении → `Gxx` без ноты слайдит | Snd_fx.cpp:2166, 4867 | `mpt_porta` (в обычном IT-файле `Gxx` без ноты не делает ничего — `effects`) |
+| нота `0xFD` в .it = NOTE_NONE (только MPTM = fade); fade — `0xFC` и прочие >0x80 | Load_it.cpp:1102-1110 | `note_fd_ignored`, `note_fade` |
+| DfP инструмента: бит 7 = *игнорировать* панораму; у сэмпла бит 7 = включить, и панорама сэмпла перекрывает инструмент | ITTools.cpp:269-271, Snd_fx.cpp:773-784 | `inst_pan`, `smp_pan` |
+| панорама ставится при каждой ноте (не только при смене инструмента) | Snd_fx.cpp:766-784 | `pan_left/right/surround` |
+| `SC0` режет ноту на тике 0 | Snd_fx.cpp:5383 | `fx_sc` |
+
+Уровень по реальным модулям после преампа: En-trance 1.018, Indupres 1.045, CoS 1.001,
+chip_summer 1.254, Keijsig 0.988, 4.09K 1.008, lateq 0.976, Leo 0.997, GRD_Creek 1.046
+(корреляция: GRD_Creek 0.98, Indupres 0.93, En-trance 0.86, Keijsig 0.83).
+
+## Открытые расхождения (харнесс красный)
+
+| кейс | что | эталон |
+|---|---|---|
+| `fx_retrig` | `Qxy`: расхождение 1.3 дБ и момент ретриггера (±10 центов) | Snd_fx.cpp `RetrigNote` |
+| `fx_panbrello` | `Yxy`: баланс расходится на 3.6 дБ (глубина/скорость панорамы) | Snd_fx.cpp `Panbrello`, `kITPanbrelloHold`/`kITSampleAndHoldPanbrello` |
+| `fx_sc` | после `SC0` у нас тишина, у эталона -58 дБ (остаток рампы); порог сравнения | — |
+
+Дальше по чек-листу: остальные флаги `m_playBehaviour` для reset-файлов
+(`kITFirstTickHandling`, `kITVolColMemory`, `kITDoNotOverrideChannelPan`,
+`kITPatternLoopWithJumps/Break`, `kITInstrWithNoteOff`), `BeRoTracker`-детект
+(нужен разбор plugin-чанка), рампа глобальной громкости (0.27-0.31 дБ в `fx_gvol`/`fx_chnvol`).

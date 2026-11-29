@@ -701,6 +701,157 @@ CASES.update({"mpt_base": case_mpt_base, "mpt_nch22": case_mpt_nch22,
               "mpt_porta": case_mpt_porta})
 
 
+def _fx_case(cells, desc, segs=None, **kw):
+    m = It(**kw)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    for r, cmd, prm in cells:
+        m.cell(0, r, 0, 0, 0, 0, cmd, prm)
+    return m, dict(effect=desc, segments=segs or [seg(0, 4), seg(4, 8), seg(8, 12)])
+
+
+def case_fx_arp():
+    return _fx_case([(4, 10, 0x47), (8, 10, 0x00)], "Jxy arpeggio 4/7 semitones")
+
+
+def case_fx_vibrato():
+    return _fx_case([(2, 8, 0x84), (6, 8, 0x00), (10, 21, 0x48)],
+                    "Hxy vibrato + Uxy fine vibrato")
+
+
+def case_fx_tremolo():
+    return _fx_case([(2, 18, 0x84), (6, 19, 0x03)], "Rxy tremolo + S3x waveform")
+
+
+def case_fx_retrig():
+    return _fx_case([(2, 17, 0x43), (6, 17, 0x08)], "Qxy retrigger")
+
+
+def case_fx_offset():
+    m = It()
+    s = m.sample(sine(1024, 90, 64), loop_len=1024)
+    m.cell(0, 0, 0, note(0), s)
+    m.cell(0, 2, 0, 0, 0, 0, 15, 0x10)      # Oxx offset 16*256
+    m.cell(0, 4, 0, note(0), s)
+    m.cell(0, 6, 0, 0, 0, 0, 15, 0x30)
+    m.cell(0, 8, 0, note(0), s)
+    return m, dict(effect="Oxx sample offset with and without a note",
+                   segments=[seg(0, 2), seg(4, 6), seg(8, 10)])
+
+
+def case_fx_pan():
+    return _fx_case([(2, 24, 0x00), (5, 24, 0xC0), (8, 24, 0x80)],
+                    "Xxx panning 0 / right / centre",
+                    segs=[seg(0, 2), seg(2, 5), seg(5, 8), seg(8, 10)])
+
+
+def case_fx_panslide():
+    return _fx_case([(2, 16, 0x30), (6, 16, 0x03), (10, 16, 0xF4)],
+                    "Pxy panning slide (incl. fine)")
+
+
+def case_fx_panbrello():
+    return _fx_case([(2, 25, 0x84), (6, 19, 0x05)], "Yxy panbrello + S5x waveform")
+
+
+def case_fx_gvol():
+    return _fx_case([(2, 22, 0x40), (6, 23, 0x08), (10, 22, 0x80)],
+                    "Vxx set / Wxy slide global volume")
+
+
+def case_fx_chnvol():
+    return _fx_case([(2, 13, 0x20), (6, 14, 0x08), (10, 13, 0x40)],
+                    "Mxx set / Nxy slide channel volume")
+
+
+def case_fx_tremor():
+    return _fx_case([(2, 9, 0x32)], "Ixy tremor 3 on / 2 off")
+
+
+def case_fx_portavol():
+    return _fx_case([(2, 12, 0x30), (4, 0, 0), (5, 12, 0x30), (8, 12, 0x03)],
+                    "Lxy tone porta + volume slide")
+
+
+def case_fx_vibvol():
+    return _fx_case([(2, 11, 0x30), (6, 11, 0x03)], "Kxy vibrato + volume slide")
+
+
+def case_fx_s1():
+    return _fx_case([(2, 19, 0x10), (6, 19, 0x11)], "S1x glissando control")
+
+
+def case_fx_s4():
+    return _fx_case([(2, 19, 0x41), (6, 19, 0x43)], "S4x set vibrato waveform")
+
+
+def case_fx_s7():
+    m = It(instrument_mode=True)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    ins = m.instrument(keyboard={NOTE_C5: s}, nna=1)
+    m.cell(0, 0, 0, note(0), ins)
+    m.cell(0, 4, 0, 0, 0, 0, 19, 0x70)      # S70 NNA cut
+    m.cell(0, 6, 0, note(12), ins)
+    return m, dict(effect="S7x instrument control (NNA cut)",
+                   segments=[seg(0, 4), seg(6, 8)])
+
+
+def case_fx_s8():
+    return _fx_case([(2, 19, 0x81), (6, 19, 0x80)],
+                    "S8x set pan position (0..64 only)")
+
+
+def case_fx_sa():
+    return _fx_case([(2, 19, 0xA0), (4, 19, 0xA1)],
+                    "SAx high sample offset memory")
+
+
+def case_fx_sc():
+    m = It()
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    m.cell(0, 2, 0, 0, 0, 0, 19, 0xC3)      # SC3: note cut at tick 3
+    m.cell(0, 4, 0, note(0), s)
+    m.cell(0, 6, 0, 0, 0, 0, 19, 0xC0)      # SC0: cut at tick 1
+    return m, dict(effect="SCx note cut at tick",
+                   segments=[seg(2, 4), seg(6, 8)])
+
+
+def case_fx_sd():
+    m = It()
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    m.cell(0, 2, 0, note(12), s, 0, 19, 0xD3)   # note delayed by 3 ticks
+    return m, dict(effect="SDx note delay", segments=[seg(0, 2), seg(2, 4)])
+
+
+def case_fx_se():
+    m = It()
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    m.cell(0, 2, 0, 0, 0, 0, 19, 0xE2)      # row delay 2
+    m.cell(0, 3, 0, note(12), s)
+    return m, dict(effect="SEx pattern row delay", segments=[seg(0, 4), seg(4, 6)])
+
+
+def case_fx_sf():
+    return _fx_case([(2, 19, 0xF3), (6, 19, 0xF0)], "SFx set tempo (with memory)")
+
+
+CASES.update({
+    "fx_arp": case_fx_arp, "fx_vibrato": case_fx_vibrato,
+    "fx_tremolo": case_fx_tremolo, "fx_retrig": case_fx_retrig,
+    "fx_offset": case_fx_offset, "fx_pan": case_fx_pan,
+    "fx_panslide": case_fx_panslide, "fx_panbrello": case_fx_panbrello,
+    "fx_gvol": case_fx_gvol, "fx_chnvol": case_fx_chnvol,
+    "fx_tremor": case_fx_tremor, "fx_portavol": case_fx_portavol,
+    "fx_vibvol": case_fx_vibvol, "fx_s1": case_fx_s1, "fx_s4": case_fx_s4,
+    "fx_s7": case_fx_s7, "fx_s8": case_fx_s8, "fx_sa": case_fx_sa,
+    "fx_sc": case_fx_sc, "fx_sd": case_fx_sd, "fx_se": case_fx_se,
+    "fx_sf": case_fx_sf,
+})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--outdir", default="out")

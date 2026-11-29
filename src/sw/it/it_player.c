@@ -906,13 +906,19 @@ static void row_start(it_player_t *p)
         int has = (p->present[ci >> 5] >> (ci & 31u)) & 1u;
         const it_cell_t *c = &p->cells[ci];
         ch->cmd = 0; ch->param = 0; ch->has_vcol = 0; ch->cut_tick = 0; ch->nd_pending = 0;
+        ch->cut0 = 0;
         ch->rtg_cnt = 0;                       /* Qxy counts from the row start */
         if (!has) continue;
         if (c->flags & IT_CF_CMD) { ch->cmd = c->cmd; ch->param = c->param; }
         if (c->flags & IT_CF_VOL) { ch->vcol = c->vol; ch->has_vcol = 1; }
         if (ch->cmd == 19) {
             if (ch->param) ch->m_s = ch->param; else ch->param = ch->m_s;
-            if ((ch->param >> 4) == 0xC) ch->cut_tick = (uint8_t)((ch->param & 15u) ? (ch->param & 15u) : 1u);
+            /* SCx: cut at tick x; SC0 cuts at tick 0, i.e. right after the note
+               is triggered (Snd_fx.cpp:5383 -> NoteCut, tickCount == 0). */
+            if ((ch->param >> 4) == 0xC) {
+                unsigned d = ch->param & 15u;
+                if (d) ch->cut_tick = (uint8_t)d; else ch->cut0 = 1;
+            }
             if ((ch->param >> 4) == 0xD) {
                 unsigned d = (ch->param & 15u) ? (ch->param & 15u) : 1u;
                 if (d < p->speed && (c->flags & (IT_CF_NOTE | IT_CF_INST))) {
@@ -931,7 +937,10 @@ static void tick_channels(it_player_t *p, unsigned tick)
         ch->mod_lf = 0; ch->vol_delta = 0; ch->pan_delta = 0; ch->tremor_mute = 0;
         if (tick == 0) {
             if ((p->present[ci >> 5] >> (ci & 31u)) & 1u) {
-                if (!ch->nd_pending) { chn_note(p, ci, &p->cells[ci]); volcol(p, ci, 1); }
+                if (!ch->nd_pending) {
+                    chn_note(p, ci, &p->cells[ci]); volcol(p, ci, 1);
+                    if (ch->cut0 && ch->vidx >= 0) vox_kill(p, ch->vidx);
+                }
             }
         } else {
             if (ch->nd_pending && tick == ch->nd_tick) {
