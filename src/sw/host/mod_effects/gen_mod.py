@@ -298,6 +298,17 @@ def case_fa08():                       # Digital Tracker: pattern data 4 bytes l
     return m, dict(effect="FA08 Digital Tracker (pattern data at 1088)", segments=[seg(0, 2)])
 
 
+def case_speed1():                     # one tick per row: the slides run on tick 0
+    m = Mod()
+    ins = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), ins)
+    m.cell(0, 1, 0, 0, 0, 0x0F, 0x01)  # speed 1
+    for r in range(2, 10):
+        m.cell(0, r, 0, 0, 0, 0x0A, 0x02)   # volume slide down 2
+    return m, dict(effect="speed 1: volume slides and porta on the only tick",
+                   segments=[seg(0, 2), seg(2, 6), seg(6, 10)])
+
+
 def case_one_shot_loop():
     m = Mod()
     ins = m.sample(sine(256, 90, 32), loop_start=0, loop_len=256)   # loop from 0
@@ -320,6 +331,7 @@ CASES = {
     "panning": case_panning,
     "sample_len2": case_sample_len2,
     "one_shot_loop": case_one_shot_loop,
+    "speed1": case_speed1,
     "flt8": case_flt8,
     "delta": case_delta,
     "fa08": case_fa08,
