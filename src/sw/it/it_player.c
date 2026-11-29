@@ -577,9 +577,13 @@ static void note_on(it_player_t *p, unsigned ci, unsigned n, int set_def)
         if (ins->pitch.flags & IT_ENV_CARRY) nv->env_pos[2] = carry[2];
     }
 
-    if (!(ch->vib_wave & 4)) ch->vib_pos = 0;
-    if (!(ch->trm_wave & 4)) ch->trm_pos = 0;
-    if (!(ch->pbr_wave & 4)) ch->pbr_pos = 0;
+    /* Waveform phase on a note (Snd_fx.cpp:2211-2225).  The IT convention keeps
+       the tremolo and panbrello phase and restarts vibrato at 0; a reset file
+       starts vibrato at 0x10 and restarts the tremolo.  A waveform with bit 2
+       set ("do not retrigger") is left alone. */
+    if (!(ch->vib_wave & 4))
+        ch->vib_pos = (p->modplug && !p->oldeff) ? 0x10 : 0;
+    if (!(ch->trm_wave & 4) && p->modplug) ch->trm_pos = 0;
     ch->tremor_cnt = 0; ch->rtg_cnt = 0;
 }
 
