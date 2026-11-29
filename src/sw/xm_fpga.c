@@ -83,6 +83,7 @@ typedef struct {
   int dgl, dgr;                // step per output frame
   int rleft;                   // ramp samples left
   int fast_ramp;               // CHN_FASTVOLRAMP: 5 ms instead of a whole tick
+  int vramp;                   // CHN_VOLUMERAMP from the previous tick
   int vol_slide, pan_slide;
   int row_ins, row_note, pend_note, pend_ins, note_delay;
 } xchan_t;
@@ -91,7 +92,7 @@ typedef struct {
   const uint8_t *mod;
   uint32_t size;
   char title[21];
-  int chn, song, restart, npat, nins, linear, interp;
+  int chn, song, restart, npat, nins, linear, interp, ramping, ver;
   uint8_t orders[256];
   struct { const uint8_t *d, *end; int rows; } pat[XM_PAT];
   xins_t ins[XM_INS];
@@ -512,9 +513,14 @@ static int env_value(const xins_t *ins, int which, int pos, int keyoff) {
   int sus = which ? ins->psus : ins->vsus;
   if (!n || !(type & 1)) return -1;
   if (n > 12) n = 12;
-  if ((type & 4) && ls >= 0 && le > ls && le < n) {
-    int a = le16(p + ls * 4), b = le16(p + le * 4);
-    if (b > a && pos >= b) pos = a + (pos - a) % (b - a);
+  {
+    /* kFT2EnvelopeEscape: when the sustain point is the loop end and the note
+       was released, the envelope must not loop any more */
+    int esc = (type & 2) && keyoff && le == sus;
+    if ((type & 4) && !esc && ls >= 0 && le > ls && le < n) {
+      int a = le16(p + ls * 4), b = le16(p + le * 4);
+      if (b > a && pos >= b) pos = a + (pos - a) % (b - a);
+    }
   }
   if ((type & 2) && !keyoff && sus >= 0 && sus < n) {
     int a = le16(p + sus * 4);
@@ -535,9 +541,12 @@ static int env_next(const xins_t *ins, int which, int pos, int keyoff) {
   if (!n || !(type & 1)) return pos;
   if (n > 12) n = 12;
   pos++;
-  if ((type & 4) && ls >= 0 && le > ls && le < n) {
-    int a = le16(p + ls * 4), b = le16(p + le * 4);
-    if (b > a && pos >= b) pos = a + (pos - a) % (b - a);
+  {
+    int esc = (type & 2) && keyoff && le == sus;
+    if ((type & 4) && !esc && ls >= 0 && le > ls && le < n) {
+      int a = le16(p + ls * 4), b = le16(p + le * 4);
+      if (b > a && pos >= b) pos = a + (pos - a) % (b - a);
+    }
   }
   if ((type & 2) && !keyoff && sus >= 0 && sus < n) {
     int a = le16(p + sus * 4);
@@ -1182,17 +1191,28 @@ static void chan_update_vol(xchan_t *ch) {
       {
         int tl = ch->lgain << 16, tr = ch->rgain << 16;
         if (tl != ch->tgain_l || tr != ch->tgain_r) {
-          int rlen = ch->fast_ramp ? XM_RAMP : X.spt;
-          if (rlen < XM_RAMP) rlen = XM_RAMP;
-          if (rlen > (1 << 19)) rlen = 1 << 19;
-          ch->dgl = (int) (((int64_t) tl - ch->cgl) / rlen);
-          ch->dgr = (int) (((int64_t) tr - ch->cgr) / rlen);
-          ch->rleft = rlen;
+          int ramp_ok = ch->vramp;
+          int rlen;
           ch->tgain_l = tl;
           ch->tgain_r = tr;
+          if (!X.ramping) ramp_ok = 0;          // kFT2VolumeRamping is >= 1.04 only
+          if (!ramp_ok) {
+            ch->cgl = tl;
+            ch->cgr = tr;
+            ch->dgl = ch->dgr = 0;
+            ch->rleft = 0;
+          } else {
+            rlen = ch->fast_ramp ? XM_RAMP : X.spt;
+            if (rlen < XM_RAMP) rlen = XM_RAMP;
+            if (rlen > (1 << 19)) rlen = 1 << 19;
+            ch->dgl = (int) (((int64_t) tl - ch->cgl) / rlen);
+            ch->dgr = (int) (((int64_t) tr - ch->cgr) / rlen);
+            ch->rleft = rlen;
+          }
         }
       }
       ch->fast_ramp = 0;
+      ch->vramp = (v != 0) || (ch->cgl | ch->cgr) != 0;
     }
   }
   {
@@ -1299,6 +1319,10 @@ static void chan_tick(xchan_t *ch, int tick) {
   }
 #endif
   if (ins) {
+    /* kFT2PanSustainRelease: XM sustain points hold the envelope value at the
+       sustain point until key-off, which is exactly what the sustain clamp in
+       env_next does (the reference keeps processing the instrument envelope
+       through playIfPaused). */
     ch->venv_pos = env_next(ins, 0, ch->venv_pos, ch->keyoff);
     ch->penv_pos = env_next(ins, 1, ch->penv_pos, ch->keyoff);
     if ((ins->vtype & 1) && ins->nvol && !(ins->vtype & 4)) {
@@ -2316,6 +2340,10 @@ static int parse_xm(uint32_t size) {
   X.npat = le16(X.mod + 70);
   X.nins = le16(X.mod + 72);
   X.linear = le16(X.mod + 74) & 1;
+  X.ver = le16(X.mod + 58);
+  X.ramping = (X.ver >= 0x0104);
+  X.ver = le16(X.mod + 58);
+  X.ramping = (X.ver >= 0x0104);
   X.speed = le16(X.mod + 76);
   X.bpm = le16(X.mod + 78);
   if (X.song < 1 || X.song > 256) X.song = 1;

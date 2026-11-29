@@ -25,8 +25,8 @@
 | A7 | XMTools.cpp:370-415 | 16-bit/8-bit, stereo split, loop/ping-pong, pan, finetune, relnote | есть | = |
 | A8 | XMTools.cpp:419-432 | ADPCM (0xAD) | играем как PCM | — |
 | A9 | XMTools.cpp:126-175 | огибающие: 12 точек, флаги, sustain/loop | есть | = |
-| A10 | Sndmix.cpp:1280-1310 | kFT2EnvelopeEscape | — | — |
-| A11 | Sndmix.cpp:1290 | kFT2PanSustainRelease | — | — |
+| A10 | Sndmix.cpp:1280-1310 | kFT2EnvelopeEscape | `env_value/env_next` (esc) | = |
+| A11 | Sndmix.cpp:1290 | kFT2PanSustainRelease | sustain clamp в `env_value/env_next` | = |
 | A12 | XMTools.cpp:221-227 | autovibrato type/sweep/depth/rate | есть | = |
 | A13 | Load_xm.cpp:760-800 | пустой инструмент 33 байта, isz<29, isz=0→263 | есть | = |
 | A14 | XMTools.cpp:259-272 | keymap: слот 0 = «нет сэмпла» | оставляем прежний сэмпл | ≠ |
@@ -90,11 +90,11 @@
 | D1 | Fastmix.cpp:79-300 | bidi: точное отражение | есть | = |
 | D2 | Fastmix.cpp:79-300 | forward lookahead-заворот | есть | = |
 | D3 | Sndmix.cpp:2520-2580 | FT2 pan law, уровень 1.5 | есть | = |
-| D4 | Sndmix.cpp:1977-2035 | ProcessRamping: 5 мс, не рамить из тишины | рампа всегда | ≠ |
+| D4 | Sndmix.cpp:1977-2035 | ProcessRamping: 5 мс, не рамить из тишины | `chan_update_vol:1125` (vramp + fast/tick) | = |
 | D5 | Fastmix.cpp:420-560 | интерполяция 8-tap | линейная | ≠ (осознанно) |
 | D6 | Sndmix.cpp:2010-2040 | end-of-sample nLOfs/nROfs | — | — |
 | D7 | Sndfile.cpp:1875-1883 | Classic tick = muldiv (trunc) | есть | = |
-| D8 | Sndfile.cpp:1237-1280 | kFT2VolumeRamping только version>=0x0104 | всегда | ≠ |
+| D8 | Sndfile.cpp:1237-1280 | kFT2VolumeRamping только version>=0x0104 | `X.ramping` в `parse_xm` | = |
 | D9 | Fastmix.cpp:360-560 | стерео-сэмплы L/R | есть | = |
 | D10 | Sndfile.cpp:604 | панорама канала по умолчанию 128 | есть | = |
 
@@ -108,7 +108,7 @@
 
 ## Как проверять
 
-- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (57 кейсов)
+- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (59 кейсов)
 - Наш рендер: `host/render_xm song.xm out.wav 15` (`XM_SOLO=<n>`, `XM_TRACE_CH=<n>`)
 - Эталон: `host/ref_render song.xm out.wav 15` (libopenmpt API; `REF_IL` — фильтр)
 - Корреляция: `/tmp/opencode/corr ours ref 15 3000`

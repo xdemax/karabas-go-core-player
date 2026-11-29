@@ -448,6 +448,22 @@ def case_panenv_loop():
                             segments=[seg(r, r + 4) for r in range(0, 60, 4)])
 
 
+def case_env_escape():
+    env = envelope([(0, 64), (8, 40), (16, 0)], sustain=2, loop=(1, 2))
+    ins = Instrument([Sample()], vol_env=env)
+    return one_channel_case(rows((0, note(C4, 1)), (3, note(KEYOFF))), [ins],
+                            effect="loop end == sustain point, key-off stops the loop",
+                            segments=[seg(0, 3), seg(4, 6), seg(8, 12)])
+
+
+def case_pan_sustain():
+    env = envelope([(0, 32), (8, 0), (16, 64)], sustain=1, loop=(0, 2))
+    ins = Instrument([Sample(pan=128)], pan_env=env)
+    return one_channel_case(rows((0, note(C4, 1))), [ins],
+                            effect="pan envelope freezes at its sustain point",
+                            segments=[seg(1, 3), seg(4, 6), seg(8, 12)])
+
+
 def case_autovib():
     ins = Instrument([Sample()], autovib=(0, 0, 40, 8))
     return one_channel_case(rows((0, note(C4, 1))), [ins],
@@ -769,6 +785,8 @@ CASES = {
     "panenv": case_panenv,
     "panenv_loop": case_panenv_loop,
     "autovib": case_autovib,
+    "env_escape": case_env_escape,
+    "pan_sustain": case_pan_sustain,
     "autovib_sweep": case_autovib_sweep,
     "autovib_square": case_autovib_square,
     "autovib_ramp": case_autovib_ramp,
