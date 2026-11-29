@@ -12,10 +12,21 @@ uint32_t audio_tap_read(void) { return MMIO(0x114); }
 /* One analyzer for every format: drain the output tap into the analysis ring.
  * The tap holds everything that goes into the DAC FIFO - the hardware mixer,
  * SID, AY or the CPU - so no player has to push its own samples. */
+/* The tap exists only in bitstreams that carry it; an older one leaves 0x114
+   and 0x118 undecoded, so reading them returns stale bus data and the meters
+   jump around.  Probe the magic register once and stay silent without it. */
+#define AUDIO_TAP_MAGIC 0x54415001u
+static int tap_ok = -1;
+int audio_tap_present(void)
+{
+  if (tap_ok < 0) tap_ok = (MMIO(0x11c) == AUDIO_TAP_MAGIC);
+  return tap_ok;
+}
+
 void audio_tap_drain(void)
 {
   int n;
-  if (!analysis_enabled()) return;
+  if (!analysis_enabled() || !audio_tap_present()) return;
   n = audio_tap_count();
   if (n > 240) n = 240;                 /* the ring wrapped: take the newest */
   while (n-- > 0) {

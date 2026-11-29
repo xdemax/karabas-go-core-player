@@ -596,6 +596,15 @@ reg [31:0] sid_tap [0:1023];
 // 256 frames = 5.3 ms at 48 kHz.
 reg [7:0] out_tap_wr = 8'd0, out_tap_rd = 8'd0;
 reg [31:0] out_tap [0:255];
+reg [31:0] out_tap_q = 32'd0;
+// Simple dual port: the write and the registered read sit in their own block,
+// so the synthesiser maps the ring to a block RAM instead of 8k LUTs.  The
+// read port prefetches the word at out_tap_rd, so a CPU read of 0x114 returns
+// it immediately and only then advances the pointer.
+always @(posedge clk) begin
+	if (aud_any_we && !aud_full) out_tap[out_tap_wr] <= aud_wdat_m;
+	out_tap_q <= out_tap[out_tap_rd];
+end
 
 // ------------------------------------------------------------------ SPI
 
@@ -732,10 +741,7 @@ always @(posedge clk) begin
 		if (aud_any_we && !aud_full) aud_wr <= aud_wr + 1'b1;
 		// One analyzer for every format: the tap takes whatever goes into the
 		// DAC FIFO - the hardware voice mixer, SID, AY or the CPU.
-		if (aud_any_we && !aud_full) begin
-			out_tap[out_tap_wr] <= aud_wdat_m;
-			out_tap_wr <= out_tap_wr + 8'd1;
-		end
+		if (aud_any_we && !aud_full) out_tap_wr <= out_tap_wr + 8'd1;
 		if (aud_tick) begin
 			ay_tap[ay_tap_wr] <= {ay_l, ay_r};
 			ay_tap_wr <= ay_tap_wr + 10'd1;
@@ -1100,8 +1106,12 @@ always @(posedge clk) begin
 			endcase
 		end else if (io_off == 12'h114) begin
 			// the mixer tap: the next frame, then the pointer moves
-			io_dat <= out_tap[out_tap_rd];
+			io_dat <= out_tap_q;
 			out_tap_rd <= out_tap_rd + 8'd1;
+		end else if (io_off == 12'h11c) begin
+			// tap presence: the firmware can tell a bitstream that carries the
+			// output tap from an old one, instead of reading undecoded buses
+			io_dat <= 32'h5441_5001;
 		end else if (io_off == 12'h118) begin
 			io_dat <= { 24'd0, (out_tap_wr - out_tap_rd) };   // frames waiting
 		end else if (io_off == 12'h110) begin
