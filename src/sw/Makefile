@@ -39,7 +39,7 @@ CFLAGS_DIAG := -DIT_PROFILE
 else
 CFLAGS_DIAG :=
 endif
-CFLAGS := -DPLAYER_BUILD=\"$(BUILD_ID)\" -Ifatfs -Imikmod -Imikmod/include -Ihelix -DHELIX_STATIC -DNO_DEPACKERS $(FM_ALU_CFLAGS) $(FM_HW_CFLAGS) $(CFLAGS_DIAG) -march=rv32im -mabi=ilp32 -O3 -flto -g -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -fno-tree-loop-distribute-patterns -Wall
+CFLAGS := -DPLAYER_BUILD=\"$(BUILD_ID)\" -Ifatfs -Ihelix -DHELIX_STATIC -DNO_DEPACKERS $(FM_ALU_CFLAGS) $(FM_HW_CFLAGS) $(CFLAGS_DIAG) -march=rv32im -mabi=ilp32 -O3 -flto -g -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -fno-tree-loop-distribute-patterns -Wall
 CXXFLAGS := $(CFLAGS) -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -fno-unwind-tables
 B      := build
 # The build id embeds ALU/HW_MIX/DIAG and the git revision: all objects depend on
@@ -66,18 +66,12 @@ $(B)/ay/ay_engine.o: ay/ay_engine.cpp $(wildcard ay/players/*.h) | $(B)
 $(B)/%.o: %.S | $(B)
 	$(CROSS)gcc $(CFLAGS) -c $< -o $@
 SRCS   := main.c player.c player_info.c ui_skin.c skin_graphic.c skin_text.c ui.c fonts.c gfx.c fpga.c xm_fpga.c ay_fpga.c analysis.c sound.c rpc.c settings.c spi.c sd.c diskio.c fs.c browser.c playlist.c syscalls.c \
-          it/it_parser.c it/it_player.c src.c fmt.c audio.c mixer.c fastmix.c mod_fpga.c plog.c mikmod_fpga.c it_fpga.c s3m_fpga.c stm_fpga.c sid_fpga.c sid_cpu.c mp3_fpga.c resample.c formats/mod.c formats/xm.c formats/s3m.c formats/stm.c formats/it.c formats/pt3.c formats/pt2.c formats/stc.c formats/ay_more.c formats/mp3.c formats/sid.c \
+          it/it_parser.c it/it_player.c src.c fmt.c audio.c mixer.c fastmix.c mod_fpga.c plog.c it_fpga.c s3m_fpga.c stm_fpga.c sid_fpga.c sid_cpu.c mp3_fpga.c resample.c formats/mod.c formats/xm.c formats/s3m.c formats/stm.c formats/it.c formats/pt3.c formats/pt2.c formats/stc.c formats/ay_more.c formats/mp3.c formats/sid.c \
           fatfs/ff.c fatfs/ffunicode.c
-MIKMOD_SRCS := mikmod/mmio/mmalloc.c mikmod/mmio/mmerror.c mikmod/mmio/mmio.c \
-               mikmod/playercode/mdriver.c mikmod/playercode/mdulaw.c mikmod/playercode/mloader.c \
-               mikmod/playercode/mlutil.c mikmod/playercode/mplayer.c mikmod/playercode/munitrk.c \
-               mikmod/playercode/mwav.c mikmod/playercode/npertab.c mikmod/playercode/sloader.c \
-               mikmod/playercode/virtch.c mikmod/playercode/virtch2.c mikmod/playercode/virtch_common.c \
-               mikmod/loaders/load_s3m.c mikmod/loaders/load_it.c mikmod/drivers/drv_nos.c
 HELIX_SRCS := helix/mp3dec.c helix/mp3tabs.c helix/bitstream.c helix/buffers.c helix/dequant.c \
               helix/huffman.c helix/imdct.c helix/scalfact.c helix/stproc.c helix/subband.c \
               helix/dqchan.c helix/dct32.c helix/hufftabs.c helix/polyphase.c helix/trigtabs.c
-OBJS   := $(B)/crt0.o $(addprefix $(B)/,$(SRCS:.c=.o)) $(addprefix $(B)/,$(MIKMOD_SRCS:.c=.o)) $(addprefix $(B)/,$(HELIX_SRCS:.c=.o)) $(B)/ay_players.o $(B)/ay/ay_engine.o
+OBJS   := $(B)/crt0.o $(addprefix $(B)/,$(SRCS:.c=.o)) $(addprefix $(B)/,$(HELIX_SRCS:.c=.o)) $(B)/ay_players.o $(B)/ay/ay_engine.o
 $(OBJS): $(CFG)
 $(B)/player.o: ../core.json
 $(B)/player.elf: $(OBJS) link.ld
