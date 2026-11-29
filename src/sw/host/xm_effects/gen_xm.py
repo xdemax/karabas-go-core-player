@@ -704,6 +704,24 @@ def case_vib_rand():
                             segments=[seg(2, 4), seg(4, 6), seg(6, 8)])
 
 
+def case_vib_long():
+    """A long vibrato run (depth 1 = 4 period units like an32's 0491) over a
+    looped sample, with a new note in the middle: the new note restarts the
+    waveform (Snd_fx.cpp:2212), and the LFO phase of the rows after it must not
+    depend on the rows before."""
+    cells = [(0, note(C4, 1)), (1, note(None, None, None, 0x04, 0x91))]
+    for r in range(2, 32):
+        cells.append((r, note(None, None, None, 0x04, 0x00)))
+    cells.append((8, note(None, None, None, 0x04, 0x02)))       # depth 2
+    cells.append((12, note(None, None, None, 0x04, 0x03)))      # depth 3
+    cells.append((16, note(C4, None, None, 0x04, 0x00)))        # a new note
+    cells.append((20, note(None, None, None, 0x06, 0x01)))      # vibrato + volslide
+    cells.append((24, note(None, None, None, 0x06, 0x00)))
+    return one_channel_case(rows(*cells), speed=2,
+                            effect="vibrato depth 1 speed 9 over 32 rows, speed 2, a new note at r16",
+                            segments=[seg(0, 2), seg(2, 8), seg(8, 16), seg(16, 24), seg(24, 32)])
+
+
 def case_s16():
     ins = Instrument([Sample(bits=16)])
     return one_channel_case(rows((0, note(C4, 1))), [ins],
@@ -1047,6 +1065,7 @@ CASES = {
     "EE": case_EE,
     "E5": case_E5,
     "vib_rand": case_vib_rand,
+    "vib_long": case_vib_long,
     "s16": case_s16,
     "s16_pp": case_s16_pp,
     "E6": case_E6,
