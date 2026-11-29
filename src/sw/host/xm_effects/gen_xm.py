@@ -526,6 +526,22 @@ def case_tremolo():
                             segments=[seg(0, 4)])
 
 
+def case_trem_deep():
+    return one_channel_case(rows((0, note(C4, 1)), (1, note(None, None, None, 0x07, 0x8F))),
+                            effect="0x07 tremolo speed 8 depth 15, per-row envelope",
+                            segments=[seg(r, r + 1) for r in range(0, 6)])
+
+
+def case_trem_ramp():
+    cells = [(0, note(C4, 1)), (1, note(None, None, None, 0x0E, 0x71)),
+             (2, note(None, None, None, 0x07, 0x8F))]
+    for r in range(3, 6):
+        cells.append((r, note(None, None, None, 0x07, 0x8F)))
+    return one_channel_case(rows(*cells),
+                            effect="E7x waveform 1 (ramp) + tremolo depth 15",
+                            segments=[seg(r, r + 1) for r in range(2, 6)])
+
+
 def case_E1():
     return one_channel_case(rows((0, note(C4, 1)), (1, note(None, None, None, 0x0E, 0x14)),
                                  (2, note(None, None, None, 0x0E, 0x24))),
@@ -620,6 +636,50 @@ def case_volcol_pan():
                                  (2, note(None, None, 0xE4))),
                             effect="volume column pan slide (Dx/Ex)",
                             segments=[seg(0, 1), seg(1, 2), seg(2, 4)])
+
+
+def case_arp_slide():
+    return one_channel_case(rows((0, note(C4, 1)),
+                                 (1, note(None, None, None, 0x01, 0x20)),
+                                 (2, note(None, None, None, 0x01, 0x20)),
+                                 (3, note(None, None, None, 0x00, 0x47))),
+                            effect="arpeggio after a portamento (from the slid period)",
+                            segments=[seg(0, 3), seg(3, 4), seg(4, 6)])
+
+
+def case_porta_target():
+    return one_channel_case(rows((0, note(C4, 1)),
+                                 (1, note(C4 + 4, None, None, 0x03, 0x30)),
+                                 (2, note(C4 + 4, None, None, 0x03, 0x30)),
+                                 (3, note(C4 + 7, None)),
+                                 (4, note(None, None, None, 0x03, 0x30))),
+                            effect="portamento target survives a plain note",
+                            segments=[seg(1, 2), seg(2, 3), seg(3, 4), seg(4, 6)])
+
+
+def case_porta_reached():
+    return one_channel_case(rows((0, note(C4, 1)),
+                                 (1, note(C4 + 1, None, None, 0x03, 0xFF)),
+                                 (2, note(C4 + 1, None, None, 0x03, 0xFF)),
+                                 (3, note(None, None, None, 0x03, 0xFF)),
+                                 (4, note(None, None, None, 0x03, 0xFF))),
+                            effect="portamento reaches the target from below",
+                            segments=[seg(1, 2), seg(3, 4), seg(4, 5)])
+
+
+def case_retrig_mem():
+    return one_channel_case(rows((0, note(C4, 1)),
+                                 (1, note(None, None, None, 0x1B, 0x32)),
+                                 (2, note(None, None, None, 0x1B, 0x00))),
+                            effect="Rxy nibble memory (R32 then R00)",
+                            segments=[seg(1, 2), seg(2, 4)], no_pitch=True)
+
+
+def case_volcol_d0():
+    return one_channel_case(rows((0, note(C4, 1, 0x40)),
+                                 (1, note(None, None, 0xD0))),
+                            effect="volume column D0 (pan slide left, zero) sets pan 0",
+                            segments=[seg(0, 1), seg(1, 3)])
 
 
 def case_volcol_setpan():
@@ -719,6 +779,8 @@ CASES = {
     "R": case_R,
     "T": case_T,
     "tremolo": case_tremolo,
+    "trem_deep": case_trem_deep,
+    "trem_ramp": case_trem_ramp,
     "E1": case_E1,
     "E9": case_E9,
     "EAEB": case_EAEB,
@@ -732,6 +794,11 @@ CASES = {
     "porta_mem": case_porta_mem,
     "volcol_pan": case_volcol_pan,
     "volcol_setpan": case_volcol_setpan,
+    "arp_slide": case_arp_slide,
+    "porta_target": case_porta_target,
+    "porta_reached": case_porta_reached,
+    "retrig_mem": case_retrig_mem,
+    "volcol_d0": case_volcol_d0,
     "order_restart": case_order_restart,
     "invalid_order": case_invalid_order,
     "broken_instrument": case_broken_instrument,

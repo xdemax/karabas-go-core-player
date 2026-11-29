@@ -63,6 +63,7 @@ typedef struct {
   int ft, rel;                          // finetune and relative tone of the playing sample
   uint8_t eff, par, volcol;
   int porta_up, porta_dn, tone_mem;     // separate FT2 memories
+  int porta_reached;                    // kFT2PortaResetDirection
   int fine_porta;                       // E1x/E2x: high nibble up, low nibble down
   int vib_pos, vib_speed, vib_depth, vib_type;
   int trem_pos, trem_speed, trem_depth, trem_type;
@@ -294,10 +295,11 @@ static void set_error(const char *s) {
 // Note number as FT2 stores it: 1 = C-0 .. 96 = B-7.  The reference period for
 // C-4 (file note 49) is 5312 in linear mode and 1712 in Amiga mode, so the
 // period is in units of 1/64 semitone (linear) or Amiga period (non-linear).
-static int note_period(int note0, int rel, int ft) {
-  int n = note0 + rel;
-  if (n < 11) n = 11;
-  if (n > 130) n = 130;
+// Period index n (0 = C-0 as stored by FT2; the reference's internal period
+// is our period - 704).  No upper clamp: GetPeriodFromNote accepts the note
+// produced by arpeggio, which can exceed the keyboard.
+static int period_from_n(int n, int ft) {
+  if (n < 0) n = 0;
   if (X.linear) {
     int p;
     ft &= ~7;                                        // kFT2FinetunePrecision
@@ -323,6 +325,28 @@ static int note_period(int note0, int rel, int ft) {
     rfine = ft & 15;
     return (int) (((per1 * (16 - rfine) + per2 * rfine) << 1) >> roct);
   }
+}
+
+// A pattern note.  The reference clamps note+transpose to NOTE_MIN+11..
+// NOTE_MIN+130, i.e. our index 0..119 (C-0..B-7); clamping to 11..130 played
+// the bottom octave an octave too high.
+static int note_period(int note0, int rel, int ft) {
+  int n = note0 + rel;
+  if (n < 0) n = 0;
+  if (n > 119) n = 119;
+  return period_from_n(n, ft);
+}
+
+// GetNoteFromPeriod (Snd_fx.cpp:6640): lowest note whose period is <= p, with
+// the FT2 +64 finetune offset.  Used by the FT2 arpeggio.
+static int note_from_period(int p, int ft) {
+  int lo = 0, hi = 119;
+  while (lo < hi) {
+    int mid = (lo + hi) >> 1;
+    if (period_from_n(mid, ft + 64) > p) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 // Period -> 16.16 step per output frame (Snd_fx.cpp:6766 GetFreqFromPeriod).
@@ -558,7 +582,9 @@ static void apply_volume_column_slides(xchan_t *c) {
   } else if (v >= 0x70 && v <= 0x7F) {
     if (v & 15) c->vol_slide = v & 15;
   } else if (v >= 0xD0 && v <= 0xDF) {
+    /* kFT2VolColMemory: a zero parameter on a non-first tick sets pan to 0 */
     if (v & 15) c->pan_slide = -(v & 15);
+    else c->pan = 0;
   } else if (v >= 0xE0 && v <= 0xEF) {
     if (v & 15) c->pan_slide = v & 15;
   }
@@ -632,6 +658,8 @@ static void do_note_cell(xchan_t *c, int note, int inst) {
       }
       c->note = note;
       c->porta_dest = note_period(n0, c->rel, c->ft);
+      c->porta_reached = 0;
+      if (inst > 0) { c->keyoff = 0; c->notefade = 0; }  // kFT2PortaIgnoreInstr
       info_note(c - X.ch, note - 1, c->inst + 1, c->vol);
       return;
     }
@@ -659,7 +687,8 @@ static void do_note_cell(xchan_t *c, int note, int inst) {
     }
     c->note = note;
     c->period = note_period(n0, c->rel, c->ft);
-    c->porta_dest = c->period;
+    /* kFT2PortaTargetNoReset: a plain note leaves the portamento target
+       alone; only a 3xx/5xx note sets it (Snd_fx.cpp:2166) */
     c->pos = 0;
     c->dir = 0;
     c->active = c->len ? 1 : 0;
@@ -687,12 +716,17 @@ static void do_note_cell(xchan_t *c, int note, int inst) {
 
 static void tone_porta(xchan_t *c, int param) {
   int d = param * 4;
-  if (c->period < c->porta_dest) {
+  if (c->period < c->porta_dest || c->porta_reached) {
     c->period += d;
     if (c->period > c->porta_dest) c->period = c->porta_dest;
   } else if (c->period > c->porta_dest) {
     c->period -= d;
-    if (c->period < c->porta_dest) c->period = c->porta_dest;
+    if (c->period < c->porta_dest) {
+      c->period = c->porta_dest;
+      /* kFT2PortaResetDirection: reaching the target from below makes the
+         next portamentos use the other branch (Snd_fx.cpp:4859) */
+      c->porta_reached = 1;
+    }
   }
 }
 
@@ -791,8 +825,20 @@ static void tremor_tick(xchan_t *c, int tick) {
 static void tremolo_tick(xchan_t *c, int tick) {
   int delta;
   if (!c->trem_depth) return;
-  delta = vib_delta(c->trem_type, c->trem_pos);
-  c->trem_vol = (delta * c->trem_depth) / 64;
+  if ((c->trem_type & 3) == 1) {
+    /* kFT2MODTremoloRampWaveform (Sndmix.cpp:931): the ramp-down waveform of
+       FT2 depends on the vibrato position (copy-paste bug in FT2) */
+    int ramp = (int) ((c->trem_pos * 4u) & 0x7F);
+    uint32_t vib = (uint32_t) c->vib_pos;
+    if (tick && c->vib_on) vib += (uint32_t) c->vib_speed;
+    if ((vib & 0x3F) >= 32) ramp ^= 0x7F;
+    delta = ((c->trem_pos & 0x3F) >= 32) ? -ramp : ramp;
+  } else {
+    delta = vib_delta(c->trem_type, c->trem_pos);
+  }
+  /* Sndmix.cpp:928 divides a 0..256 volume: (delta*depth)/(1<<5). Our vol is
+       0..64, so the same amount is (delta*depth)/128. */
+  c->trem_vol = (delta * c->trem_depth) / 128;
   if (tick) c->trem_pos = (c->trem_pos + c->trem_speed) & 63;
 }
 
@@ -963,7 +1009,14 @@ static void run_effect(xchan_t *c, int tick) {
       }
       break;
     case 0x1B:
-      retrig_xm(c, c->par, tick);
+      {
+        /* Rxy effect memory is stored per nibble (Snd_fx.cpp:3717) */
+        int rp = c->par;
+        if (!(rp & 0xF0)) rp |= c->retrig_mem & 0xF0;
+        if (!(rp & 0x0F)) rp |= c->retrig_mem & 0x0F;
+        if (rp & 0xFF) c->retrig_mem = rp & 0xFF;
+        retrig_xm(c, rp, tick);
+      }
       break;
     case 0x1D:
       break;                    // the state machine runs in chan_tick
@@ -1169,6 +1222,24 @@ static void chan_tick(xchan_t *ch, int tick) {
   const xins_t *ins = chan_ins(ch);
   int p = ch->period;
   int first = (tick == 0);
+  /* FT2 arpeggio runs before vibrato/auto-vibrato and works on the current
+     period, not on the note (Sndmix.cpp:1551-1594) */
+  if (ch->eff == 0x00 && ch->par && !first) {
+    int ap = X.speed - (tick % X.speed);
+    int n = 0;
+    if (ap > 16) ap = 2; else if (ap == 16) ap = 0; else ap %= 3;
+    if (ap == 1) n = ch->par >> 4;
+    else if (ap == 2) n = ch->par & 15;
+    if (ap) {
+      int nn = note_from_period(p, ch->ft) + n;
+      if (nn < 0) nn = 0;
+      p = period_from_n(nn, ch->ft);
+      if (nn >= 96) {                         // note >= 108 + NOTE_MIN
+        int lim = period_from_n(96, 0);
+        if (p < lim) p = lim;
+      }
+    }
+  }
   if (ch->vib_on && ch->vib_depth) {
     int delta;
     int type = ch->vib_type & 3;
@@ -1210,20 +1281,23 @@ static void chan_tick(xchan_t *ch, int tick) {
       }
     }
   }
-  if (ch->eff == 0x00 && ch->par && !first) {
-    int ap = X.speed - (tick % X.speed);
-    int n = 0;
-    if (ap > 16) ap = 2; else if (ap == 16) ap = 0; else ap %= 3;
-    if (ap == 1) n = ch->par >> 4;
-    else if (ap == 2) n = ch->par & 15;
-    if (n) {
-      int base = ch->note ? ch->note - 1 : 0;
-      p = note_period(base + n, ch->rel, ch->ft);
-    }
-  }
   ch->play_period = p;
   ch->step = period_step(p);
   chan_update_vol(ch);
+#ifdef HOST
+  {
+    static int tr = -2;
+    if (tr == -2) { const char *e = getenv("XM_TRACE_CH"); tr = e ? atoi(e) : -1; }
+    if (tr >= 0 && (int) (ch - X.ch) == tr) {
+      const xins_t *ti = chan_ins(ch);
+      int ev = ti ? env_value(ti, 0, ch->venv_pos, ch->keyoff) : -1;
+      fprintf(stderr, "T %d %d %d t%d n%d smp%d pos%u step%u vol%d env%d/%d fade%d pan%d e%02x%02x act%d\n",
+              X.order, X.row, X.tick, tick, ch->note, ch->smp,
+              (uint32_t) (ch->pos >> 16), ch->step, ch->vol, ev, ch->venv_pos,
+              ch->fade, ch->pan, ch->eff, ch->par, ch->active);
+    }
+  }
+#endif
   if (ins) {
     ch->venv_pos = env_next(ins, 0, ch->venv_pos, ch->keyoff);
     ch->penv_pos = env_next(ins, 1, ch->penv_pos, ch->keyoff);
