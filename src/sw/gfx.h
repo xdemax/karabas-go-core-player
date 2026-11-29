@@ -14,6 +14,7 @@ typedef uint8_t ramp_t;          // its first entry
 void gfx_init(void);
 // the drawing yields to this hook every ~2 ms (the player passes its service)
 void gfx_idle(void (*fn)(void));
+void gfx_yield(void);
 void gfx_target(int buffer);     // 0 / 1: the frame buffer drawn into (and its palette)
 int gfx_target_buffer(void);
 void gfx_reset_palette(void);    // all entries of the palette of the target free again (a new picture)

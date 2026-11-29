@@ -85,8 +85,12 @@ void scr_end(void) {
   int b = gfx_target_buffer();
   R_FB = (uint32_t) b;
   R_SHOW = 1;
+  /* The hardware swaps the buffers at the end of a display frame, so this
+     waits up to a whole frame (~20 ms).  Keep the audio engine running while
+     it waits: a sequencer that only gets the CPU between two waits plays the
+     ticks in bursts (the XM hardware driver counted them as late). */
   uint32_t t0 = R_MS;
-  while ((int) (R_FB & 1) != b && R_MS - t0 < 100) ;
+  while ((int) (R_FB & 1) != b && R_MS - t0 < 100) gfx_yield();
   gfx_sprite_forget();             // the pointer was in the other buffer
   pointer_show();
 }

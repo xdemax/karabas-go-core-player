@@ -11,6 +11,9 @@ static volatile uint8_t *fb = FB0;
 static void (*idle_hook)(void);
 static uint32_t idle_ms;
 void gfx_idle(void (*fn)(void)) { idle_hook = fn; idle_ms = R_MS; }
+/* one explicit slice, for a caller that knows it is about to block (the
+ * vertical-blank wait of the buffer swap): ignores the 2 ms interval */
+void gfx_yield(void) { if (idle_hook) { idle_ms = R_MS; idle_hook(); } }
 static inline void yield_now(void) {
   if (!idle_hook) return;
   uint32_t now = R_MS;
