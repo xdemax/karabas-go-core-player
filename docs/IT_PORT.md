@@ -1,0 +1,77 @@
+# IT: перенос с libopenmpt 0.8.10 — чек-лист
+
+Правило: пункт закрывается только когда есть (1) ссылка на код эталона
+`файл:строка`, (2) правка в `src/sw/it/`, (3) кейс в харнессе
+`src/sw/host/it_effects/` (генератор IT + сверка с libopenmpt через C API),
+(4) коммит.
+
+Эталон: libopenmpt 0.8.10. Загрузчик `Load_it.cpp` + `ITTools.cpp`, эффекты
+`S3MConvert`/`Snd_fx.cpp`, поведение `Sndmix.cpp`. Старый движок
+(`it/it_player.c`, `it/it_parser.c`) — перенос из OCP `itplay.c`/MikMod
+(`it: align ... with OCP/MikMod`); он заменяется/выверяется по эталону, как
+было с MOD (`docs/MOD_PORT.md`).
+
+## Статус
+
+`—` не сделано, `=` совпадает, `≈` совпадает в обычных случаях, `≠` расходится.
+
+### A. Загрузка (Load_it.cpp, ITTools.cpp)
+
+| № | эталон | что | наш код | статус |
+|---|---|---|---|---|
+| A1 | Load_it.cpp:431-470, 397-430 | заголовок: `IMPM`, songname[26], highlight, ordnum/insnum/smpnum/patnum, cwtv/cmwt, flags (stereo 0x1, linear 0x8, old effects 0x10, compat Gxx 0x20, instrument mode 0x4), special, globalvol, mv, speed, tempo, sep, pwd, msglength/offset, reserved, chnpan[64], chnvol[64]; ValidateHeader + минимальный размер | свой парсер | — |
+| A2 | Load_it.cpp:470-530, 980-1010, 1300-1340 | детект трекера/версии (ModPlug `OMPT`, Schism по дате, BeRoTracker, pyIT) → `m_playBehaviour.reset()` + `MixLevels::Original` для ModPlug-сделанных | нет | — |
+| A3 | Load_it.cpp:560-568 | ордера: `ReadOrderFromFile<uint8>` со стоп-маркерами 0xFF/0xFE | есть | ≈ |
+| A4 | Load_it.cpp:570-640 | парапойнтеры инструментов/сэмплов/паттернов, «первый парапойнтер», UNMO3-детект | свои смещения | ≈ |
+| A5 | ITTools.cpp:95-100, 254-330, 412-420 | инструменты: IT 1.xx (старый) и 2.xx (extended: клавиатура 120 нот, note map, огибающие vol/pan/pitch, sustain/loop, NNA/DCT/DCA, fadeout), блок «MSNI» | свои инструменты | — |
+| A6 | ITTools.cpp:531-630 | сэмплы (73 байта): vol×4, gvl, pan `(dfp&0x7F)*4` + enable, loop XOR sustain, C5Speed (0→8363, min 256), `SanitizeLoops`, auto-vibrato (`AutoVibratoIT2XM`, vis/vid/vir) | свои сэмплы | ≈ |
+| A7 | ITTools.cpp:600-630 | формат данных: 8/16-бит, signed/unsigned (`cvtSignedSample`), delta (`cvtDelta`), стерео только `cwtv >= 0x214`, сжатие IT214/IT215 (`cvtDelta`), ADPCM-плагин, big endian, PTM8to16 | нет IT214/215 | — |
+| A8 | Load_it.cpp:1020-1200 | паттерны: упакованные (0-терминатор строки, канал `0x80|(ch+1)`, маска note/instr/vol/cmd 0x01/0x02/0x04/0x08 и переиспользование 0x10/0x20/0x40/0x80, per-channel last values) | свой разбор | — |
+| A9 | Load_it.cpp:1099-1110 | ноты паттерна: <0x80 → note, 0xFF key-off, 0xFE note cut, 0xFD fade (в MPTM пишется как 0xFD) | — | — |
+| A10 | Load_it.cpp:1136-1175 | volume column: 0..64 vol, 128..192 pan, 65..74 fine vol up, 75..84 down, 85..94 slide up, 95..104 down, 105..114 pitch down, 115..124 up, 193..202 tone porta, 203..212 vibrato depth (старый ModPlug — speed), 223..232 offset | — | — |
+| A11 | Load_it.cpp:1176-1200 | эффекты через `S3MConvert(m, command, param, true)`; IT 1.xx: `XAx` высокий offset → DUMMY; Schism `V81..VFF` → 0x80; параметр без команды обновляет память | — | — |
+| A12 | Load_it.cpp:1010-1025 | панорама каналов: `chnpan*4`, 100 = surround; громкость каналов `chnvol` (0..64) | — | — |
+| A13 | Load_it.cpp:530-545 | громкость: `globalvol << 1` (кламп MAX_GLOBAL_VOLUME), speed, tempo `max(31, tempo)`, преамп `min(mv, 128)` | — | — |
+| A14 | Load_it.cpp:1000 | `SOUND_LINEARSLIDES`/`ITOLDEFFECTS`/`ITCOMPATGXX`/`EXFILTERRANGE` из флагов заголовка | — | — |
+
+### B. Воспроизведение (Snd_fx.cpp, Sndmix.cpp, IT-ветки)
+
+| № | эталон | что | наш код | статус |
+|---|---|---|---|---|
+| B1 | MODTools.cpp:18-70 (`S3MConvert`) | таблица команд IT/S3M (A..Z, Sxx) | своя | ≈ |
+| B2 | Snd_fx.cpp:3024-3065 | key-off/note cut/note fade, `kITInstrWithNoteOff`, `kITCarryAfterNoteOff` | часть | ≈ |
+| B3 | Snd_fx.cpp:260-350 | NNA/voice stealing, `kITNNAReset`, `kITDCTBehaviour` | своя | ≈ |
+| B4 | Snd_fx.cpp:5000-5230 | огибающие инструмента (vol/pan/pitch), sustain/loop, `kITPitchPanSeparation` | своя | ≈ |
+| B5 | Snd_fx.cpp:3400-3540 | volume column IT (fine slides, offset), `kITVolColMemory` | своя | ≈ |
+| B6 | Snd_fx.cpp:3186-3200, 6511 | петли паттерна: `kITPatternLoopTargetReset`, `kITPatternLoopBreak`, `kITPatternLoopWithJumps` | своя | ≈ |
+| B7 | Sndmix.cpp:1457-1610 | период/инкремент: linear (Hz) и Amiga-режимы IT | своя | ≈ |
+| B8 | Sndmix.cpp:2480-2520 | mix levels: `Original` (ModPlug) / `Compatible`, панорама | своя | — |
+| B9 | Load_it.cpp:606 | `kITPingPongMode`, `kImprecisePingPongLoops` (Schism) | своя | ≈ |
+
+## Тест-матрица (до кода)
+
+Харнесс `src/sw/host/it_effects/`: `gen_it.py` (пишет байт-в-байт `IMPM`
+модули) + `run_effects.sh` (наш `render_it` против `ref_render`, посегментно:
+dB, центы, баланс — как у XM/MOD).
+
+1. Заголовок/версии: IT 1.00 (инструменты 1.xx), 2.00, 2.14, 2.15; sample mode
+   (флаг 0x04 снят) и instrument mode; stereo/linear флаги; gvol/mv/speed/tempo;
+   chnpan (0/32/64/100), chnvol.
+2. Сэмплы: 8/16-бит, signed/unsigned, delta, IT214/IT215, loop/sustain
+   (только один из двух), C5Speed=0/255/8363, pan enable, auto-vibrato.
+3. Инструменты: клавиатура, note map, огибающие vol/pan/pitch, sustain/loop,
+   fadeout, NNA (cut/continue/off/fade), DCT, DCA.
+4. Паттерны: маска канала, переиспользование last values (0x10..0x80),
+   note cut/off/fade, volume column (все диапазоны), упаковка строк.
+5. Эффекты: A..Z по `S3MConvert`, Sxx (S1/S3/S4/S7/S8/SA/SB/SC/SD/SE/SF),
+   Mxx/Nxx/Txx, Qxy/Rxy, Xxx/Yxx; память параметров.
+6. Панорама/громкость каналов, surround (100).
+7. Loops/прыжки: SBx, SCx, SEx, терминирующие ордера 0xFF/0xFE.
+
+## Как проверять
+
+- Наш рендер: `host/render_it song.it out.wav 15`.
+- Эталон: `host/ref_render song out.wav 15` (C API).
+- Корреляция: `corr ours.wav ref.wav <sec> <maxlag>`.
+- Клетки паттернов: `openmpt_module_get_pattern_row_channel_command` против
+  нашего разбора (как в XM).

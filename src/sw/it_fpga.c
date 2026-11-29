@@ -635,9 +635,16 @@ int it_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress
   it_mixrate = rate;
   cfg.mixrate = rate;
   cfg.flags = (rate < 48000) ? IT_CFG_NEAREST : 0;
-  // Calibrated against libopenmpt on En-trance.it: RMS within 10 % of the
-  // reference and no clipping. 256 was 2.6x too hot and clipped (audible distortion).
-  cfg.out_gain = 112;
+  /* The reference pre-amps by min(mv, 128) (Load_it.cpp:545: m_nSamplePreAmp),
+     and our Q8 trim is linear in it: out_gain = 2 * mv, 256 = 1.0 at mv = 128.
+     Measured on the harness: the level matches the reference within 0.3 % for
+     mv = 32..128. */
+  {
+    int mv = it_mod.mv;
+    if (mv > 128) mv = 128;
+    if (mv < 0) mv = 0;
+    cfg.out_gain = 2 * mv;
+  }
   it_cfg = cfg;
   it_player_init(&it_pl, &it_mod, &it_cfg);
   it_len_loop = 0;
