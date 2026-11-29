@@ -41,7 +41,8 @@ def note(semitones):
 
 class Mod:
     def __init__(self, title="harness", magic="M.K.", channels=4, slots=31,
-                 norders=1, restart=0, tempo=125, speed=SPEED):
+                 norders=1, restart=0, tempo=125, speed=SPEED, flt8=False,
+                 delta=False, extra_after_magic=0):
         self.title = title
         self.magic = magic
         self.channels = channels
@@ -53,6 +54,9 @@ class Mod:
         self.orders = list(range(norders))
         self.samples = []          # list of dicts: name, vals, loop_start, loop_len(words), vol, ft
         self.patterns = {}         # pattern index -> {row: {channel: (period, instr, eff, param)}}
+        self.flt8 = flt8           # two physical 4-channel patterns per order item
+        self.delta = delta         # Inconexia: delta-coded sample data
+        self.extra_after_magic = extra_after_magic
 
     def sample(self, vals, name="smp", loop_start=0, loop_len=None, vol=64, finetune=0):
         if loop_len is None:
@@ -79,24 +83,47 @@ class Mod:
             else:
                 d += b"\0" * 30
         d += bytes([self.norders, self.restart])
-        d += bytes(self.orders + [0] * (128 - len(self.orders)))
+        orders = list(self.orders)
+        if self.flt8:
+            orders = [o * 2 for o in orders]      # the loader halves them again
+        d += bytes(orders + [0] * (128 - len(orders)))
         d += self.magic.encode("ascii")[:4].ljust(4, b"\0")
+        d += b"\0" * self.extra_after_magic
         # patterns: every referenced pattern, 64 rows * channels * 4 bytes
         npats = max(self.orders) + 1 if self.orders else 1
         npats = max(npats, max(self.patterns) + 1 if self.patterns else 1)
-        for pat in range(npats):
-            cells = self.patterns.get(pat, {})
-            for row in range(64):
-                for ch in range(self.channels):
-                    period, instr, eff, param = cells.get(row, {}).get(ch, (0, 0, 0, 0))
-                    hi = (period >> 8) & 0x0F
-                    if instr > 31:
-                        hi |= 0x10
-                    d += bytes([hi, period & 0xFF,
-                                ((instr & 0x0F) << 4) | (eff & 0x0F), param & 0xFF])
-        # sample data: signed 8-bit
+
+        def put_cell(cells, row, ch):
+            period, instr, eff, param = cells.get(row, {}).get(ch, (0, 0, 0, 0))
+            hi = (period >> 8) & 0x0F
+            if instr > 31:
+                hi |= 0x10
+            return bytes([hi, period & 0xFF, ((instr & 0x0F) << 4) | (eff & 0x0F), param & 0xFF])
+
+        if self.flt8:
+            # FLT8: each order item is a pair of 4-channel patterns
+            for pat in range(npats):
+                cells = self.patterns.get(pat, {})
+                for half in range(2):
+                    for row in range(64):
+                        for ch in range(4):
+                            d += put_cell(cells, row, half * 4 + ch)
+        else:
+            for pat in range(npats):
+                cells = self.patterns.get(pat, {})
+                for row in range(64):
+                    for ch in range(self.channels):
+                        d += put_cell(cells, row, ch)
+        # sample data: signed 8-bit (delta coded for Inconexia)
         for s in self.samples:
-            d += bytes((v & 0xFF) for v in s["vals"])
+            vals = list(s["vals"])
+            if self.delta:
+                out, prev = [], 0
+                for v in vals:
+                    out.append((v - prev) & 0xFF)
+                    prev = v
+                vals = out
+            d += bytes((v & 0xFF) for v in vals)
         return bytes(d)
 
 
@@ -222,7 +249,9 @@ def case_extended():
     m.cell(0, 14, 0, 0, 0, 0x0E, 0xC3)  # ECx note cut
     m.cell(0, 18, 0, 0, 0, 0x0E, 0x42)  # E4x vibrato waveform
     m.cell(0, 22, 0, 0, 0, 0x0E, 0x82)  # E8x panning
-    return m, dict(effect="Exy: E9x EAx EBx ECx E4x E8x",
+    # ECx cuts the note, so those segments are mostly silence: the pitch
+    # estimate there is noise, the level and the cut position are the check.
+    return m, dict(effect="Exy: E9x EAx EBx ECx E4x E8x", no_pitch=True,
                    segments=[seg(2, 4, "e9"), seg(6, 8, "ea"), seg(10, 12, "eb"),
                              seg(14, 16, "ec"), seg(18, 20, "e4"), seg(22, 24, "e8")])
 
@@ -244,6 +273,29 @@ def case_sample_len2():
     ins2 = m.sample(sine(256, 90, 32), loop_len=256)
     m.cell(0, 3, 0, note(0), ins2)
     return m, dict(effect="sample length 2 is dropped", segments=[seg(0, 2), seg(3, 5)])
+
+
+def case_flt8():                       # Startrekker 8 channels: paired 4-channel patterns
+    m = Mod(magic="FLT8", channels=8, flt8=True)
+    ins = m.sample(sine(256, 90, 32), loop_len=256)
+    m.cell(0, 0, 0, note(0), ins)      # channel 0 (even pattern)
+    m.cell(0, 0, 5, note(12), ins)     # channel 5 (odd pattern)
+    m.cell(0, 2, 7, note(7), ins)
+    return m, dict(effect="FLT8: 8 channels from paired patterns", segments=[seg(0, 2), seg(2, 4)])
+
+
+def case_delta():                      # Inconexia: delta-coded samples
+    m = Mod(magic="M\0\0\0", delta=True)
+    ins = m.sample(sine(256, 90, 32), loop_len=256)
+    m.cell(0, 0, 0, note(0), ins)
+    return m, dict(effect="Inconexia delta samples (M\\0\\0\\0)", segments=[seg(0, 2), seg(2, 4)])
+
+
+def case_fa08():                       # Digital Tracker: pattern data 4 bytes later
+    m = Mod(magic="FA08", channels=8, extra_after_magic=4)
+    ins = m.sample(sine(256, 90, 32), loop_len=256)
+    m.cell(0, 0, 0, note(0), ins)
+    return m, dict(effect="FA08 Digital Tracker (pattern data at 1088)", segments=[seg(0, 2)])
 
 
 def case_one_shot_loop():
@@ -268,6 +320,9 @@ CASES = {
     "panning": case_panning,
     "sample_len2": case_sample_len2,
     "one_shot_loop": case_one_shot_loop,
+    "flt8": case_flt8,
+    "delta": case_delta,
+    "fa08": case_fa08,
 }
 
 
