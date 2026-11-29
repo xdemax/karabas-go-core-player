@@ -2212,8 +2212,9 @@ static int16_t fmout[XM_MIXBUF * 2];
 
 /* Live diagnostics for the footer, same shape as the IT engine:
  * "<audible>/<channels>v <cpu>% [H h<words> d<dropped> | r<fallback>]" */
-static char xm_dbg[48];
+static char xm_dbg[64];
 static uint32_t xm_dbg_us, xm_dbg_cycles, xm_dbg_pcycles, xm_dbg_ocycles, xm_dbg_tcycles;
+static uint32_t xm_svc_us, xm_svc_gap_us;   /* the longest gap between two service calls */
 static int16_t fmout_resampled[512 * 2];
 static fm_voice_t fv[XM_CH];
 
@@ -2571,6 +2572,16 @@ static void mix(int n) {
 }
 
 void fpga_xm_service(void) {
+  /* how long the CPU stayed away from the sequencer: the panel paint is the
+     usual block, and a gap longer than a tick makes the notes late ('l') */
+  {
+    uint32_t now = R_US;
+    if (xm_svc_us) {
+      uint32_t d = now - xm_svc_us;
+      if (d > xm_svc_gap_us) xm_svc_gap_us = d;
+    }
+    xm_svc_us = now;
+  }
   if (!X.active || X.paused) return;
 #ifdef IT_PROFILE
   uint32_t c0 = R_CYCLES;
@@ -2655,6 +2666,8 @@ void fpga_xm_service(void) {
         *q++ = ' '; *q++ = 'd'; q = dbg_u(q, (st >> 8) & 0xFFFFu);
         if (st & 0x78u) { *q++ = ' '; *q++ = 't'; q = dbg_u(q, (st >> 3) & 0xFu); }
         if (xm_hw_late) { *q++ = ' '; *q++ = 'l'; q = dbg_u(q, xm_hw_late); }
+        *q++ = ' '; *q++ = 'g'; q = dbg_u(q, xm_svc_gap_us / 1000u);
+        xm_svc_gap_us = 0;
       } else if (xm_hw_reason) {
         *q++ = ' '; *q++ = 'r'; q = dbg_u(q, xm_hw_reason);
       }
