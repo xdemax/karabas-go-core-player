@@ -747,6 +747,32 @@ int it_load(const uint8_t *f, size_t size, it_arena_t *meta, it_arena_t *pcm,
         const uint8_t *res = f + 0x3C;
         uint32_t r32 = U32(res);
         int mpt = 0;
+        /* BeRoTracker check (Load_it.cpp:2209-2260): scan the plugin chunk area
+           (from the end of the parapointer table to the first parapointer) for a
+           "MODU" chunk.  Such files are not ModPlug-made, so they keep the IT
+           convention and MixLevels::Compatible even with a 0x0217/0x0200 header.
+           Measured on CoS.it: without this the pre-amp is 7.4 dB too hot. */
+        int berotracker = 0;
+        {
+            uint32_t np = (uint32_t)m->insnum + m->smpnum + m->patnum, k;
+            uint32_t minptr = 0xFFFFFFFFu;
+            for (k = 0; k < np; k++) {
+                uint32_t v = U32(f + tab + 4u * k);
+                if (v > 0 && v < minptr) minptr = v;
+            }
+            if (minptr > tabend && minptr <= size) {
+                size_t pp = tabend;
+                while (pp + 9 <= minptr) {
+                    const uint8_t *code = f + pp;
+                    uint32_t csz = U32(code + 4);
+                    if (!memcmp(code, "IMPI", 4) || !memcmp(code, "IMPS", 4) ||
+                        !memcmp(code, "XTPM", 4) || !memcmp(code, "STPM", 4) ||
+                        csz > minptr - pp - 8) break;
+                    if (!memcmp(code, "MODU", 4)) { berotracker = 1; break; }
+                    pp += 8 + csz;
+                }
+            }
+        }
         if ((m->cwt & 0xF000u) == 0x5000u) {
             mpt = memcmp(res, "OMPT", 4) == 0;
         } else if (m->cmwt == 0x888 || m->cwt == 0x888) {
@@ -759,6 +785,7 @@ int it_load(const uint8_t *f, size_t size, it_arena_t *meta, it_arena_t *pcm,
         } else if (m->cwt == 0x0217 && m->cmwt == 0x0200 && r32 == 0) {
             mpt = 1;
         }
+        if (berotracker) mpt = 0;
         m->modplug = (uint8_t)mpt;
         /* Two conventions for the same container.  Fields are copied, not
            pointed to, so that per-file exceptions (MPTS chunks, dated Schism
