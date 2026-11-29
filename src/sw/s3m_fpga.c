@@ -113,6 +113,7 @@ typedef struct {
   s3m_voice_t vox[32];
   int order, row, tick, speed, bpm, tleft, spt;
   int pat_break, break_row, pos_jump;
+  unsigned char ord_used[32];      /* orders already played (loop detection) */
   int pat_delay;           /* SEx: rows still to repeat */
   int stop;                /* the end marker was reached: stop at the next row */
   int loop_row;            /* SBx: row to jump back to, -1 none (ST3 keeps
@@ -1097,6 +1098,8 @@ static int s3m_seq_tick(void) {
 
   // Process next row
   if (m->tick == 0 && m->row < 64) {
+    if (m->row == 0 && m->order >= 0 && m->order < 256)
+      m->ord_used[m->order >> 3] |= (unsigned char)(1u << (m->order & 7));
     if (m->delay_hold) {
       /* SEx: the row is played again, the cells are not read a second time */
       m->delay_hold = 0;
@@ -1188,6 +1191,12 @@ static int s3m_seq_tick(void) {
       m->pat_delay--;
       m->delay_hold = 1;
     } else if (m->pos_jump >= 0) {     /* Bxx: jump after this row */
+      /* Jumping to an order that has already been played means the song is
+         looping; libopenmpt's duration ends at the first repeated position,
+         so stop here instead of playing the file forever (Gba1.s3m). */
+      if (m->pos_jump >= 0 && m->pos_jump < 256 &&
+          (m->ord_used[m->pos_jump >> 3] & (1u << (m->pos_jump & 7))))
+        m->stop = 1;
       m->order = m->pos_jump;
       m->row = 0;
       m->pos_jump = -1;
