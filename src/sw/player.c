@@ -129,6 +129,7 @@ static void view_fill(int audio) {
     V.frame++;
     V.fb = (int) (R_FB & 1);
     V.idle = playing ? fmt_service : NULL;
+    gfx_idle(V.idle);
     return;
   }
 
@@ -155,6 +156,7 @@ static void view_fill(int audio) {
   V.frame++;
   V.fb = (int) (R_FB & 1);
   V.idle = playing ? fmt_service : NULL;
+  gfx_idle(V.idle);
 }
 
 static void draw_view(void) {
