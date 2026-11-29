@@ -2,7 +2,7 @@
 
 ## The board and the pins (Mini G, rev.G / G2)
 
-The core is built for the **Go**, **Mini** and **Mini G** (`core.json` has all three boards); the Mini bitstream was added in 1.1b but has not been tested on hardware yet. The Mini G top is
+The core is built for the **Go**, **Mini** and **Mini G** (`core.json` has all three boards); the Mini bitstream is included but has not been tested on hardware yet. The Mini G top is
 the menu core's Mini G top with the SPI bus of the VDAC32 shield taken from the MCU pass-through.
 The Go top uses the VGA DAC, the same SPI master for SD2, the 32 MB SDRAM and the PCM5102; it does
 not use the FT812 or the ESP32-S3 shield.
@@ -108,7 +108,7 @@ new one is streamed (the PSRAM is limited).
 
 ## Limits
 
-- Go, Mini and Mini G are built in 1.1b; the Mini bitstream is not hardware-tested yet. The Go has no LED matrix
+- Go, Mini and Mini G are built; the Mini bitstream is not hardware-tested yet. The Go has no LED matrix
   and no ESP32-S3 shield. STM, S3M and IT are played by native FPGA engines; SID runs a 6502 in
   the firmware and an 8580 in the FPGA. All sample data lives in the SDRAM.
 - SD2 is read by the core; SD1 only through the stock `FL` file loader (the firmware's browser),
