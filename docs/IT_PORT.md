@@ -117,3 +117,18 @@ chip_summer 1.254, Keijsig 0.988, 4.09K 1.008, lateq 0.976, Leo 0.997, GRD_Creek
 (`kITFirstTickHandling`, `kITVolColMemory`, `kITDoNotOverrideChannelPan`,
 `kITPatternLoopWithJumps/Break`, `kITInstrWithNoteOff`), `BeRoTracker`-детект
 (нужен разбор plugin-чанка), рампа глобальной громкости (0.27-0.31 дБ в `fx_gvol`/`fx_chnvol`).
+
+## Состояние (сборка)
+
+`make all` остановлен после Go: `par` для Go дошёл до конца, но **тайминг не
+сходится** — `Timing Score: 9540 (Setup: 9540, Hold: 0)`.
+
+Причина — анализаторный tap: `out_tap[0:255]` в `src/rtl/soc/menu_soc.v`
+(запись на 736, асинхронное чтение на 1103) синтезировался в distributed RAM:
+LUT 11 343 / 15 032 = 75 %, FF 27 %, BRAM 49/52 = 94 %. Широкая асинхронная
+выборка 256x32 при таком заполнении LUT не укладывается в 75 МГц.
+
+План: переделать tap на настоящую BRAM (RAMB8: 104 шт., занято 3) с
+*регистровым* чтением (1 такт задержки на 0x114), глубина 256 кадров = 8 Кбит;
+`audio_tap_drain()` читает адресный регистр, ждёт такт, затем данные. После
+этого собирать только Go, проверять `Timing Score: 0`, затем mini/minig.
