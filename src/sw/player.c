@@ -583,8 +583,8 @@ void player_run(void) {
       list_t = R_US;
       update_list_view();
     }
-    if (playing && !fmt_active()) {
-      int ended = fmt_finished();
+    if (playing && (!fmt_active() || fmt_completed())) {
+      int ended = fmt_finished() || fmt_completed();
       int stop_after_playlist = play_ctx == PLAY_CTX_PLAYLIST && !br.playlist;
       playing = 0;
       int nx = (ended && !stop_after_playlist) ? next_track() : 0;

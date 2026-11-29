@@ -26,6 +26,7 @@ int fpga_xm_start(const play_src_t *src, uint32_t size, play_progress_t progress
 void fpga_xm_service(void);
 int fpga_xm_active(void);
 int fpga_xm_finished(void);
+int fpga_xm_completed(void);
 void fpga_xm_stop(void);
 const char *fpga_xm_error(void);
 const char *fpga_xm_title(void);
@@ -65,6 +66,7 @@ int pt3_finished(void);
 void fpga_service(void);
 int fpga_active(void);
 int fpga_finished(void);
+int fpga_completed(void);
 void fpga_stop(void);
 const char *fpga_error(void);
 const char *fpga_title(void);

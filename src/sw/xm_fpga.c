@@ -119,7 +119,7 @@ typedef struct {
   int pat_loop_row;               // E6x loop target for this row (-1 = none)
   int next_pat_start;             // kFT2LoopE60Restart: row the next pattern starts on
   int gvol;
-  int active, ended;
+  int active, ended, completed;   // completed: one pass of the order list played
   char err[48];
   int vol, paused;
   int32_t last_l, last_r, peak_l, peak_r;
@@ -1242,9 +1242,13 @@ static void parse_row(void) {
 
 /* Skip orders that point past the pattern list; at the end of the order list
    FT2 wraps to the restart position (0 = stop).  Returns -1 at song end. */
+static int order_exhausted;      // next_valid_order fell back to the restart order
+
 static int next_valid_order(int o) {
+  order_exhausted = 0;
   while (o < X.song && !valid_pattern(X.orders[o])) o++;
   if (o >= X.song || o < 0) {
+    order_exhausted = 1;
     o = X.restart;
     while (o < X.song && !valid_pattern(X.orders[o])) o++;
     if (o >= X.song) return -1;
@@ -1263,6 +1267,7 @@ static void next_row(void) {
   if ((X.brk || X.jump >= 0) && (X.ft2 || X.pat_loop_row < 0)) {
     /* kFT2PatternLoopWithJumps: Dxx/Bxx fire even while a loop runs */
     int o = next_valid_order(X.jump >= 0 ? X.jump : X.order + 1);
+    if (order_exhausted) X.completed = 1;   /* the song ran past its order list */
     int r = X.brk ? X.brow : 0;
     X.jump = -1; X.brk = 0; X.brow = 0; X.pdelay = 0;
     if (o < 0) { X.active = 0; X.ended = 1; return; }
@@ -1276,6 +1281,7 @@ static void next_row(void) {
     /* FT2 starts the next pattern on the row of the last E60
        (kFT2LoopE60Restart, Sndmix.cpp:818) */
     int o = next_valid_order(neworder);
+    if (order_exhausted) X.completed = 1;   /* one pass of the order list is done */
     if (o < 0) { X.active = 0; X.ended = 1; return; }
     X.order = o;
     X.row = X.ft2 ? X.next_pat_start : 0;   /* kFT2LoopE60Restart */
@@ -3078,6 +3084,7 @@ static int parse_xm(uint32_t size) {
   tick_arm();
   X.active = 1;
   X.ended = 0;
+  X.completed = 0;
   xm_dbg[0] = 0;
   xm_dbg_us = xm_dbg_cycles = xm_dbg_pcycles = xm_dbg_ocycles = xm_dbg_tcycles = 0;
   X.err[0] = 0;
@@ -3202,6 +3209,9 @@ void fpga_xm_stop(void) {
 }
 int fpga_xm_active(void) { return X.active; }
 int fpga_xm_finished(void) { return X.ended; }
+/* The order list has been played once (the reference with repeat 0 stops here);
+   the player uses it to go to the next file while the module may keep looping. */
+int fpga_xm_completed(void) { return X.active && X.completed && !X.ended; }
 const char *fpga_xm_error(void) { return X.err; }
 const char *fpga_xm_title(void) { return X.title; }
 

@@ -12,6 +12,10 @@ int fpga_active(void) {
   return fpga_mod_active() || fpga_xm_active() || pt3_active() || mikmod_active() || it_fpga_active() || s3m_fpga_active() || stm_fpga_active() || sid_fpga_active() || mp3_active();
 }
 
+/* The song played its order list once: the player moves on (the engine may keep
+   looping for the reference comparison, repeat != 0). */
+int fpga_completed(void) { return fpga_xm_completed(); }
+
 int fpga_finished(void) {
   return fpga_xm_finished() || fpga_mod_finished() || pt3_finished() || mikmod_finished() || it_fpga_finished() || s3m_fpga_finished() || stm_fpga_finished() || sid_fpga_finished() || mp3_finished();
 }

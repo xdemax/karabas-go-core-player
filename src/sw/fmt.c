@@ -120,6 +120,7 @@ void fmt_service(void) {
 }
 
 int fmt_finished(void) { return fpga_finished(); }
+int fmt_completed(void) { return fpga_completed(); }
 
 int fmt_active(void) {
   for (unsigned i = 0; i < NENG; i++)

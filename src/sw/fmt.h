@@ -79,6 +79,7 @@ void fmt_init(void);
 void fmt_service(void);
 int fmt_active(void);
 int fmt_finished(void);
+int fmt_completed(void);   // the current song played through once
 void fmt_stop(void);
 const char *fmt_error(void);
 const char *fmt_engine_name(void);
