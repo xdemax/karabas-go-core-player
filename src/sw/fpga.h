@@ -10,6 +10,7 @@ int fpga_mod_start(const play_src_t *src, uint32_t size, play_progress_t progres
 void fpga_mod_service(void);
 int fpga_mod_active(void);
 int fpga_mod_finished(void);
+const char *s3m_fpga_debug(void);
 void fpga_mod_stop(void);
 const char *fpga_mod_error(void);
 const char *fpga_mod_title(void);
@@ -25,6 +26,7 @@ int fpga_xm_start(const play_src_t *src, uint32_t size, play_progress_t progress
 void fpga_xm_service(void);
 int fpga_xm_active(void);
 int fpga_xm_finished(void);
+int fpga_xm_completed(void);
 void fpga_xm_stop(void);
 const char *fpga_xm_error(void);
 const char *fpga_xm_title(void);
@@ -64,6 +66,7 @@ int pt3_finished(void);
 void fpga_service(void);
 int fpga_active(void);
 int fpga_finished(void);
+int fpga_completed(void);
 void fpga_stop(void);
 const char *fpga_error(void);
 const char *fpga_title(void);
@@ -73,5 +76,6 @@ void fpga_audio(fmt_audio_t *o);
 int fpga_get_volume(void);
 int fpga_set_volume(int v);
 int fpga_pause(int on);
+int fpga_seek(int32_t delta_s);
 
 extern const play_engine_t fpga_engine;

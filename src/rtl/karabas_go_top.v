@@ -284,7 +284,7 @@ wire [55:0] kbd;
 wire kbd_wr, ms_wr;
 wire [7:0] ms_x, ms_y, ms_z, ms_b;
 wire [15:0] joy_l, joy_r;
-wire [15:0] sw;                    // S0 = the OSD volume (byte 0)
+wire [23:0] sw;                    // S0 = the OSD volume (byte 0)
 wire [1:0] ld_kind;
 wire ld_start;
 wire [31:0] ld_size;
@@ -326,7 +326,7 @@ menu_midi_mux midi_mux (
 );
 
 kg_mcu2 #(
-    .CAPS(16'h0210), .SW_N(2), .SW_INIT(16'h000F), .CS_FILTER(3), // CAPS bit 9 MIDI IN, bit 4 the core drives LD_READY (the menu program is loaded into the SRAM); S0 = volume (option 15 = 64)
+    .CAPS(16'h0210), .SW_N(3), .SW_INIT(24'h00000F), .CS_FILTER(3), // CAPS bit 9 MIDI IN, bit 4 the core drives LD_READY (the menu program is loaded into the SRAM); S0 = volume (option 15 = 64)
     .ENABLE_OSD(1), .ENABLE_PORTS(4'b0110), .PORT_IN_AW(6),
     .ENABLE_FT(1), .ENABLE_SD2(0),
     .ENABLE_RPC(1), .RPC_SERVICES(16'h000F)    // SYS, CFG, CORES, HID (karabas-go-firmware docs/link_v2.md 5.9)
@@ -401,7 +401,7 @@ generate for (gs = 0; gs < 16; gs = gs + 1) begin : g_sdr
     assign SDR_DQ[gs] = sdr_dq_oe_n[gs] ? 1'bz : sdr_dq_o[gs];
 end endgenerate
 
-menu_soc soc (
+menu_soc #(.HW_MIXER(1)) soc (
     .clk(clk_cpu), .reset(reset_cpu),
     .ld_kind(ld_kind), .ld_start(ld_start), .ld_size(ld_size), .ld_ext(ld_ext[31:0]), .ld_active(ld_active), .ld_end(ld_end),
     .ld_addr(ld_addr), .ld_data(ld_data), .ld_wr(ld_wr), .ld_ready(ld_ready),

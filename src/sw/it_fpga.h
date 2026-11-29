@@ -16,4 +16,5 @@ void it_fpga_audio(fmt_audio_t *o);
 int it_fpga_get_volume(void);
 int it_fpga_set_volume(int v);
 int it_fpga_pause(int on);
+int it_fpga_seek(int32_t delta_s);
 const char *it_fpga_debug(void);

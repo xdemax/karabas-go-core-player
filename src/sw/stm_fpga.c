@@ -1,9 +1,10 @@
 // Scream Tracker 1/2 modules (.stm): native parser and replayer.
 // Reference: https://gist.github.com/cs127/c0f5dffc9f4db2221a66fd9ffc1e3edb
-// and the openmpt123 render of the same file (the acceptance reference).
+// and the libopenmpt render of the same file (the acceptance reference).
 #include <string.h>
 #include "stm_fpga.h"
 #include "mixer.h"
+#include "player_info.h"
 #include "audio.h"
 #include "analysis.h"
 #include "mmio.h"
@@ -25,6 +26,7 @@ typedef struct {
   int smp, vol, active, keyoff, eff, par;
   int porta_speed, vol_slide, vib_pos, vib_speed, vib_depth;
   int vol_cur, end_ramp;
+  int trem_on, trem_len, trem_pos, trem_mute;   /* Ixx: ST2 tremor */
 } stm_voice_t;
 
 typedef struct {
@@ -32,6 +34,7 @@ typedef struct {
   uint32_t size;
   char title[21];
   int npat, ordnum, order, row, tick, speed, fac;
+  int ordersn;              // 64 for STM v2.00, 128 for the later versions
   uint32_t spt;
   uint8_t orders[128];
   stm_sample_t smp[STM_SAMPLES];
@@ -49,6 +52,8 @@ static int stm_active, stm_ended, stm_paused;
 static int stm_volume = 64;
 static char stm_err[48];
 static int16_t stm_out[STM_OUT_CHUNK * 2];
+
+static int stm_resolve_order(void);
 
 static void stm_error(const char *s) {
   int i = 0;
@@ -117,7 +122,10 @@ static void stm_set_tempo(stm_module_t *m, uint8_t t) {
   static const uint8_t fc[16] = {140, 50, 25, 15, 10, 7, 6, 4, 3, 3, 2, 2, 2, 2, 1, 1};
   int denom = 50 - (fc[m->speed & 15] * m->fac) / 16;
   if (denom < 1) denom = 1;
-  m->spt = (uint32_t) (48000 / denom);
+  /* ST2 runs at 23863 Hz: one tick is 23863/denom frames there, which is
+   * (23863/denom)*48000/23863 samples here (959, not 960, at speed 6/125 BPM).
+   * The plain 48000/50 is 0.1% slow and drifts against the reference render. */
+  m->spt = (uint32_t) (((uint32_t) (23863 / denom) * 48000u) / 23863u);
   if (!m->spt) m->spt = 1;
 }
 
@@ -132,11 +140,14 @@ static void stm_note_on(stm_module_t *m, int ch, int note, int ins, int vol) {
     uint32_t c2spd = (v->smp > 0 && v->smp < STM_SAMPLES) ? m->smp[v->smp].c2spd : 8363;
     /* C-2 is 24; the period helper is in C-4=48 units */
     v->note = (uint32_t) note;
+    info_note(ch, note + 12, ins, v->vol);
     v->c2spd = c2spd;
     v->pos = 0;
     v->per = v->per_target = v->per_base = stm_period_at(note + 24, c2spd);
     stm_apply_period(v);
     v->vib_pos = 0;
+    v->trem_pos = 0;
+    v->trem_mute = 0;
     v->end_ramp = 0;
     v->vol_cur = 0;
     v->active = 1;
@@ -150,6 +161,14 @@ static void stm_tick_effects(stm_module_t *m) {
     stm_voice_t *v = &m->vox[ch];
     if (!v->active) continue;
     int eff = v->eff, par = v->par;
+
+    /* gmdplay.c:398: a new row starts from the unmodulated pitch. Without this
+     * the last vibrato/arpeggio offset stayed on the note ("period not restored"). */
+    if (tick == 0) {
+      v->per = v->per_base;
+      stm_apply_period(v);
+    }
+    if (eff != 9) v->trem_mute = 0;      /* Ixx only mutes while it is the row effect */
     if (!eff) continue;
 
     if (eff == 4 || eff == 11 || eff == 15) {            /* D, K(part), O(part) */
@@ -186,6 +205,14 @@ static void stm_tick_effects(stm_module_t *m) {
         stm_apply_period(v);
         v->vib_pos += v->vib_speed ? v->vib_speed : 1;
       }
+    } else if (eff == 9) {                                /* I: ST2 tremor */
+      /* gmdlstm.c:466 + gmdplay.c:1033: on=(hi)+1, off=(lo)+1, mute while
+       * trempos >= on; the position advances on the ticks after tick 0. */
+      v->trem_mute = (v->trem_pos >= v->trem_on) ? 1 : 0;
+      if (tick) {
+        v->trem_pos++;
+        if (v->trem_pos >= v->trem_len) v->trem_pos = 0;
+      }
     } else if (eff == 10) {                               /* J: arpeggio */
       int x = par >> 4, y = par & 15;
       int t = tick % 3;
@@ -211,7 +238,7 @@ static int stm_pattern_scan(const uint8_t *p, uint32_t len, uint32_t *used) {
 
 int stm_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress) {
   stm_fpga_stop();
-  if (!src || size < 0x490) { stm_error("STM too small"); return -1; }
+  if (!src || size < 0x410) { stm_error("STM too small"); return -1; }
   const uint8_t *buf;
   if (src->f) {
     buf = (const uint8_t *) SDRAM_BASE;
@@ -264,17 +291,29 @@ int stm_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
   }
 
   uint32_t orders_at = 0x410;
+  /* STM v2.00..v2.20 keep 64 order bytes, v2.21 uses 128 (gmdlstm.c:146:
+   * `if (hdr.min < 21) ordersn = 64`, spec: order list at 0x0410). */
+  S.ordersn = (r8(buf, 0x1F, size) < 21) ? 64 : 128;
+  if (size < orders_at + (uint32_t) S.ordersn) { stm_error("STM: truncated orders"); return -1; }
   memset(S.orders, 99, sizeof S.orders);
-  S.ordnum = 0;
-  for (int i = 0; i < 128; i++) {
-    uint8_t o = r8(buf, orders_at + i, size);
-    S.orders[i] = o;
-    if (o < 98) S.ordnum = i + 1;
-    if (o >= 98) { for (int j = i; j < 128; j++) S.orders[j] = o; break; }
+  for (int i = 0; i < S.ordersn; i++) S.orders[i] = r8(buf, orders_at + i, size);
+  /* The list ends at a 98/99/255 marker that is followed only by 0/98/99 padding
+   * (ST2 writes the rest of the 128 bytes as zeros). A marker in the middle of
+   * real orders stays in the list and is handled while playing. */
+  S.ordnum = S.ordersn;
+  for (int i = 0; i < S.ordersn; i++) {
+    uint8_t o = S.orders[i];
+    if (o == 255) { S.ordnum = i; break; }
+    if (o >= 98) {
+      int pad = 1;
+      for (int j = i + 1; j < S.ordersn; j++)
+        if (S.orders[j] != 0 && S.orders[j] != 98 && S.orders[j] != 99 && S.orders[j] != 255) { pad = 0; break; }
+      if (pad) { S.ordnum = i; break; }
+    }
   }
   if (!S.ordnum) { stm_error("STM: no orders"); return -1; }
 
-  uint32_t pos = orders_at + 128;
+  uint32_t pos = orders_at + (uint32_t) S.ordersn;
   for (int p = 0; p < S.npat; p++) {
     uint32_t used = 0;
     if (stm_pattern_scan(buf + pos, size - pos, &used) != 0) { stm_error("STM: pattern truncated"); return -1; }
@@ -285,7 +324,8 @@ int stm_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
   stm_set_tempo(&S, r8(buf, 0x20, size));
   S.order = 0;
   S.row = 0;
-  S.tick = S.speed > 0 ? S.speed - 1 : 0;
+  /* the first output frame triggers tick 0 (row 0) instead of losing one tick */
+  S.tick = S.speed > 0 ? S.speed : 1;
   S.override_order = -1;
   S.brk = 0;
   S.ended = 0;
@@ -294,6 +334,8 @@ int stm_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progres
   stm_paused = 0;
   S.sample_acc = 0;
   for (int i = 0; i < STM_CHANNELS; i++) S.vox[i].smp = 0;
+  if (!stm_resolve_order()) { stm_error("STM: no playable orders"); return -1; }
+  S.sample_acc = S.spt;                       /* fire tick 0 on the first frame */
   stm_error("");
   stm_active = 1;
   stm_ended = 0;
@@ -310,6 +352,25 @@ static uint32_t stm_row_offset(const uint8_t *p, uint32_t max, int row) {
       pos += 3;
     }
   return pos;
+}
+
+/* Walk the order list: 99 is an empty entry to skip, 98 jumps back to the start
+ * order, 255 (or running past the list) ends the song (gmdlstm.c:271-283). */
+static int stm_resolve_order(void) {
+  int guard = 0;
+  while (S.order >= 0 && S.order < S.ordnum && guard++ < 300) {
+    uint8_t o = S.orders[S.order];
+    if (o == 255) return 0;
+    if (o == 99) { S.order++; continue; }
+    if (o == 98) {
+      if (S.order == 0) { S.order++; continue; }   /* already at the start: skip */
+      S.order = 0;
+      S.row = 0;
+      continue;
+    }
+    return 1;
+  }
+  return 0;
 }
 
 void stm_fpga_service(void) {
@@ -363,16 +424,29 @@ void stm_fpga_service(void) {
                 stm_note_on(&S, ch, n12, ins, vol <= 64 ? (int) vol : -1);
               }
             } else if (ins > 0 && ins < STM_SAMPLES) {
-              v->smp = ins;
+              /* ST2.3 restarts the sample when an instrument is given without a
+               * note (gmdlstm.c:408-411 + gmdplay PlayNote). */
+              if (v->smp != ins) {
+                v->smp = ins;
+                if (v->active) {           /* only a sounding note restarts */
+                  v->pos = 0;
+                  v->end_ramp = 0;
+                  v->vol_cur = 0;
+                }
+              }
               v->vol = S.smp[ins].vol;
             }
             if (vol <= 64) v->vol = vol;
             if (eff) {
               v->eff = eff;
               v->par = par;
-              if (eff == 1) stm_set_tempo(&S, par);
+              if (eff == 1) { if (par) stm_set_tempo(&S, par); }  /* A00 keeps speed/BPM */
               else if (eff == 2) S.override_order = par;   /* "next order" only */
               else if (eff == 3) S.brk = 1;                /* break after this row */
+              else if (eff == 9) {                         /* I: ST2 tremor */
+                v->trem_on = (par >> 4) + 1;
+                v->trem_len = (par & 15) + 1 + v->trem_on;
+              }
             }
           }
         }
@@ -385,9 +459,9 @@ void stm_fpga_service(void) {
           S.order = (S.override_order >= 0) ? (uint8_t) S.override_order : (uint8_t) (S.order + 1);
           S.override_order = -1;
           S.row = 0;
-        }
-        if (S.order >= 128 || S.orders[S.order] >= 98) {
-          S.ended = 1; stm_active = 0; stm_ended = 1;
+          if (!stm_resolve_order()) {
+            S.ended = 1; stm_active = 0; stm_ended = 1;
+          }
         }
       } else {
         stm_tick_effects(&S);
@@ -423,6 +497,7 @@ void stm_fpga_service(void) {
       vc += (tgt - vc) >> 4;
       v->vol_cur = vc;
       int vol = ((vc >> 8) * S.gvol) >> 6;
+      if (v->trem_mute) vol = 0;
       if (v->end_ramp) { vol = vol * v->end_ramp / 64; v->end_ramp--; }
       val = (val * vol) >> 8;
 
@@ -476,6 +551,8 @@ void stm_fpga_info(fmt_info_t *o) {
   o->speed = S.speed; o->bpm = 125; o->size = S.size;
 }
 void stm_fpga_audio(fmt_audio_t *o) {
+  info_channel_reset();
+  for (int i = 0; i < FMT_CHANNELS; i++) info_channel(i, S.vu[i]);
   o->level_l = S.last_l; o->level_r = S.last_r;
   o->peak_l = S.peak_l; o->peak_r = S.peak_r;
   S.peak_l = S.peak_r = 0;

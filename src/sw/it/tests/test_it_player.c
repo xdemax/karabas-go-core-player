@@ -31,6 +31,7 @@ static void cfg_default(itb_cfg_t *c)
     memset(c, 0, sizeof *c);
     c->flags = IT_F_STEREO | IT_F_LINEAR;
     c->speed = 6; c->tempo = 125;
+    c->ins_dfp = 0x80;               /* instrument default pan disabled */
     c->orders[0] = 0; c->norders = 1;
 }
 
@@ -247,6 +248,139 @@ static void test_note_timing_fx(void)
         run_ticks(1); CHECK(g_pl.fm[vi].pos == 0);                 /* retriggered at tick 3 */ }
 }
 
+/* ---- audit fixes against OCP playit.c / MikMod mplayer.c ----------------- */
+static void test_fine_vol_slides(void)
+{
+    static itb_cell_t cells[8]; itb_cfg_t c; unsigned n = 0;
+    cells[n++] = (itb_cell_t){ 0, 0, 60, 1, 32, 0, 0 };
+    cells[n++] = (itb_cell_t){ 1, 0, NN, 0, NV, 4, 0x2F };      /* D2F: +2 once */
+    cells[n++] = (itb_cell_t){ 2, 0, NN, 0, NV, 4, 0xF3 };      /* DF3: -3 once */
+    cfg_default(&c);
+    c.pats[0].rows = 32; c.pats[0].cells = cells; c.pats[0].n = n; c.npats = 1;
+    CHECK(setup(&c, 0) == 0);
+    run_ticks(6); CHECK(g_pl.chn[0].vol == 32);
+    run_ticks(1); CHECK(g_pl.chn[0].vol == 34);                 /* row 1 tick 0 */
+    run_ticks(5); CHECK(g_pl.chn[0].vol == 34);                 /* not on 1..5 */
+    run_ticks(1); CHECK(g_pl.chn[0].vol == 31);                 /* row 2 tick 0 */
+    run_ticks(5); CHECK(g_pl.chn[0].vol == 31);
+}
+
+static void test_sample_dfp(void)
+{
+    static itb_cell_t cells[2]; itb_cfg_t c; unsigned n = 0;
+    cells[n++] = (itb_cell_t){ 0, 0, 60, 1, NV, 0, 0 };
+    cfg_default(&c); c.instmode = 0;
+    c.pats[0].rows = 32; c.pats[0].cells = cells; c.pats[0].n = n; c.npats = 1;
+    c.smp_dfp[0] = (uint8_t)(0x80 | 16);                        /* bit7 = use pan 16 */
+    CHECK(setup(&c, 0) == 0);
+    run_ticks(1); CHECK(g_pl.chn[0].pan == 16);
+    c.smp_dfp[0] = 16;                                          /* bit7 clear: ignored */
+    CHECK(setup(&c, 0) == 0);
+    run_ticks(1); CHECK(g_pl.chn[0].pan == 32);
+}
+
+static void test_fadeout_timing(void)
+{
+    static itb_cell_t cells[4]; itb_cfg_t c; unsigned n = 0; int vi;
+    cells[n++] = (itb_cell_t){ 0, 0, 60, 1, NV, 0, 0 };
+    cells[n++] = (itb_cell_t){ 1, 0, 255, 0, NV, 0, 0 };
+    cfg_default(&c); c.instmode = 1; c.fadeout = 64; c.speed = 32;
+    c.pats[0].rows = 32; c.pats[0].cells = cells; c.pats[0].n = n; c.npats = 1;
+    CHECK(setup(&c, 0) == 0);
+    run_ticks(32); vi = g_pl.chn[0].vidx; CHECK(vi >= 0);
+    it_player_tick(&g_pl);                                      /* key-off, first step */
+    CHECK(g_pl.vox[vi].keyoff);
+    CHECK(g_pl.vox[vi].fade == 65536u - 4096u);                 /* 64*64 per tick */
+    run_ticks(14); CHECK(g_pl.vox[vi].fade == 4096u);           /* 15 steps */
+    it_player_tick(&g_pl); CHECK(g_pl.vox[vi].fade == 0);       /* 1024/64 ticks */
+}
+
+static void test_keyoff_env_gate(void)
+{
+    static itb_cell_t cells[4]; itb_cfg_t c; unsigned n = 0; int vi;
+    cells[n++] = (itb_cell_t){ 0, 0, 60, 1, NV, 0, 0 };
+    cells[n++] = (itb_cell_t){ 1, 0, 255, 0, NV, 0, 0 };
+    cfg_default(&c); c.instmode = 1; c.fadeout = 64; c.speed = 200;
+    c.venv_n = 3; c.venv_flags = IT_ENV_ON | IT_ENV_SUSLOOP;
+    c.venv_t[0] = 0; c.venv_v[0] = 64;
+    c.venv_t[1] = 10; c.venv_v[1] = 64;
+    c.venv_t[2] = 60; c.venv_v[2] = 64;
+    c.venv_slb = 0; c.venv_sle = 1;
+    c.pats[0].rows = 32; c.pats[0].cells = cells; c.pats[0].n = n; c.npats = 1;
+    CHECK(setup(&c, 0) == 0);
+    run_ticks(200); vi = g_pl.chn[0].vidx; CHECK(vi >= 0);
+    it_player_tick(&g_pl);                                      /* key-off (sustain held) */
+    CHECK(g_pl.vox[vi].fade == 65536u);                         /* envelope still holds */
+    run_ticks(20); CHECK(g_pl.vox[vi].fade == 65536u);
+    run_ticks(60); CHECK(g_pl.vox[vi].fade < 65536u);           /* past the last node */
+}
+
+static void test_pitch_pan(void)
+{
+    static itb_cell_t cells[2]; itb_cfg_t c; unsigned n = 0; int vi;
+    cells[n++] = (itb_cell_t){ 0, 0, 72, 1, NV, 0, 0 };
+    cfg_default(&c); c.instmode = 1;
+    c.ins_dfp = 0; c.pps = 64; c.ppc = 60;                      /* note 72: +12*64/256 = +3 */
+    c.pats[0].rows = 32; c.pats[0].cells = cells; c.pats[0].n = n; c.npats = 1;
+    CHECK(setup(&c, 0) == 0);
+    run_ticks(1); vi = g_pl.chn[0].vidx; CHECK(vi >= 0);
+    CHECK(g_pl.vox[vi].out_pan == 3);
+}
+
+static void test_sample_noteoff(void)
+{
+    static itb_cell_t cells[4]; itb_cfg_t c; unsigned n = 0; int vi;
+    cells[n++] = (itb_cell_t){ 0, 0, 60, 1, NV, 0, 0 };
+    cells[n++] = (itb_cell_t){ 1, 0, 255, 0, NV, 0, 0 };
+    cfg_default(&c); c.instmode = 0;
+    c.pats[0].rows = 32; c.pats[0].cells = cells; c.pats[0].n = n; c.npats = 1;
+    CHECK(setup(&c, 0) == 0);
+    run_ticks(6); vi = g_pl.chn[0].vidx; CHECK(vi >= 0);
+    it_player_tick(&g_pl);                                      /* note-off */
+    CHECK(g_pl.chn[0].vidx == vi);
+    CHECK(g_pl.vox[vi].keyoff == 1);
+    CHECK(g_pl.vox[vi].state != IT_VS_FREE && g_pl.vox[vi].state != IT_VS_DYING);
+    CHECK(it_player_active_voices(&g_pl) == 1);
+    run_ticks(2); CHECK(g_pl.chn[0].vidx == vi);
+}
+
+static void test_env_carry(void)
+{
+    static itb_cell_t cells[4]; itb_cfg_t c; unsigned n = 0; int vi;
+    cells[n++] = (itb_cell_t){ 0, 0, 60, 1, NV, 0, 0 };
+    cells[n++] = (itb_cell_t){ 1, 0, 60, 1, NV, 0, 0 };
+    cfg_default(&c); c.instmode = 1; c.speed = 200;
+    c.venv_n = 2; c.venv_flags = IT_ENV_ON | IT_ENV_CARRY;
+    c.venv_t[0] = 0; c.venv_v[0] = 64;
+    c.venv_t[1] = 300; c.venv_v[1] = 32;
+    c.pats[0].rows = 32; c.pats[0].cells = cells; c.pats[0].n = n; c.npats = 1;
+    CHECK(setup(&c, 0) == 0);
+    run_ticks(50); CHECK(g_pl.vox[g_pl.chn[0].vidx].env_pos[0] == 50);
+    run_ticks(150);                                             /* row 1, tick 0 */
+    it_player_tick(&g_pl); vi = g_pl.chn[0].vidx; CHECK(vi >= 0);
+    CHECK(g_pl.vox[vi].env_pos[0] == 201);                      /* 200 carried + 1 */
+    c.venv_flags = IT_ENV_ON;                                   /* no carry: restart */
+    CHECK(setup(&c, 0) == 0);
+    run_ticks(200); it_player_tick(&g_pl); vi = g_pl.chn[0].vidx; CHECK(vi >= 0);
+    CHECK(g_pl.vox[vi].env_pos[0] == 1);
+}
+
+static void test_retrig_row_reset(void)
+{
+    static itb_cell_t cells[4]; itb_cfg_t c; unsigned n = 0;
+    cells[n++] = (itb_cell_t){ 0, 0, 60, 1, 32, 17, 0x13 };     /* Q13 */
+    cells[n++] = (itb_cell_t){ 1, 0, NN, 0, NV, 17, 0x13 };     /* Q13, no note */
+    cfg_default(&c); c.speed = 6;
+    c.pats[0].rows = 32; c.pats[0].cells = cells; c.pats[0].n = n; c.npats = 1;
+    CHECK(setup(&c, 0) == 0);
+    run_ticks(4); CHECK(g_pl.chn[0].vol == 31);                 /* row0 tick 3 */
+    run_ticks(2); CHECK(g_pl.chn[0].vol == 31);
+    it_player_tick(&g_pl); CHECK(g_pl.chn[0].vol == 31);        /* row1 tick 0 */
+    run_ticks(2); CHECK(g_pl.chn[0].vol == 31);                 /* ticks 1..2: no retrig */
+    it_player_tick(&g_pl); CHECK(g_pl.chn[0].vol == 30);        /* tick 3 */
+}
+
+
 /* ---- robustness: random patterns + random corruption, sanitizers on ------ */
 static uint32_t rs = 0xC0FFEE;
 static uint32_t rn(void) { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return rs; }
@@ -297,6 +431,14 @@ int main(void)
     test_flow();
     test_nna_env();
     test_note_timing_fx();
+    test_fine_vol_slides();
+    test_sample_dfp();
+    test_fadeout_timing();
+    test_keyoff_env_gate();
+    test_pitch_pan();
+    test_sample_noteoff();
+    test_env_carry();
+    test_retrig_row_reset();
     test_fuzz();
     printf("%d checks, %d failures\n", g_checks, g_fail);
     return g_fail != 0;

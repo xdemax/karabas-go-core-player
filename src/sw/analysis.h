@@ -14,3 +14,4 @@ static inline void analysis_push(int16_t l, int16_t r) {
 
 void analysis_bands(uint8_t *out, int n);
 void analysis_set_enabled(int on);
+int  analysis_enabled(void);

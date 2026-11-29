@@ -12,6 +12,11 @@
    each word is acked as soon as its two halfwords are in (the master takes it, its address goes on).
    A single read (CTI 000 / 111 at the start) reads 2 halfwords.
  - write: one 32-bit word with the byte selects: ACTIVE, WRITE low, WRITE high (auto precharge), ack.
+ - wb_accept: the request is taken in THIS clock (state S_IDLE and no refresh owed). A master with a
+   req/grant handshake (mixer_sdram_arbiter) uses it as its grant and may drop its request right after;
+   the transaction then runs to the end from the address latched at the accept. A request that arrives
+   while a refresh is owed or a transaction runs is not lost: wb_accept is low then, the controller is
+   not in S_IDLE, and a held request is taken after the refresh/burst.
  Address (byte address of the port = SDRAM offset, 25 bits): bank a[24:23], row a[22:10],
  column { a[9:2], half }: a line never crosses a row.
 
@@ -41,6 +46,7 @@ module player_sdram #(
 	input wire [31:0] wb_dat_i,
 	output reg [31:0] wb_dat_o = 32'd0,
 	output reg wb_ack = 1'b0,
+	output wire wb_accept,               // the request is taken now (grant for a req/accept master)
 
 	// SDRAM
 	output wire [12:0] sdr_a,
@@ -107,7 +113,10 @@ reg [RD_DELAY:0] rd_pipe = 0;         // a READ RD_DELAY clocks ago
 reg [15:0] lo_half = 16'd0;
 reg wr_hi = 1'b0;
 
-wire wb_req = wb_cyc & wb_stb & ~wb_ack;
+/* A master with a req/accept handshake may drop its request in this very clock: the
+   transaction is latched below. A refresh owed first is served first, the master's
+   request simply waits (accept stays low), so nothing is lost. */
+assign wb_accept = wb_cyc & wb_stb & (state == S_IDLE) & (ref_owed == 3'd0) & ~wb_ack;
 
 task cmd(input [2:0] c);
 	begin
@@ -197,7 +206,7 @@ always @(posedge clk) begin
 				cnt <= 15'd5;                 // tRFC
 				next_state <= S_IDLE;
 				state <= S_WAIT;
-			end else if (wb_req) begin
+			end else if (wb_accept) begin
 				r_adr <= wb_adr;
 				r_dat <= wb_dat_i;
 				r_sel <= wb_sel;
@@ -206,6 +215,8 @@ always @(posedge clk) begin
 				a_r <= wb_adr[22:10];
 				rd_n <= 5'd0;
 				dat_n <= 5'd0;
+				// CTI 010 (incrementing burst) = 8 words = one 32-byte line of the
+				// mixer line cache (mixer_line_cache.v)
 				rd_last <= (wb_cti == 3'b010) ? 5'd16 : 5'd2;
 				wr_hi <= 1'b0;
 				cnt <= 15'd0;                 // tRCD: one clock between

@@ -40,6 +40,7 @@ typedef struct {
     uint8_t  keyoff, fadeflag;
     uint8_t  env_off;            /* bit0 vol, bit1 pan, bit2 pitch disabled        */
     uint8_t  surround, cvol, fresh;
+    uint16_t gen;                /* increments on every voice_start (retrigger) */
     uint16_t env_pos[3];
     uint16_t avib_pos, avib_depth;
     uint32_t fade;               /* 65536 .. 0                                     */
@@ -60,7 +61,7 @@ typedef struct {
     it_cell_t nd_cell;
     uint8_t  cut_tick;                   /* SCx, 0 = none */
     /* note state */
-    uint8_t  inst, last_note, vol, cvol, pan, surround, muted;
+    uint8_t  inst, last_note, vol, cvol, pan, surround, muted, cut0, row_note;
     int32_t  pitch, target;
     int32_t  mod_lf;
     /* memories */
@@ -75,6 +76,11 @@ typedef struct {
     uint8_t  loop_cnt;
     int8_t   vidx;                       /* index into voices, -1 = none */
     int16_t  vol_delta, pan_delta;       /* tremolo / panbrello of this tick */
+    int16_t  pbr_off;                    /* panbrello offset held between rows */
+    int8_t   pbr_rnd;                    /* sample-and-hold random value     */
+    uint8_t  restore_pan, restore_surround, has_restore;
+    uint8_t  ftick, t0;                  /* this tick is the "first tick"    */
+    uint8_t  m_vold;                     /* shared volume-column memory (nOldVolParam) */  /* kITDoNotOverrideChannelPan */
     uint8_t  tremor_mute;
 } it_chn_t;
 
@@ -94,7 +100,7 @@ typedef struct it_player {
     uint32_t loops;
     uint32_t ticks;                      /* ticks processed since init */
     /* timing */
-    uint32_t tick_len_q16, tick_frac, left;
+    uint32_t tick_len, left;
     /* decoding */
     it_patdec_t dec;
     uint16_t    dec_next;                /* row the decoder will return next */
@@ -102,11 +108,13 @@ typedef struct it_player {
     it_cell_t   cells[IT_MAX_CHANNELS];
     uint32_t    present[2];
     uint8_t     nch, linear, oldeff, compatg, instmode;
+    uint8_t     modplug;                /* MixLevels::Original / quirks reset */
     uint32_t    rng;
     it_chn_t    chn[IT_MAX_CHANNELS];
     it_voice_t  vox[FM_MAX_VOICES];
     fm_voice_t  fm[FM_MAX_VOICES];
     int         nv_hi;
+    uint16_t    voice_gen;
 } it_player_t;
 
 void it_player_cfg_default(it_player_cfg_t *c);

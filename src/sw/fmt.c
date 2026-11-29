@@ -5,6 +5,7 @@
 #include "fmt.h"
 #include "analysis.h"
 #include "mixer.h"
+#include "audio.h"
 #include "fpga.h"
 #include "playlist.h"
 
@@ -113,11 +114,16 @@ void fmt_init(void) {
 }
 
 void fmt_service(void) {
+  audio_tap_drain();                  /* the analyzer sees the DAC output of any engine */
   for (unsigned i = 0; i < NENG; i++)
     if (engines[i]->service) engines[i]->service();
+  /* the software engines write their samples in bursts, so the tap's ring only
+     holds the tail of the burst: drain again right after them */
+  audio_tap_drain();
 }
 
 int fmt_finished(void) { return fpga_finished(); }
+int fmt_completed(void) { return fpga_completed(); }
 
 int fmt_active(void) {
   for (unsigned i = 0; i < NENG; i++)
@@ -129,6 +135,7 @@ void fmt_stop(void) {
   mixer_reset();
   for (unsigned i = 0; i < NENG; i++)
     if (engines[i]->stop) engines[i]->stop();
+  audio_hw_mixer_reset();                /* every format starts from a clean mixer */
 }
 
 const char *fmt_title(void) {
@@ -187,6 +194,12 @@ const char *fmt_error(void) {
   for (unsigned i = 0; i < NENG; i++)
     if (engines[i]->error) return engines[i]->error();
   return "";
+}
+
+int fmt_seek(int32_t delta_s) {
+  for (unsigned i = 0; i < NENG; i++)
+    if (engines[i]->seek && engines[i]->active()) return engines[i]->seek(delta_s);
+  return -1;
 }
 
 const char *fmt_warning(void) {

@@ -370,9 +370,9 @@ audio_peaks #(.PERIOD_BITS(20)) matrix_peaks(
     .cmd_wr(matrix_cmd_wr), .cmd(matrix_cmd)
 );
 
-wire [15:0] sw;                    // S0 = the OSD volume (byte 0)
+wire [23:0] sw;                    // S0 = the OSD volume (byte 0)
 kg_mcu2 #(
-    .CAPS(16'h0010), .SW_N(2), .SW_INIT(16'h000F), .CS_FILTER(3), // CAPS bit 9 MIDI IN, bit 4 the core drives LD_READY; S0 = volume (option 15 = 64)
+    .CAPS(16'h0010), .SW_N(3), .SW_INIT(24'h00000F), .CS_FILTER(3), // CAPS bit 9 MIDI IN, bit 4 the core drives LD_READY; S0 = volume (option 15 = 64)
     .ENABLE_OSD(1), .ENABLE_PORTS(4'b0000), .PORT_IN_AW(6),
     .ENABLE_FT(1), .ENABLE_SD2(0),
     .ENABLE_AUX(1),
@@ -451,7 +451,7 @@ generate for (gs = 0; gs < 16; gs = gs + 1) begin : g_sdr
     assign SDR_DQ[gs] = sdr_dq_oe_n[gs] ? 1'bz : sdr_dq_o[gs];
 end endgenerate
 
-menu_soc soc (
+menu_soc #(.HW_MIXER(1)) soc (
     .clk(clk_cpu), .reset(reset_cpu),
     .ld_kind(ld_kind), .ld_start(ld_start), .ld_size(ld_size), .ld_ext(ld_ext[31:0]), .ld_active(ld_active), .ld_end(ld_end),
     .ld_addr(ld_addr), .ld_data(ld_data), .ld_wr(ld_wr), .ld_ready(ld_ready),
