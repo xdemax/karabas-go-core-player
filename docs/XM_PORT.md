@@ -1,0 +1,114 @@
+# XM: перенос с libopenmpt 0.8.10 — чек-лист
+
+Правило: пункт считается закрытым только когда есть
+(1) ссылка на код эталона `файл:строка`, (2) правка, (3) кейс в
+`src/sw/host/xm_effects/`, (4) коммит. Метрики треков — контроль, а не источник задач.
+
+Эталон: тег `libopenmpt-0.8.10` (исходники в `/tmp/opencode/*_0810.cpp`,
+пользовательский клон для трасс — `/tmp/opencode/lo0810`).
+
+## Статус (обновлять при закрытии пункта)
+
+Обозначения: `=` совпадает (подтверждено чтением), `≈` совпадает в обычных
+случаях и расходится в квирках, `≠` расходится, `—` не реализовано.
+
+### A. Загрузка (Load_xm.cpp, XMTools.cpp)
+
+| № | эталон | что | наш код | статус |
+|---|---|---|---|---|
+| A1 | Load_xm.cpp:611-700 | детект трекера (verFT2Clone/verNewModPlug/verPlayerPRO/verConfirmed) | — | ≠ |
+| A2 | Load_xm.cpp:1045-1056 | MixLevels: CompatibleFT2 для FT2, Original для остальных | всегда CompatibleFT2 | ≠ |
+| A3 | Load_xm.cpp:713-716 | пустой список ордеров → ордер 0 | читаем как есть | ≠ |
+| A4 | Load_xm.cpp:240-330 | rows clamp 1024, packedSize=0 → пустой, усечённые ячейки = 0 | rows не клампятся | ≠ |
+| A5 | Load_xm.cpp:900-940 | XM < 0x0104: паттерны после инструментов, старые флаги | — | — |
+| A6 | Load_xm.cpp:1045-1100 | extended properties влияют на детект | не читаем | ≠ (через A1/A2) |
+| A7 | XMTools.cpp:370-415 | 16-bit/8-bit, stereo split, loop/ping-pong, pan, finetune, relnote | есть | = |
+| A8 | XMTools.cpp:419-432 | ADPCM (0xAD) | играем как PCM | — |
+| A9 | XMTools.cpp:126-175 | огибающие: 12 точек, флаги, sustain/loop | есть | = |
+| A10 | Sndmix.cpp:1280-1310 | kFT2EnvelopeEscape | — | — |
+| A11 | Sndmix.cpp:1290 | kFT2PanSustainRelease | — | — |
+| A12 | XMTools.cpp:221-227 | autovibrato type/sweep/depth/rate | есть | = |
+| A13 | Load_xm.cpp:760-800 | пустой инструмент 33 байта, isz<29, isz=0→263 | есть | = |
+| A14 | XMTools.cpp:259-272 | keymap: слот 0 = «нет сэмпла» | оставляем прежний сэмпл | ≠ |
+| A15 | XMTools.cpp:178-199 | fadeOut, autovib в инструменте | есть | = |
+
+### B. Нота/инструмент (Snd_fx.cpp NoteChange/InstrumentChange)
+
+| № | эталон | что | наш код | статус |
+|---|---|---|---|---|
+| B1 | Snd_fx.cpp:6662-6750 | GetPeriodFromNote: linear/Amiga, finetune&~7, clamp | есть | = |
+| B2 | Snd_fx.cpp:6752-6790 | GetFreqFromPeriod: XMLinearTable + FT2-октава | есть | = |
+| B3 | Sndmix.cpp:2268 | clamp периода 1..31999 (l), 16-bit wrap | есть | = |
+| B4 | Snd_fx.cpp:1958-2190 | note+transpose clamp 12..131, kFT2Transpose (вне диапазона — игнор) | клампим | ≠ |
+| B5 | Snd_fx.cpp:1560-1660,1830-1950 | InstrumentChange: keymap, vol reload, pan, envelopes | ≈ | ≈ |
+| B6 | Snd_fx.cpp:1855-1875 | porta+instr: keyoff/notefade сбросить | не сбрасываем | ≠ |
+| B7 | Snd_fx.cpp:1968-1995 | нота без инструмента: vol/pan/env не трогать | так же | ≈ |
+| B8 | Snd_fx.cpp:1972-1990 | битый keymap с инструментом → pModSample=nullptr, тишина | оставляем звучать | ≠ |
+| B9 | Snd_fx.cpp:1663-1680 | nVolume из сэмпла, SMP_NODEFAULTVOLUME | есть | = |
+| B10 | Snd_fx.cpp:1692-1705 | pan сэмпла только при bUpdVol | есть | = |
+| B11 | Snd_fx.cpp:3024-3065 | K00 глотает ноту; note-off без env = cut, с env = release | ≈ | ≈ |
+| B12 | Snd_fx.cpp:3050-3058 | note-off + vol column/instr не режет | режем всегда | ≠ |
+| B13 | Sndmix.cpp:1380-1400 | fade -= fade*2/тик, тихая точка → stop | есть | = |
+| B14 | Snd_fx.cpp:5304 | E1/E2/E5/E6/E9/EA/EB/EC/ED/EE + E3 glissando | E3 нет | ≈ |
+| B15 | Snd_fx.cpp:4915 | Vibrato: depth*4, memory, waveform | есть | = |
+| B16 | Snd_fx.cpp:5235 + Sndmix.cpp:916 | tremolo depth*4, дельта /32 | /64 (в 2 раза глубже) | ≠ |
+| B17 | Sndmix.cpp:930-950 | kFT2MODTremoloRampWaveform | — | — |
+
+### C. Эффекты (Snd_fx.cpp ProcessEffects/TickEffects)
+
+| № | эталон | что | наш код | статус |
+|---|---|---|---|---|
+| C1 | Sndmix.cpp:1457-1610 | FT2 arpeggio от текущего периода, clamp 108 | от ноты | ≠ |
+| C2 | Snd_fx.cpp:4337/4410 | 1xx/2xx память ±4*param | есть | = |
+| C3 | Snd_fx.cpp:4740-4870 | 3xx: dest, kFT2PortaTargetNoReset, portaTargetReached | dest сбрасывается | ≠ |
+| C4 | Snd_fx.cpp:4859 | kFT2PortaResetDirection | — | — |
+| C5 | Snd_fx.cpp:5034 | VolumeSlide: ниббл-приоритет, память | есть | = |
+| C6 | Snd_fx.cpp:5108 | PanningSlide | есть | = |
+| C7 | Snd_fx.cpp:4950 | Panning 0..255, Pan4bit для E8 | есть | = |
+| C8 | Snd_fx.cpp:6575 | GlobalVolSlide ±4*param | есть | = |
+| C9 | Snd_fx.cpp:6379/6333 | KeyOff/NoteCut | ≈ | ≈ |
+| C10 | Snd_fx.cpp:6032-6230 | RetrigNote: счётчик, память нибблов, retrigTable | упрощено | ≠ |
+| C11 | Sndmix.cpp:971 | ProcessTremor (0x80/0xC0) | есть | = |
+| C12 | Snd_fx.cpp:5896-5970 | SampleOffset: param<<8, вне длины → nPeriod=0 | ≈ | ≈ |
+| C13 | Snd_fx.cpp:5650-5745 | kFT2OffsetMemoryRequiresNote (vol-col offset) | нет vol-col offset | ≈ |
+| C14 | Snd_fx.cpp:5650-5745 | kFT2ST3OffsetOutOfRange | есть | = |
+| C15 | Snd_fx.cpp:3186-3200 | kFT2PatternLoopWithJumps, E6x по каналу | глобальный loop | ≠ |
+| C16 | Snd_fx.cpp:2911-2945 | kFT2VolColDelay/OutOfRangeDelay/PortaDelay | ≈ | ≈ |
+| C17 | Snd_fx.cpp:3400-3540 | volume column + kFT2VolColMemory | ≈ | ≈ |
+| C18 | Snd_fx.cpp:3560-3600 | Cxx set volume | есть | = |
+| C19 | Snd_fx.cpp:3830-3930 | G/H/L/K/X1x/X2x | есть | = |
+| C20 | Snd_fx.cpp:4337-4470 | E1x/E2x/X1x/X2x отдельная память | есть | = |
+| C21 | Snd_fx.cpp:3448 | kFT2VolColMemory | есть | = |
+| C22 | Snd_fx.cpp:3126 | kFT2Tremor: инструмент сбрасывает tremor | есть | = |
+| C23 | Snd_fx.cpp:3024-3035 | kFT2KeyOff: Kxx по тику, K00 | ≈ | ≈ |
+| C24 | Snd_fx.cpp:3519-3534 | kFT2VolColVibrato | есть | = |
+
+### D. Микшер (Fastmix.cpp, Sndmix.cpp)
+
+| № | эталон | что | наш код | статус |
+|---|---|---|---|---|
+| D1 | Fastmix.cpp:79-300 | bidi: точное отражение | есть | = |
+| D2 | Fastmix.cpp:79-300 | forward lookahead-заворот | есть | = |
+| D3 | Sndmix.cpp:2520-2580 | FT2 pan law, уровень 1.5 | есть | = |
+| D4 | Sndmix.cpp:1977-2035 | ProcessRamping: 5 мс, не рамить из тишины | рампа всегда | ≠ |
+| D5 | Fastmix.cpp:420-560 | интерполяция 8-tap | линейная | ≠ (осознанно) |
+| D6 | Sndmix.cpp:2010-2040 | end-of-sample nLOfs/nROfs | — | — |
+| D7 | Sndfile.cpp:1875-1883 | Classic tick = muldiv (trunc) | есть | = |
+| D8 | Sndfile.cpp:1237-1280 | kFT2VolumeRamping только version>=0x0104 | всегда | ≠ |
+| D9 | Fastmix.cpp:360-560 | стерео-сэмплы L/R | есть | = |
+| D10 | Sndfile.cpp:604 | панорама канала по умолчанию 128 | есть | = |
+
+## Порядок закрытия
+
+1. A1/A2/A3/A4/A6 (детект + mix levels + мелочи загрузки).
+2. A14, B4, B6, B8, B12 (keymap/нота/инструмент).
+3. B16, B17, C1, C3, C4, C10, C15, C17 (эффекты).
+4. A10, A11, D4, D6, D8 (огибающие-квирки, микшер).
+5. Контроль: 6 треков, харнесс, `xm_test`, `xm_hw_test`, обе сборки.
+
+## Как проверять
+
+- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh`
+- Наш рендер: `host/render_xm song.xm out.wav 15` (`XM_SOLO=<n>`, `XM_TRACE_CH=<n>`)
+- Эталон: `host/ref_render song.xm out.wav 15` (libopenmpt API; `REF_IL` — фильтр)
+- Корреляция: `/tmp/opencode/corr ours ref 15 3000`
