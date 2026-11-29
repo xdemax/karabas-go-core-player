@@ -171,7 +171,7 @@ static int wave_val(it_player_t *p, unsigned type, unsigned pos)
     switch (type & 3u) {
     case 0:  return it_sine_tab[pos];
     case 1:  return 64 - (int)((pos + 1u) >> 1);
-    case 2:  return pos < 128u ? 64 : -64;
+    case 2:  return pos < 128u ? 64 : 0;      /* IT square (Sndmix.cpp:848) */
     default: return (int)(rnd(p) & 127u) - 64;
     }
 }
@@ -702,9 +702,9 @@ static void s_cmd(it_player_t *p, unsigned ci, unsigned prm, int t0)
     int i;
     if (!t0) return;                        /* the Sxx sub-commands are tick-0 except tremor/fine delay */
     switch (prm >> 4) {
-    case 0x3: ch->vib_wave = (uint8_t)x; break;
-    case 0x4: ch->trm_wave = (uint8_t)x; break;
-    case 0x5: ch->pbr_wave = (uint8_t)x; break;
+    case 0x3: ch->vib_wave = (uint8_t)(x < 4 ? x : 0); break;   /* Snd_fx.cpp:5436 */
+    case 0x4: ch->trm_wave = (uint8_t)(x < 4 ? x : 0); break;
+    case 0x5: ch->pbr_wave = (uint8_t)(x < 4 ? x : 0); ch->pbr_pos = 0; break;
     case 0x6: p->finedelay = (uint8_t)(p->finedelay + x); break;
     case 0x7:
         if (x <= 2) {
@@ -879,9 +879,11 @@ static void chn_fx(it_player_t *p, unsigned ci, unsigned tick)
                 ch->vol_delta = (int16_t)((w * ((int)ch->trm_depth * 4)) / b->trm_shift);
                 ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed);
             } else {
-                ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed * 4u);
+                /* the IT delta is computed at the current position and the
+                   position advances afterwards (Sndmix.cpp:933, :959) */
                 w = wave_val(p, ch->trm_wave, ch->trm_pos);
                 ch->vol_delta = (int16_t)((w * ((int)ch->trm_depth * 4)) / b->trm_shift);
+                ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed * 4u);
             }
         }
         break; }
