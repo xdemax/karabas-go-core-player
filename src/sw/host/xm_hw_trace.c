@@ -37,6 +37,12 @@ uint32_t xm_trace_cyc(void) { return vcyc++; }
 void info_note(int ch, int note, int ins, int vol)
 { (void) ch; (void) note; (void) ins; (void) vol; }
 
+/* the analyzer and the per-channel VU that the audio path references */
+int16_t an_buf[512];
+uint16_t an_wr;
+void info_channel(int ch, int level) { (void) ch; (void) level; }
+void info_channel_reset(void) { }
+
 /* the hardware path never resamples or draws the analyzer, but they must link */
 #include "resample.h"
 void rs_init(rs_t *rs, uint32_t rate) { (void) rs; (void) rate; }
@@ -121,9 +127,12 @@ int main(int argc, char **argv)
     fprintf(stderr, "xm: %s\n", fpga_xm_error());
     return 1;
   }
+  if (getenv("XM_HW_DIAG"))
+    fprintf(stderr, "XM_HW_DIAG %s\n", xm_fpga_hw_diag());
   if (!xm_hw) {
-    /* r1 loop type (unused: bidirectional loops play as forward loops),
-       r2 stereo, r3 a loop that would collapse under decimation, r4 address,
+    /* r2 stereo or a ping-pong loop that cannot be mirrored (too short, or a
+       mirror that does not fit the 16-bit length even after decimation),
+       r3 a loop that would collapse under decimation, r4 address,
        r5 boundary, r6 no arena, r7 channels > 32, r8 no mixer window */
     fprintf(stderr, "fallback to software, reason r%d\n", xm_hw_reason);
     return 3;

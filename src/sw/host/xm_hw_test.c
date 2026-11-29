@@ -181,6 +181,89 @@ int main(void)
     setup_module(); X.smp[0].ltype = 2;
     CHECK(compat() == 1, "ltype 2 must run as a forward loop, r%u", xm_hw_reason);
 
+    /* a ping-pong loop is mirrored into a plain forward loop: the arena holds
+       [loop, loop+llen) then [loop+llen-1 ... loop], i.e. 2*llen frames.  The
+       source is 16 frames of i*37+11, the loop is 4..12 (llen 8). */
+    setup_module();
+    X.smp[0].ltype = 2;
+    X.smp[0].loop = 4;
+    X.smp[0].llen = 8;
+    CHECK(compat() == 1, "a ping-pong loop must be mirrored, r%u", xm_hw_reason);
+    CHECK(X.smp[0].hw_bidi == 1, "hw_bidi %u", X.smp[0].hw_bidi);
+    CHECK(X.smp[0].hw_loop == 4, "hw_loop %u", X.smp[0].hw_loop);
+    CHECK(X.smp[0].hw_llen == 16, "hw_llen %u", X.smp[0].hw_llen);
+    CHECK(X.smp[0].hw_total == 20, "hw_total %u", X.smp[0].hw_total);
+    {
+      /* prefix 0..3, then the forward pass 4..11, then the reversed 11..4 */
+      int ok = 1, t;
+      for (t = 0; t < 12; t++) {
+        int want = (int)(int8_t)((uint8_t *) X.smp[0].data)[t] << 8;
+        if (X.smp[0].hw_data[t] != want) ok = 0;
+      }
+      for (t = 0; t < 8; t++) {
+        int want = (int)(int8_t)((uint8_t *) X.smp[0].data)[11 - t] << 8;
+        if (X.smp[0].hw_data[12 + t] != want) ok = 0;
+      }
+      CHECK(ok, "mirrored ping-pong copy");
+    }
+    /* the voice plays the whole mirrored window as a forward loop */
+    {
+      xchan_t *cb = &X.ch[0];
+      cb->smp = 0;
+      cb->active = 1;
+      cb->hw_data = X.smp[0].hw_data;
+      cb->len = 16; cb->loop = 4; cb->llen = 8; cb->end = 12;
+      cb->step = 0x4000u; cb->pos = 0x40000u;
+      cb->mix_vol = 64; cb->lgain = 64 * 127; cb->rgain = 64 * 128;
+      xm_hw_seek[0] = 1;
+      xm_hw_build(0, w);
+      CHECK(w[0] == 0x40000u, "bidi W0 %08x", w[0]);
+      CHECK(w[1] == 0x4000u, "bidi W1 step %08x", w[1]);
+      CHECK((w[3] & 0xFFFFu) == 4u, "bidi W3 loop start %08x", w[3]);
+      CHECK((w[3] >> 16) == 20u, "bidi W3 loop end %08x", w[3]);
+      CHECK((w[4] >> 16) == 20u, "bidi W4 len %08x", w[4]);
+      CHECK((w[4] & 1u) == 1u && (w[4] & 4u) == 4u, "bidi W4 flags %08x", w[4]);
+    }
+    /* the software position follows the mirror: a full loop of 2*llen frames
+       wraps back to the loop start (checked through xm_hw_advance) */
+    {
+      xchan_t *ca = &X.ch[0];
+      ca->pos = (uint64_t) (4 + 16 - 1) << 16;   /* last mirror frame */
+      ca->step = 0x10000u;
+      xm_hw_advance(1);
+      CHECK((ca->pos >> 16) == 4u, "bidi advance wrap %llu",
+            (unsigned long long) (ca->pos >> 16));
+    }
+    /* a ping-pong loop whose mirror needs more than the 16-bit length: the
+       plan decimates one step more (200000 frames, llen 70000 -> total 140000
+       at k=0, 70000 at k=1) */
+    setup_module();
+    X.size = 0x60000;
+    X.smp[0].len = 200000;
+    X.smp[0].ltype = 2;
+    X.smp[0].loop = 0;
+    X.smp[0].llen = 70000;
+    CHECK(compat() == 1, "a long ping-pong loop must decimate, r%u", xm_hw_reason);
+    /* k=1 would need 2*35000 frames, k=2 gives 2*17500 = 35000 */
+    CHECK(X.smp[0].hw_shift == 2, "bidi 200000 -> shift 2, got %u", X.smp[0].hw_shift);
+    CHECK(X.smp[0].hw_llen == 35000, "bidi mirror frames %u", X.smp[0].hw_llen);
+    CHECK(X.smp[0].hw_total == 35000, "bidi total frames %u", X.smp[0].hw_total);
+    /* and the voice step halves with it */
+    {
+      xchan_t *cd = &X.ch[0];
+      cd->smp = 0;
+      cd->active = 1;
+      cd->hw_data = X.smp[0].hw_data;
+      cd->len = 200000; cd->loop = 0; cd->llen = 70000; cd->end = 70000;
+      cd->step = 0x10000u; cd->pos = 0;
+      cd->mix_vol = 64; cd->lgain = 64 * 127; cd->rgain = 64 * 128;
+      xm_hw_seek[0] = 1;
+      xm_hw_build(0, w);
+      CHECK(w[1] == 0x4000u, "bidi decimated step %08x", w[1]);
+      CHECK((w[3] >> 16) == 35000u, "bidi decimated loop end %08x", w[3]);
+      CHECK((w[4] >> 16) == 35000u, "bidi decimated len %08x", w[4]);
+    }
+
     setup_module(); X.smp[0].stereo = 1;
     CHECK(compat() == 0 && xm_hw_reason == 2, "r2 stereo=%u", xm_hw_reason);
 

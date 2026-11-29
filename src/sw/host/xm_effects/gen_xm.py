@@ -424,6 +424,24 @@ def case_pingpong():
                             effect="ping-pong loop")
 
 
+def case_pingpong_odd():
+    # an odd loop length: the turnaround frames repeat, so the period is
+    # exactly 2*llen frames (this is what the hardware mirror must reproduce)
+    vals = sine(128)
+    ins = Instrument([Sample(vals, pingpong=True, loop_start=16, loop_len=31)])
+    return one_channel_case(rows((0, note(C4, 1))), [ins],
+                            effect="ping-pong loop, odd length 31")
+
+
+def case_pingpong_long():
+    # a long loop: the software reflection must wrap the position exactly
+    vals = sine(140000)
+    ins = Instrument([Sample(vals, pingpong=True, loop_start=1000,
+                             loop_len=130000, loop=True)])
+    return one_channel_case(rows((0, note(C4, 1)), (2, note(C4 + 7, 1))), [ins],
+                            effect="ping-pong loop, long loop (130000 frames)")
+
+
 def case_loop_offset():
     vals = sine(128)
     ins = Instrument([Sample(vals, loop_start=32, loop_len=64)])
@@ -984,6 +1002,8 @@ CASES = {
     "stereo": case_stereo,
     "loop_offset": case_loop_offset,
     "pingpong_offset": case_pingpong_offset,
+    "pingpong_odd": case_pingpong_odd,
+    "pingpong_long": case_pingpong_long,
     "venv_sustain": case_venv_sustain,
     "venv_decay": case_venv_decay,
     "venv_release": case_venv_release,

@@ -36,6 +36,8 @@ int src_read(play_src_t *s, uint32_t off, void *buf, uint32_t n, UINT *got) {
 static void wr32(uint8_t *p, uint32_t v) { p[0]=v; p[1]=v>>8; p[2]=v>>16; p[3]=v>>24; }
 static void wr16(uint8_t *p, uint16_t v) { p[0]=v; p[1]=v>>8; }
 
+const char *xm_fpga_hw_diag(void);
+
 int main(int argc, char **argv) {
   if (argc < 3) { fprintf(stderr, "usage: %s song.xm out.wav [seconds]\n", argv[0]); return 2; }
   int secs = argc > 3 ? atoi(argv[3]) : 10;
@@ -66,6 +68,8 @@ int main(int argc, char **argv) {
   }
   uint32_t nextlog = 0;
   int poslog = getenv("XM_POSLOG") != NULL;
+  int hwdiag = getenv("XM_HW_DIAG") != NULL;
+  if (hwdiag) fprintf(stderr, "XM_HW_DIAG %s\n", xm_fpga_hw_diag());
   while (written < total) {
     uint32_t before = written;
     fpga_xm_service();

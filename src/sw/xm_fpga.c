@@ -38,8 +38,11 @@ typedef struct {
   uint8_t stereo;             // the XM sample type bit 5: left block then right block
   uint8_t is16;               // 16-bit XM sample: the data is native int16
   uint8_t adpcm;              // reserved 0xAD: 4-bit ModPlug ADPCM
-  uint8_t peak;               // max |int8| of the decoded sample (the VU base)
+  uint8_t hw_bidi;            // the hardware copy appends a mirrored ping-pong loop
   uint8_t hw_shift;           // the hardware copy is decimated by 1 << hw_shift
+  uint32_t hw_loop, hw_llen;  // loop window of the hardware copy, in arena frames
+  uint32_t hw_total;          // arena frames written for this sample
+  uint8_t peak;               // max |int8| of the decoded sample (the VU base)
   int8_t ft, rel;
   uint8_t vib_type, vib_sweep, vib_depth, vib_rate;
 } xsmp_t;
@@ -1698,15 +1701,26 @@ static void xm_hw_build(int i, uint32_t *w)
   int loop, og, ramp, rl = 0;
   int32_t tl, tr, cur_l, cur_r, dl = 0, dr = 0;
 
-  if (ch->smp >= 0 && ch->smp < X.nsmp) k = X.smp[ch->smp].hw_shift;
-  /* the arena holds ceil(len / 2^k) frames: the last one must stay playable */
-  len = (ch->len + (k ? ((1u << k) - 1u) : 0u)) >> k;
-  ls = ch->loop >> k;
-  le = (ch->end + (k ? ((1u << k) - 1u) : 0u)) >> k;
-  if (k && ch->llen) {
-    /* the loop period is rounded in decimated frames, not shifted twice */
-    uint32_t w = 1u << k;
-    le = ls + ((ch->llen + w / 2u) >> k);
+  {
+    const xsmp_t *hs = (ch->smp >= 0 && ch->smp < X.nsmp) ? &X.smp[ch->smp] : 0;
+    if (hs) k = hs->hw_shift;
+    if (hs && hs->hw_bidi && hs->hw_total) {
+      /* the arena copy holds the forward pass and the mirrored reversal: the
+         RTL loops it like any forward loop */
+      len = hs->hw_total;
+      ls = hs->hw_loop;
+      le = hs->hw_loop + hs->hw_llen;
+    } else {
+      /* the arena holds ceil(len / 2^k) frames: the last one must stay playable */
+      len = (ch->len + (k ? ((1u << k) - 1u) : 0u)) >> k;
+      ls = ch->loop >> k;
+      le = (ch->end + (k ? ((1u << k) - 1u) : 0u)) >> k;
+      if (k && ch->llen) {
+        /* the loop period is rounded in decimated frames, not shifted twice */
+        uint32_t w = 1u << k;
+        le = ls + ((ch->llen + w / 2u) >> k);
+      }
+    }
   }
   /* the arena copy has 1/2^k frames for the same duration: advance 1/2^k
      decimated frames per output frame to keep the pitch and the tempo */
@@ -1810,9 +1824,17 @@ static void xm_hw_advance(int frames)
     end = ch->end ? ch->end : ch->len;
     {
       int k = 0;
+      const xsmp_t *hs = 0;
       uint32_t llen_w = ch->llen, loop_w = ch->loop;
-      if (ch->smp >= 0 && ch->smp < X.nsmp) k = X.smp[ch->smp].hw_shift;
-      if (k && ch->llen) {
+      if (ch->smp >= 0 && ch->smp < X.nsmp) { hs = &X.smp[ch->smp]; k = hs->hw_shift; }
+      if (hs && hs->hw_bidi && hs->hw_total) {
+        /* the voice loops over the mirrored copy: keep the software position in
+           the same (arena aligned) frame, so a later seek is exact */
+        uint32_t end_eff = hs->hw_total << k;
+        llen_w = hs->hw_llen << k;
+        loop_w = hs->hw_loop << k;
+        end = end_eff;
+      } else if (k && ch->llen) {
         /* the RTL wraps at the decimated loop start/end; mirror that */
         uint32_t w = 1u << k;
         uint32_t ls = ch->loop >> k;
@@ -2010,15 +2032,24 @@ static void xm_hw_pause(int on)
   }
 }
 
-/* The whole XM file lives in the SDRAM; expanded 16-bit samples go into the
- * free window after it. All-or-nothing: on a single incompatible sample the
- * module keeps the software path and the reason is shown in xm_dbg.
- * 1 loop type, 2 stereo, 3 length (a loop that would collapse), 4 address,
- * 5 boundary, 6 no arena, 7 channels, 8 no mixer window. */
-static int xm_hw_compat_expand(void)
+/* Work out the hardware copy of every sample: the decimation factor, the loop
+ * window in arena frames and, for a ping-pong loop, the mirrored forward copy.
+ * Pure (the arena is not touched), so the diagnostics can run it again.
+ * Returns 0 and sets xm_hw_reason when the module cannot use the mixer:
+ * 2 stereo / unmirrorable ping-pong, 3 length (a loop that would collapse),
+ * 4 address, 5 boundary, 6 no arena, 7 channels, 8 no mixer window.
+ *
+ * A ping-pong loop is played by the RTL as a plain forward loop over a mirrored
+ * copy: the forward pass [loop, loop+llen) followed by the reversed pass
+ * [loop+llen-1 ... loop], i.e. 2*llen frames (both turnaround frames are
+ * played twice, exactly as the reflection does: the period of a ping-pong loop
+ * is 2*llen frames, confirmed against libopenmpt on 64/32/31-frame loops).
+ * The wave shape and the period are then identical to the software mixer's
+ * reflection, and the RTL needs no knowledge of the direction. */
+static int xm_hw_plan(uint64_t *need_out)
 {
-  uint32_t need = 0, used, cur;
-  int i, j;
+  uint64_t need = 0;
+  int i;
 
   xm_hw_reason = 0;
   if (!X.mod || X.mod != (const uint8_t *)SDRAM_BASE || !X.size) {
@@ -2030,22 +2061,33 @@ static int xm_hw_compat_expand(void)
   for (i = 0; i < X.nsmp; i++) {
     xsmp_t *s = &X.smp[i];
     uintptr_t a;
-    uint32_t nlen;
-    int k = 0;
+    uint32_t nlen = 0, ls = 0, ll = 0, total = 0;
+    int k = 0, bidi;
+
+    s->hw_bidi = 0;
+    s->hw_loop = s->hw_llen = s->hw_total = 0;
     if (!s->data || !s->len) continue;
     if (s->stereo) { xm_hw_reason = 2; return 0; }
-    /* the RTL plays one direction only: a bidi loop has to use the software
-       mixer, which reflects at the loop end */
-    if (s->ltype == 2 && s->llen) { xm_hw_reason = 2; return 0; }
+    bidi = (s->ltype == 2 && s->llen > 1);
     /* the state words hold a 16-bit length: decimate only the long samples by a
-       power of two and scale the voice step, so the pitch stays the same */
-    while ((s->len >> k) > 0xFFFFu) k++;
-    nlen = (s->len + ((1u << k) - 1u)) >> k;
-    /* a one-shot has no loop: its loop_start/loop+llen fields are irrelevant
-       and must not force a fallback */
+       power of two and scale the voice step, so the pitch stays the same.  A
+       mirrored loop needs the extra headroom of the reversed pass, so it may
+       have to decimate one step more than a plain loop. */
+    for (;;) {
+      uint32_t w = 1u << k, half = w / 2u;
+      nlen = (s->len + (w - 1u)) >> k;
+      ls = ll = 0;
+      if (s->llen) {
+        ls = s->loop >> k;
+        ll = (s->llen + half) >> k;      /* the voice step rounds the same way */
+      }
+      total = bidi ? ls + 2u * ll : nlen;
+      if (total <= 0xFFFFu) break;
+      if (++k > 8) { xm_hw_reason = bidi ? 2 : 3; return 0; }
+    }
     if (s->llen) {
-      uint32_t ll = s->llen >> k;
-      if ((s->loop >> k) + ll > nlen) { xm_hw_reason = 3; return 0; }
+      if (bidi && (ll < 2 || ls + ll < 2)) { xm_hw_reason = 2; return 0; }
+      if (ls + ll > nlen) { xm_hw_reason = 3; return 0; }
       if (k && ll < 2) { xm_hw_reason = 3; return 0; }   /* the loop would collapse */
     }
     a = (uintptr_t)s->data;
@@ -2054,9 +2096,26 @@ static int xm_hw_compat_expand(void)
     if (a < SDRAM_BASE ||
         a + s->len * (s->is16 ? 2u : 1u) > SDRAM_BASE + SDRAM_FILE_MAX) { xm_hw_reason = 4; return 0; }
     s->hw_shift = (uint8_t) k;
-    need += (nlen * 2u + 7u) & ~7u;
+    s->hw_bidi = (uint8_t) bidi;
+    s->hw_loop = ls;
+    s->hw_llen = bidi ? 2u * ll : ll;
+    s->hw_total = total;
+    need += (total * 2u + 7u) & ~7u;
   }
+  if (need_out) *need_out = need;
+  return 1;
+}
 
+/* The whole XM file lives in the SDRAM; expanded 16-bit samples go into the
+ * free window after it. All-or-nothing: on a single incompatible sample the
+ * module keeps the software path and the reason is shown in xm_dbg. */
+static int xm_hw_compat_expand(void)
+{
+  uint64_t need = 0;
+  uint32_t used, cur;
+  int i, j;
+
+  if (!xm_hw_plan(&need)) return 0;
   used = (X.size + 15u) & ~15u;
   if (used > SDRAM_FILE_MAX || need > SDRAM_FILE_MAX - used) {
     xm_hw_reason = 6;
@@ -2072,16 +2131,18 @@ static int xm_hw_compat_expand(void)
   for (i = 0; i < X.nsmp; i++) {
     xsmp_t *s = &X.smp[i];
     int16_t *dst;
-    uint32_t nlen;
+    uint32_t fw, ll;
     int k;
     if (!s->data || !s->len) continue;
     k = s->hw_shift;
-    nlen = (s->len + ((1u << k) - 1u)) >> k;
-    if (!nlen) nlen = 1;
+    ll = s->hw_bidi ? s->hw_llen / 2u : s->hw_llen;   /* the forward pass length */
+    /* frames taken from the source: a mirrored copy stops at the loop end, the
+       rest of such a sample can never be reached through the loop */
+    fw = s->hw_bidi ? s->hw_loop + ll : s->hw_total;
     cur = (cur + 7u) & ~7u;
     dst = (int16_t *)(uintptr_t)cur;
     if (!k) {
-      for (j = 0; j < (int)s->len; j++) {
+      for (j = 0; j < (int)fw; j++) {
         if (s->is16) dst[j] = (int16_t)(s->data[j * 2] | (s->data[j * 2 + 1] << 8));
         else dst[j] = (int16_t)((int)(int8_t)s->data[j] << 8);
       }
@@ -2089,7 +2150,7 @@ static int xm_hw_compat_expand(void)
       /* box average of 1 << k source frames: cheap anti-aliasing, and the
          step is scaled by the same factor */
       uint32_t w = 1u << k;
-      for (j = 0; j < (int)nlen; j++) {
+      for (j = 0; j < (int)fw; j++) {
         uint32_t base = (uint32_t)j * w, t;
         int sum = 0;
         for (t = 0; t < w; t++) {
@@ -2105,8 +2166,15 @@ static int xm_hw_compat_expand(void)
         }
       }
     }
+    if (s->hw_bidi) {
+      /* the reversed pass [loop+llen-1 ... loop] (both turnaround frames
+         repeat, as in the reflection): it is built from the decimated arena
+         data, which is exactly what the RTL plays */
+      for (j = 0; (uint32_t) j < ll; j++)
+        dst[fw + (uint32_t) j] = dst[fw - 1u - (uint32_t) j];
+    }
     s->hw_data = dst;
-    cur += nlen * 2u;
+    cur += s->hw_total * 2u;
   }
   return 1;
 }
@@ -2901,6 +2969,50 @@ static int parse_xm(uint32_t size) {
   X.err[0] = 0;
   return 0;
 }
+
+#ifdef HOST
+/* Host diagnostic: the sample census plus the hardware-mixer plan (would the
+ * module play on the FPGA, and how are the ping-pong loops mirrored). */
+const char *xm_fpga_hw_diag(void)
+{
+  static char b[224];
+  int bidi = 0, st = 0, s16 = 0, adp = 0, nz = 0, mir = 0, kmax = 0;
+  uint32_t mx = 0, lmax = 0;
+  uint64_t need = 0;
+  int ok;
+  for (int i = 0; i < X.nsmp; i++) {
+    xsmp_t *s = &X.smp[i];
+    if (!s->data || !s->len) continue;
+    nz++;
+    if (s->ltype == 2) bidi++;
+    if (s->stereo) st++;
+    if (s->is16) s16++;
+    if (s->adpcm) adp++;
+    if (s->len > mx) mx = s->len;
+  }
+#if IT_HW_MIX
+  ok = xm_hw_plan(&need);
+  for (int i = 0; i < X.nsmp; i++) {
+    xsmp_t *s = &X.smp[i];
+    if (!s->data || !s->len) continue;
+    if (s->hw_bidi) mir++;
+    if (s->hw_shift > kmax) kmax = s->hw_shift;
+    if (s->hw_total > lmax) lmax = s->hw_total;
+  }
+  snprintf(b, sizeof b,
+           "ch=%d smp=%d/%d bidi=%d stereo=%d s16=%d adpcm=%d maxlen=%u"
+           " | hw=%d r=%d mirror=%d/%d k<=%d arena=%luK need=%luK len<=%u",
+           X.chn, nz, X.nsmp, bidi, st, s16, adp, (unsigned) mx,
+           ok, (int) xm_hw_reason, mir, bidi, kmax,
+           (unsigned long) ((X.size + 1023u) >> 10),
+           (unsigned long) ((need + 1023u) >> 10), (unsigned) lmax);
+#else
+  snprintf(b, sizeof b, "ch=%d smp=%d/%d bidi=%d stereo=%d s16=%d adpcm=%d maxlen=%u",
+           X.chn, nz, X.nsmp, bidi, st, s16, adp, (unsigned) mx);
+#endif
+  return b;
+}
+#endif
 
 int fpga_xm_start(const play_src_t *src, uint32_t size, play_progress_t progress) {
   X.active = 0;
