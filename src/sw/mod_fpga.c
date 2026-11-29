@@ -93,6 +93,7 @@ typedef struct {
   int tempo2;                 // kMODTempoOnSecondTick
   int maxpan;                 // the highest 8xx/E8x parameter (sync-marker check)
   int ptmode;                 // ProTracker mode: no vibrato/tremolo on tick 0
+  int trem_ramp;              // kFT2MODTremoloRampWaveform (FT2 copy-paste bug)
   int loops;                  // wraps at the end of the order list (restart order)
   int active, ended;
   char err[48];
@@ -485,6 +486,15 @@ static void apply_tick(void) {
         if (ch->trem_depth && !(M.ptmode && M.tick == 0)) {
           /* ProcessTremolo: vol += (delta * depth) / 32, depth = (param&0xF)*4 */
           int d = ref_vib_delta(ch->trem_type, ch->trem_pos);
+          if ((ch->trem_type & 3) == 1 && M.trem_ramp) {
+            /* FT2 compatibility: the ramp-down tremolo waveform is affected by
+               the vibrato position (copy-paste bug), Sndmix.cpp:930-947 */
+            int ramp = (ch->trem_pos * 4) & 0x7F;
+            int vp = ch->vib_pos;
+            if (M.tick != 0 && ch->eff == 0x04) vp += ch->vib_speed;
+            if ((vp & 0x3F) >= 32) ramp ^= 0x7F;
+            d = (ch->trem_pos & 0x3F) >= 32 ? -ramp : ramp;
+          }
           vout = (int) ch->vol + (d * (ch->trem_depth * 4)) / 32;
           if (vout < 0) vout = 0; else if (vout > 64) vout = 64;
           if (M.tick > 0) ch->trem_pos = (uint8_t) ((ch->trem_pos + (ch->trem_speed ? ch->trem_speed : 1)) & 63);
@@ -809,6 +819,7 @@ static void scan_patterns(int npat) {
   int last_ins[MOD_MAX_CH] = {0}, no_note[MOD_MAX_CH] = {0};
   int swap = 0, filter_state = 0, filter_trans = 0;
   M.ignore_pan = 0; M.pan7 = 0; M.oneshot = 0; M.sample_swap = 0; M.amiga = 0; M.tempo2 = 0;
+  M.trem_ramp = 0;
   for (int pat = 0; pat < npat; pat++) {
     for (int row = 0; row < 64; row++) {
       int speed_row = 0, tempo_row = 0;
@@ -960,6 +971,8 @@ static int parse_mod(uint32_t size) {
       }
     }
     if (M.delta) M.ignore_pan = 1;
+    /* kFT2MODTremoloRampWaveform: generic multi-channel, M.K. and M!K! */
+    if (M.chn > 4 || !memcmp(sig, "M.K.", 4) || !memcmp(sig, "M!K!", 4)) M.trem_ramp = 1;
   }
 
   memset(M.ch, 0, sizeof(M.ch));
