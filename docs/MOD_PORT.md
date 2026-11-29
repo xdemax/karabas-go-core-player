@@ -39,14 +39,14 @@ OpenCubicPlayer `xmlmod.c`; он заменяется целиком, стары
 | A7 | Load_mod.cpp:400-410 | `GetNumPatterns` (MODTools.cpp:384): по всем 128 ордерам, паттерны <128 | по всем 128 | = |
 | A8 | MODTools.cpp:480-515 | клетка: period→note по `ProTrackerPeriodTable` с правилом округления ±1, инструмент = `(data[2]>>4) | (data[0]&0x10)`, effect/param | свой разбор (период как есть) | ≠ |
 | A9 | Load_mod.cpp:488-508 | FLT8: паттерны — пары 4-кан., чётные в каналы 0-3, нечётные в 4-7 | `pat_cell()` (чтение на лету) | = |
-| A10 | Load_mod.cpp:440-470 | эвристики NoiseTracker: только Amiga-ноты, нет команд 7-9/A, `E > 1`, `F > 0x1F`, одна `Dxx` на паттерн; `hasEmptySampleWithVolume`, `hasLongSamples` | нет | — |
-| A11 | Load_mod.cpp:455-470 | детект 7-битной панорамы: `880..88F` слева, `> 0x8F` (кроме `A4`) справа, порог 0x30 → `kMODIgnorePanning` (нет → панорама игнорируется) | нет | — |
-| A12 | Load_mod.cpp:560-600 | PT1x-режим: инструмент без ноты 4 раза подряд → `kMODSampleSwap` (смена сэмпла без перезапуска) | нет | — |
+| A10 | Load_mod.cpp:440-470 | эвристики NoiseTracker: только Amiga-ноты, нет команд 7-9/A, `E > 1`, `F > 0x1F`, одна `Dxx` на паттерн; `hasEmptySampleWithVolume`, `hasLongSamples` | скан есть (Amiga-ноты, Fxx-смесь, E0x); строковый детект трекера не нужен для звука | ≈ |
+| A11 | Load_mod.cpp:455-470 | детект 7-битной панорамы: `leftPanning && !extendedPanning && maxPanning >= 0x30` → параметр 8xx удваивается; `maxPanning < 0x30` → `kMODIgnorePanning` | `M.pan7`, `M.ignore_pan` в `scan_patterns` | = |
+| A12 | Load_mod.cpp:560-600 | PT1x-режим: инструмент без ноты 4 раза подряд → `kMODSampleSwap` (смена сэмпла без перезапуска) | флаг детектится (`M.sample_swap`); поведение у нас всегда «мгновенная смена» = квирк | ≈ |
 | A13 | Load_mod.cpp:600-620 | Startrekker: E-команды = макросы (игнор), `Fxx > 0x1F` → 0x1F | нет | — |
 | A14 | Load_mod.cpp:600-640 | `E0x` LED-фильтр: считать переходы, при массовых переходах игнорировать E0x | нет | — |
 | A15 | Load_mod.cpp:640-660, Snd_fx.cpp:3671 | модель темпа: `M&K!`/`FEST`/`N.T.`/`FLTx` → vblank (любой Fxx = speed), иначе CIA (Fxx < 0x20 = speed). Детект `definitelyCIA` по содержимому (длинные сэмплы, Fxx-tempo, ноты вне Amiga) — не сделан | флаг `M.vblank` + Fxx по нему | ≈ (детект — —) |
 | A16 | Load_mod.cpp:660-680, Snd_fx.cpp:1891 | флаги поведения: `kMODOutOfRangeNoteDelay` (EDx за пределы ряда: берётся высота, сэмпл не перезапускается), `kMODOneShotLoops` (**петля** с началом 0 играет весь сэмпл), `kFT2MODTremoloRampWaveform` (не сделан) | `M.tempo2`, `M.oneshot`, EDx-ветка | ≈ |
-| A17 | Load_mod.cpp:690-710 | `M.K.` эвристики: Tetramed (`00 11 55 33 22 11`), TakeTracker (XOR-строка) — только для имени трекера | нет | — |
+| A17 | Load_mod.cpp:690-710 | `M.K.` эвристики: Tetramed (`00 11 55 33 22 11`), TakeTracker (XOR-строка) — только для имени трекера | нет (на звук не влияет) | — |
 | A18 | Load_mod.cpp:430-440 | преамп `Clamp(256/ch, 32, 128)` | `pre = clamp(256/chn,32,128)` в `mod_service`, уровень совпал (0.03 dB) | ≈ (`m_nMinPeriod/м_nMaxPeriod` — —) |
 | A19 | Sndfile.cpp:2130-2145 | панорама LRRL: `0x40`/`0xC0` (флаг `SNDMIX_MAXDEFAULTPAN` в 0.8.10 не используется) | 0x40/0xC0 | = |
 | A20 | Load_mod.cpp:1030 | сэмплы подписанные 8-бит; Inconexia — дельта (`M\0\0\0`/`8\0\0\0`) | подписанные | = |
