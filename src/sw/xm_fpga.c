@@ -92,7 +92,7 @@ typedef struct {
   const uint8_t *mod;
   uint32_t size;
   char title[21];
-  int chn, song, restart, npat, nins, linear, interp, ramping, ver;
+  int chn, song, restart, npat, nins, linear, interp, ramping, ver, empty_orders;
   uint8_t orders[256];
   struct { const uint8_t *d, *end; int rows; } pat[XM_PAT];
   xins_t ins[XM_INS];
@@ -432,7 +432,9 @@ static int ins_sample(const xins_t *ins, int note0) {
   int v;
   if (!ins || ins->nsmp <= 0) return -1;
   v = ins->keymap ? ins->keymap[(note0 >= 0 && note0 < 96) ? note0 : 0] : 0;
-  if (v >= ins->nsmp) return -1;
+  /* an out-of-range map entry becomes slot 0 after the loader's remap
+     (Load_xm.cpp: `Keyboard[k] = sampleSlots[Keyboard[k]]`) */
+  if (v >= ins->nsmp) v = 0;
   return ins->first + v;
 }
 
@@ -644,6 +646,19 @@ static void do_note_cell(xchan_t *c, int note, int inst) {
   if (c->eff == 0x14 && c->par == 0) { note = 0; inst = 0; }  // K00 swallows the note
   if (note || inst) c->fast_ramp = 1;
 
+  /* kFT2Transpose: FT2 ignores a note whose note+transpose leaves the
+     keyboard (Snd_fx.cpp:2992).  The transpose comes from the new instrument's
+     sample when an instrument number is present. */
+  if (note >= 1 && note <= 96) {
+    int rel = c->rel;
+    if (inst > 0 && inst <= X.nins) {
+      const xins_t *ni = &X.ins[inst - 1];
+      int ns = ins_sample(ni, note - 1);
+      if (ns >= 0) rel = X.smp[ns].rel;
+    }
+    if ((note - 1) + rel < -1 || (note - 1) + rel > 118) note = 0;
+  }
+
   if (note == 97) {
     const xins_t *ins = chan_ins(c);
     c->keyoff = 1;
@@ -679,9 +694,6 @@ static void do_note_cell(xchan_t *c, int note, int inst) {
       if (smp >= 0) {
         use_sample(c, smp, 1);
         set_volume_pan(c, smp);
-      } else {
-        // an empty key map slot keeps the previous sample but reloads volume
-        if (c->len) set_volume_pan(c, c->smp);
       }
       reset_envs(c);
     } else {
@@ -716,6 +728,9 @@ static void do_note_cell(xchan_t *c, int note, int inst) {
     if (smp >= 0) {
       use_sample(c, smp, 0);
       set_volume_pan(c, smp);
+      /* InstrumentChange with no last note keeps pModSample=nullptr: the
+         channel does not start until a note arrives */
+      if (!c->note) c->active = 0;
     } else if (c->len) {
       set_volume_pan(c, c->smp);
     }
@@ -2335,6 +2350,7 @@ static int parse_xm(uint32_t size) {
   memcpy(X.title, X.mod + 17, 20); X.title[20] = 0;
   for (int i = 19; i >= 0 && X.title[i] == ' '; i--) X.title[i] = 0;
   X.song = le16(X.mod + 64);
+  X.empty_orders = (X.song == 0);
   X.restart = le16(X.mod + 66);
   X.chn = le16(X.mod + 68);
   X.npat = le16(X.mod + 70);
@@ -2361,12 +2377,15 @@ static int parse_xm(uint32_t size) {
   if (X.nins > XM_INS) X.nins = XM_INS;
   if (80u + 256u > size) { set_error("XM: order table"); return -1; }
   for (int i = 0; i < 256; i++) X.orders[i] = X.mod[80 + i];
+  /* an empty order list means one order of pattern 0 (Load_xm.cpp:713) */
+  if (X.empty_orders) { X.orders[0] = 0; X.song = 1; }
 
   uint32_t p = 60 + hs;
   for (int i = 0; i < X.npat; i++) {
     if (p + 9 > size) { set_error("XM: pattern"); return -1; }
     uint32_t hl = le32(X.mod + p);
     int rows = le16(X.mod + p + 5);
+    if (rows > 1024) rows = 1024;               // MAX_PATTERN_ROWS
     uint32_t ps = le16(X.mod + p + 7);
     if (hl < 9 || p + hl + ps > size) { set_error("XM: pattern data"); return -1; }
     X.pat[i].d = X.mod + p + hl;

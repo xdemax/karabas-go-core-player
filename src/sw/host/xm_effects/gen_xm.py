@@ -706,6 +706,33 @@ def case_volcol_setpan():
                             segments=[seg(0, 2), seg(2, 4), seg(4, 6)])
 
 
+def case_orders_empty():
+    r0 = rows((0, note(C4, 1, 0x40)))
+    xm = make_xm("case", [pattern(r0)], [], [single_instrument()],
+                 song_len=0)
+    return xm, dict(name="case", effect="empty order list plays pattern 0",
+                    segments=[dict(row="all", start=0, end=int(3 * RATE))])
+
+
+def case_keymap_bad():
+    a = Sample()
+    b = Sample()
+    km = [0] * 96
+    for i in range(60, 96):
+        km[i] = 2                      # >= numSamples: no sample -> silence
+    ins = Instrument([a, b], keymap=km)
+    return one_channel_case(rows((0, note(49, 1)), (2, note(73, 1))), [ins],
+                            effect="invalid key map slot falls back to the first sample",
+                            segments=[seg(0, 2), seg(2, 4)])
+
+
+def case_transpose_limit():
+    ins = Instrument([Sample(relnote=100)])
+    return one_channel_case(rows((0, note(96, 1))), [ins],
+                            effect="note+relative note outside the FT2 range is ignored",
+                            segments=[dict(row="all", start=0, end=int(2 * RATE))])
+
+
 def case_order_restart():
     r0 = rows((0, note(C4, 1, 0x40)))
     r1 = rows((0, note(C4 + 12, 1, 0x40)))
@@ -818,6 +845,9 @@ CASES = {
     "retrig_mem": case_retrig_mem,
     "volcol_d0": case_volcol_d0,
     "order_restart": case_order_restart,
+    "orders_empty": case_orders_empty,
+    "keymap_bad": case_keymap_bad,
+    "transpose_limit": case_transpose_limit,
     "invalid_order": case_invalid_order,
     "broken_instrument": case_broken_instrument,
     "short_instrument": case_short_instrument,
