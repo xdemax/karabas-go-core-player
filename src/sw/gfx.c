@@ -4,21 +4,6 @@
 
 static volatile uint8_t *fb = FB0;
 
-/* The drawing of one panel is longer than an audio tick of the FPGA players,
- * so the paint yields to the player every couple of milliseconds: the main
- * loop cannot do it while it is inside a gfx call.  Set by the player (the
- * fmt_service hook); NULL when nothing plays. */
-static void (*idle_hook)(void);
-static uint32_t idle_ms;
-void gfx_idle(void (*fn)(void)) { idle_hook = fn; idle_ms = R_MS; }
-/* one explicit slice, for a caller that knows it is about to block (the
- * vertical-blank wait of the buffer swap): ignores the 2 ms interval */
-void gfx_yield(void) { if (idle_hook) { idle_ms = R_MS; idle_hook(); } }
-static inline void yield_now(void) {
-  if (!idle_hook) return;
-  uint32_t now = R_MS;
-  if ((uint32_t)(now - idle_ms) >= 2u) { idle_ms = now; idle_hook(); }
-}
 static int bank = 0;             // the frame buffer drawn into = the palette bank its colours go to
 
 // the palette of each buffer: entries handed out as they are asked for, a colour (or a ramp) once
@@ -103,9 +88,7 @@ void gfx_fill(int x, int y, int w, int h, uint8_t c) {
   if (x + w > FB_W) w = FB_W - x;
   if (y + h > FB_H) h = FB_H - y;
   if (w <= 0 || h <= 0) return;
-  yield_now();
   for (int j = 0; j < h; j++) {
-    if (!(j & 7)) yield_now();
     volatile uint8_t *p = fb + (y + j) * FB_W + x;
     int yy = y + j;
     if (keep_on && yy >= keep_y0 && yy < keep_y1 && x < keep_x1 && x + w > keep_x0) {
@@ -202,11 +185,9 @@ void gfx_coverage(int x, int y, int w, int h, const uint8_t *cov4, ramp_t ramp) 
 }
 
 void gfx_text(const font_t *f, int x, int y, const char *s, ramp_t ramp) {
-  yield_now();
   while (*s) {
     const font_glyph_t *g = glyph(f, utf8_next(&s));
     if (!g) continue;
-    yield_now();
     if (g->w && g->h) gfx_coverage(x + g->x, y + g->y, g->w, g->h, f->bits + g->off, ramp);
     x += g->adv;
   }

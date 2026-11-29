@@ -28,6 +28,31 @@
 static browser_t br;
 static char msg[64] = "ready";
 static int playing = 0;
+
+// ---------------------------------------------------------------- the audio interrupt
+// The engine is serviced by the FPGA timer interrupt, never by the main loop: the screen
+// (a whole panel repaint, the vertical-blank wait of the buffer swap, an SD write) must not be
+// able to starve the sequencer - the notes would then come out in UI-frame bursts.
+volatile int audio_irq_on;
+void audio_irq(void) {
+  if (!(R_IRQ_STAT & 1u)) return;
+  R_IRQ_STAT = 1;                    // clear the pending flag (write 1)
+  if (audio_irq_on) fmt_service();
+  key_scan();                        // the keyboard is polled here, not by the GUI
+}
+static void audio_irq_start(void) { audio_irq_on = 1; }
+static void audio_irq_stop(void) { audio_irq_on = 0; }
+/* The timer interrupt runs for the whole life of the program: the keyboard is
+   scanned there too, so the screen never has to poll anything. */
+static void audio_irq_init(void) {
+  R_IRQ_CTRL = (240u << 8) | 1u;     // 48 kHz / 240 = 200 Hz: 5 ms granularity
+  R_IRQ_STAT = 1;
+}
+/* A format call that rewrites the engine state the interrupt is mixing from
+   (an engine start/stop, a seek, a pause) runs with the interrupt masked
+   (crt0.S: the CSR instructions are assembled there). */
+void irq_lock(void);
+void irq_unlock(void);
 static int playing_sd1 = 0;
 enum { PLAY_CTX_DIR = 0, PLAY_CTX_PLAYLIST = 1 };
 static int play_ctx;
@@ -128,8 +153,7 @@ static void view_fill(int audio) {
   if (!audio) {
     V.frame++;
     V.fb = (int) (R_FB & 1);
-    V.idle = playing ? fmt_service : NULL;
-    gfx_idle(V.idle);
+    V.idle = NULL;
     return;
   }
 
@@ -155,8 +179,7 @@ static void view_fill(int audio) {
 
   V.frame++;
   V.fb = (int) (R_FB & 1);
-  V.idle = playing ? fmt_service : NULL;
-  gfx_idle(V.idle);
+  V.idle = NULL;
 }
 
 static void draw_view(void) {
@@ -267,6 +290,7 @@ static int play_selected(void) {
   if (fs_open(full, &f) != 0) { status("can't open the file"); draw_view(); return 0; }
   uint32_t file_size = e->size ? e->size : (uint32_t) f_size(&f);
   play_ctx = br.playlist ? PLAY_CTX_PLAYLIST : PLAY_CTX_DIR;
+  audio_irq_stop();
   fmt_stop();
   playing = 0;
   status("sending...");
@@ -280,6 +304,7 @@ static int play_selected(void) {
     char lp[FS_PATH_MAX];
     { char *q = str_cpy(cur_path, full); (void) q; }
     playing = 1; info_loaded(); audio_reset_stats();
+    audio_irq_start();
     fmt_pause(0);                    /* a new track always starts playing */
     fmt_set_volume(volume_setting);
     mix_t0 = R_US; mix_w0 = audio_written(); mix_msg[0] = 0;
@@ -321,6 +346,7 @@ static int next_track(void) {
 // reset vector. crt0 clears .bss, main -> player_run re-initializes the SPI/SD/GFX/audio/formats.
 static void core_reset(void) __attribute__((noreturn));
 static void core_reset(void) {
+  audio_irq_stop();
   fmt_stop();
   browser_free(&br);
   browser_init(&br);
@@ -346,11 +372,17 @@ static void key(key_ev_t *e) {
     case K_UP: if (br.sel > 0) br.sel--; nav = 1; break;
     case K_DOWN: if (br.sel + 1 < br.nent) br.sel++; nav = 1; break;
     case K_LEFT:
-      if (playing && e->shift && fmt_seek(-5) == 0) { status("seek -5 s"); update_view(); return; }
+      if (playing && e->shift) {
+        irq_lock(); int r = fmt_seek(-5); irq_unlock();
+        if (r == 0) { status("seek -5 s"); update_view(); return; }
+      }
       /* fall through: not playing or seek unsupported */
     case K_PGUP: br.sel -= ROWS; if (br.sel < 0) br.sel = 0; nav = 1; break;
     case K_RIGHT:
-      if (playing && e->shift && fmt_seek(+5) == 0) { status("seek +5 s"); update_view(); return; }
+      if (playing && e->shift) {
+        irq_lock(); int r = fmt_seek(+5); irq_unlock();
+        if (r == 0) { status("seek +5 s"); update_view(); return; }
+      }
       /* fall through: not playing or seek unsupported */
     case K_PGDN: br.sel += ROWS; if (br.sel >= br.nent) br.sel = br.nent ? br.nent - 1 : 0; nav = 1; break;
     case K_HOME: br.sel = 0; nav = 1; break;
@@ -368,7 +400,7 @@ static void key(key_ev_t *e) {
     }
     case K_TAB: skin_next(); status(skin_name()); draw_view(); return;
     case K_SPACE: {
-      int p = fmt_pause(-1);
+      irq_lock(); int p = fmt_pause(-1); irq_unlock();
       status(p ? "paused" : "playing");
       update_view();
       return;
@@ -414,7 +446,7 @@ static void key(key_ev_t *e) {
       }
       return;
     case K_ESC:
-      if (playing) { fmt_stop(); playing = 0; playing_sd1 = 0; np_on = 0; info_reset(); status("stopped"); draw_view(); }
+      if (playing) { audio_irq_stop(); fmt_stop(); playing = 0; playing_sd1 = 0; np_on = 0; info_reset(); status("stopped"); draw_view(); }
       return;
     case K_BKSP: {
       int n = browser_up(&br, keep, playing ? fmt_service : NULL);
@@ -459,6 +491,7 @@ void player_run(void) {
   draw_view();
   spi_div(2);
   fmt_init();
+  audio_irq_init();
   {
     /* The OSD items of core.json are sent by the firmware as SYS SETVAL: one
        byte per "S" item in R_SW (S0 volume, S1 spec, S2 chan). */
@@ -502,7 +535,6 @@ void player_run(void) {
                           (uint8_t) k1, (uint8_t) (k1 >> 8), (uint8_t) (k1 >> 16) };
       for (int i = 0; i < 6; i++) if (keys[i] == K_F12) core_reset();
     }
-    fmt_service();
     {
       uint32_t sw = R_SW;
       if (sw != osd_sw_last) {

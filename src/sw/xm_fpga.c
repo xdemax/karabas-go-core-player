@@ -1942,7 +1942,6 @@ static void xm_hw_service(void)
   uint32_t now = R_US;
   int guard = 0;
 
-  if (R_IRQ_STAT & 1u) R_IRQ_STAT = 1;   /* the 0xB4 tick hint, polled */
   /* At most two sequencer ticks per service call: after a UI stall do not run
      a burst that would apply many ticks' effects at one instant. The main
      loop calls this often (the 0xB4 hint only reduces the latency). */
@@ -1998,8 +1997,6 @@ static void xm_hw_setup(void)
   }
   xm_hw_ready = 1;
   MIX_CTRL = 1;
-  R_IRQ_STAT = 1;
-  R_IRQ_CTRL = (960u << 8) | 1u;         /* 48 kHz / 960 = the 50 Hz hint */
 }
 
 static void xm_hw_stop(void)
@@ -2009,8 +2006,6 @@ static void xm_hw_stop(void)
   xm_hw_paused = 0;
   xm_hw_frames_seen = 0;
   MIX_CTRL = 0;
-  R_IRQ_CTRL = 0;
-  R_IRQ_STAT = 1;
 }
 
 static void xm_hw_pause(int on)

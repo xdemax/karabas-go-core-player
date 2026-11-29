@@ -1681,7 +1681,6 @@ static void s3m_hw_service(void)
   uint32_t now = R_US;
   int guard = 0;
 
-  if (R_IRQ_STAT & 1u) R_IRQ_STAT = 1;   /* the 0xB4 tick hint, polled */
   /* At most two sequencer ticks per service call: after a UI stall do not run
      a burst that would apply many ticks' effects at one instant. */
   while ((int32_t)(now - s3m_hw_next_us) >= 0 && guard++ < 2) {
@@ -1733,8 +1732,6 @@ static void s3m_hw_setup(void)
   }
   s3m_hw_ready = 1;
   MIX_CTRL = 1;
-  R_IRQ_STAT = 1;
-  R_IRQ_CTRL = (960u << 8) | 1u;         /* 48 kHz / 960 = the 50 Hz hint */
 }
 
 static void s3m_hw_stop(void)
@@ -1744,8 +1741,6 @@ static void s3m_hw_stop(void)
   s3m_hw_paused = 0;
   s3m_hw_frames_seen = 0;
   MIX_CTRL = 0;
-  R_IRQ_CTRL = 0;
-  R_IRQ_STAT = 1;
 }
 
 static void s3m_hw_pause(int on)
