@@ -1027,6 +1027,15 @@ static void row_start(it_player_t *p)
     }
 }
 
+/* SCx.  With kITSCxStopsSample the sample is stopped (Snd_fx.cpp NoteCut with
+ * cutSample); with the behaviours reset only the volume is cleared, so a later
+ * volume command brings the note back. */
+static void note_cut(it_player_t *p, it_chn_t *ch)
+{
+    if (BEH(p)->scx_stop) { if (ch->vidx >= 0) vox_kill(p, ch->vidx); }
+    else ch->vol = 0;
+}
+
 static void tick_channels(it_player_t *p, unsigned tick)
 {
     unsigned ci;
@@ -1037,14 +1046,14 @@ static void tick_channels(it_player_t *p, unsigned tick)
             if ((p->present[ci >> 5] >> (ci & 31u)) & 1u) {
                 if (!ch->nd_pending) {
                     chn_note(p, ci, &p->cells[ci]); volcol(p, ci, 1);
-                    if (ch->cut0 && ch->vidx >= 0) vox_kill(p, ch->vidx);
+                    if (ch->cut0) note_cut(p, ch);
                 }
             }
         } else {
             if (ch->nd_pending && tick == ch->nd_tick) {
                 chn_note(p, ci, &ch->nd_cell); volcol(p, ci, 1); ch->nd_pending = 0;
             } else if (ch->has_vcol) volcol(p, ci, 0);
-            if (ch->cut_tick && tick == ch->cut_tick && ch->vidx >= 0) vox_kill(p, ch->vidx);
+            if (ch->cut_tick && tick == ch->cut_tick) note_cut(p, ch);
         }
         if (ch->cmd) chn_fx(p, ci, tick);
     }

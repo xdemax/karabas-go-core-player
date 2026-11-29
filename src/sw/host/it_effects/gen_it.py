@@ -929,6 +929,27 @@ def case_mpt_vcol_mem():
 CASES.update({"vcol_mem": case_vcol_mem, "mpt_vcol_mem": case_mpt_vcol_mem})
 
 
+def _scx(mpt):
+    m = It(mpt=mpt)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    m.cell(0, 2, 0, 0, 0, 0, 19, 0xC3)   # SC3: cut at tick 3
+    m.cell(0, 6, 0, 0, 0, 48)            # volume column: set volume 48
+    return m, dict(effect="after SCx a volume command restores (reset) or not (IT)",
+                   no_pitch=True, segments=[seg(0, 2), seg(6, 10)])
+
+
+def case_scx_stop():
+    return _scx(False)
+
+
+def case_mpt_scx():
+    return _scx(True)
+
+
+CASES.update({"scx_stop": case_scx_stop, "mpt_scx": case_mpt_scx})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--outdir", default="out")

@@ -99,7 +99,8 @@ chip_summer 1.254, Keijsig 0.988, 4.09K 1.008, lateq 0.976, Leo 0.997, GRD_Creek
 исключения (чанк `MPTS`, датированные Schism, BeRoTracker) будут менять поля,
 а не добавлять третью таблицу. Поля сейчас: `classic` (таблицы/шаги MOD),
 `vib_shift`/`vib_shift_old`/`vib_negate`, `trm_shift`, `pbr_hold`,
-`porta_clear`, `porta_reached`, `pan_restore`, `preamp_original`, `volcol_mem`.
+`porta_clear`, `porta_reached`, `pan_restore`, `preamp_original`, `volcol_mem`,
+`scx_stop`.
 Дальше сюда же добавятся `first_tick`, `scx`, `instr_noteoff`, `loop`,
 `nna_reset`, `env_reset`, `arp`, `offset`.
 
@@ -108,6 +109,12 @@ chip_summer 1.254, Keijsig 0.988, 4.09K 1.008, lateq 0.976, Leo 0.997, GRD_Creek
 один общий `nOldVolParam`, подставляемый до выполнения команды. Пары
 `vcol_mem`/`mpt_vcol_mem` (`a05` затем `e00`): в IT-ветке слайд питча не
 срабатывает (у него своя пустая память), в reset — срабатывает.
+
+`scx_stop` (kITSCxStopsSample) портирован: в IT-ветке `SCx` останавливает
+сэмпл (голос гасится), в reset-ветке только `volume = 0`, поэтому следующая
+команда громкости возвращает звук. Пары `scx_stop`/`mpt_scx`: после `SC3`
+команда громкости 48 возвращает звук только в reset-ветке (у эталона
+-26.7 дБ в обеих реализациях на своих местах).
 
 Попутно найдена ошибка: слайды питча из громкостной колонки были в 4 раза
 медленнее эталона — значение уже смещено на 2 бита, а `PortamentoDown`

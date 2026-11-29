@@ -234,14 +234,14 @@ static int it_decompress(const uint8_t *src, size_t srclen, void *dst,
  * portamento target cleared by notes and when reached, instrument panning is
  * temporary, MixLevels::Compatible. */
 const it_behaviour_t it_beh_it = {
-    0, 6, 5, 1, 32, 1, 1, 1, 1, 0, 1
+    0, 6, 5, 1, 32, 1, 1, 1, 1, 0, 1, 1
 };
 /* Everything reset (ModPlug Tracker / OpenMPT compatibility export):
  * classic tables and steps, depth >> 7 (>> 6 with old effects), panbrello
  * offset dropped at the end of the row, portamento target kept, instrument
  * panning sticks, MixLevels::Original. */
 const it_behaviour_t it_beh_mpt = {
-    1, 7, 6, 0, 64, 0, 0, 0, 0, 1, 0
+    1, 7, 6, 0, 64, 0, 0, 0, 0, 1, 0, 0
 };
 
 /* ======================================================================= */

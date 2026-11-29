@@ -259,6 +259,7 @@ typedef struct {
     uint8_t pan_restore;    /* kITDoNotOverrideChannelPan                    */
     uint8_t preamp_original;/* MixLevels::Original (ModPlug-made files)      */
     uint8_t volcol_mem;     /* kITVolColMemory: per-command vol-col memory   */
+    uint8_t scx_stop;       /* kITSCxStopsSample: SCx stops the sample       */
 } it_behaviour_t;
 
 /* ---- module ------------------------------------------------------------ */
