@@ -779,6 +779,12 @@ static void do_note_cell(xchan_t *c, int note, int inst) {
       c->notefade = 0;
     }
     c->note = note;
+    /* A new note restarts the vibrato/tremolo waveform unless the waveform
+       type has the "no retrigger" bit (Snd_fx.cpp:2212-2226: nVibratoPos = 0
+       when nVibratoType < 4, nTremoloPos = 0 likewise).  Without it the LFO
+       phase of every note depended on the previous one. */
+    if (!(c->vib_type & 4)) c->vib_pos = 0;
+    if (!(c->trem_type & 4)) c->trem_pos = 0;
     c->period = note_period(n0, c->rel, c->ft);
     /* kFT2PortaTargetNoReset: a plain note leaves the portamento target
        alone; only a 3xx/5xx note sets it (Snd_fx.cpp:2166) */

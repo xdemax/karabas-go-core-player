@@ -1,7 +1,7 @@
 {
     "id": "musicplayer",
     "name": "Music Player",
-    "build": "26112926",
+    "build": "26112931",
     "visible": true,
     "type": "osd",
     "order": 10,
