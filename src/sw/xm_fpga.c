@@ -3021,6 +3021,12 @@ static int parse_xm(uint32_t size) {
     X.ch[c].trem_type = 0;
   }
   parse_row();
+  /* The reference processes the row effects (Fxx tempo/speed included) before
+     it computes the length of the tick that follows (Sndmix.cpp:2126-2139:
+     ProcessRow() -> m_nSamplesPerTick = GetTickDuration()), so a command in
+     row 0 already governs the first tick.  Arm it here instead of before
+     parse_row(): otherwise the first row is one old-length tick short. */
+  tick_arm();
   X.active = 1;
   X.ended = 0;
   xm_dbg[0] = 0;

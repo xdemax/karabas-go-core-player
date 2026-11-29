@@ -83,6 +83,7 @@
 | C21 | Snd_fx.cpp:3448 | kFT2VolColMemory | есть | = |
 | C22 | Snd_fx.cpp:3126 | kFT2Tremor: инструмент сбрасывает tremor | есть | = |
 | C23 | Snd_fx.cpp:3024-3035 | kFT2KeyOff: Kxx по тику, K00 | ≈ | ≈ |
+| C25 | Sndmix.cpp:2126-2139 | длина тика считается после эффектов строки, Fxx в строке 0 действует на первый тик | `tick_arm()` после `parse_row()` в `fpga_xm_start`, кейс в `xm_test.c` | = |
 | C24 | Snd_fx.cpp:3519-3534 | kFT2VolColVibrato | есть | = |
 
 ### D. Микшер (Fastmix.cpp, Sndmix.cpp)

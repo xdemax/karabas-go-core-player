@@ -33,7 +33,7 @@ int src_read(play_src_t *s, uint32_t off, void *buf, uint32_t n, UINT *got) {
   return -1;
 }
 
-static uint32_t build_xm(uint8_t *b) {
+static uint32_t build_xm(uint8_t *b, int tempo_row0) {
   uint32_t p = 0;
   memcpy(b + p, "Extended Module: ", 17); p += 17;
   memcpy(b + p, "xtest", 5); memset(b + p + 5, 0, 15); p += 20;
@@ -47,8 +47,8 @@ static uint32_t build_xm(uint8_t *b) {
   w16(b + p, 1); p += 2;              // patterns
   w16(b + p, 1); p += 2;              // instruments
   w16(b + p, 1); p += 2;              // linear
-  w16(b + p, 6); p += 2;              // speed
-  w16(b + p, 125); p += 2;            // bpm
+  w16(b + p, tempo_row0 ? 4 : 6); p += 2;   // speed
+  w16(b + p, tempo_row0 ? 250 : 125); p += 2; // bpm
   memset(b + p, 0, 256); p += 256;
 
   // one pattern, one row, two cells (C-4 and G-4)
@@ -57,7 +57,9 @@ static uint32_t build_xm(uint8_t *b) {
   w16(b + p, 1); p += 2;
   w16(b + p, 10); p += 2;
   b[p++] = 49; b[p++] = 1; b[p++] = 0; b[p++] = 0; b[p++] = 0;
-  b[p++] = 56; b[p++] = 1; b[p++] = 0; b[p++] = 0; b[p++] = 0;
+  // the tempo variant carries F7D in the second cell (tempo 125 from the 250 header)
+  b[p++] = 56; b[p++] = 1; b[p++] = 0; b[p++] = tempo_row0 ? 0x0F : 0;
+  b[p++] = tempo_row0 ? 0x7D : 0;
 
   // sample: a 64-byte square wave (32 positive, 32 negative), delta encoded, forward loop 0..32
   uint8_t sample[64];
@@ -90,7 +92,7 @@ static uint32_t build_xm(uint8_t *b) {
 
 int main(void) {
   static uint8_t buf[2048];
-  uint32_t n = build_xm(buf);
+  uint32_t n = build_xm(buf, 0);
   play_src_t s = { NULL, buf };
 
   if (fpga_xm_start(&s, n, NULL) != 0) { FAIL("start: %s", fpga_xm_error()); return 1; }
@@ -146,6 +148,26 @@ int main(void) {
 
   fpga_xm_stop();
   if (fpga_xm_active()) FAIL("still active after stop");
+
+  // The reference processes the row effects before it computes the tick length
+  // (Sndmix.cpp:2126-2139), so F7D in row 0 governs the first tick: with the
+  // 250 BPM header and speed 4 the row is 4 * 960 = 3840 frames, not 3360.
+  {
+    static uint8_t tbuf[2048];
+    uint32_t tn = build_xm(tbuf, 1);
+    play_src_t ts = { NULL, tbuf };
+    outn = 0;
+    if (fpga_xm_start(&ts, tn, NULL) != 0) FAIL("tempo start: %s", fpga_xm_error());
+    uint32_t tc = 0, tt = 0;
+    int guard2 = 0;
+    fpga_xm_position(&tc, &tt);
+    while (tc == 0 && guard2++ < 100) {
+      fpga_xm_service();
+      fpga_xm_position(&tc, &tt);
+    }
+    if (outn != 3840) FAIL("first row with F7D in row 0: %d frames, want 3840", outn);
+    fpga_xm_stop();
+  }
 
   uint8_t bad[40];
   memset(bad, 0, sizeof bad);
