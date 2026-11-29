@@ -79,7 +79,7 @@ typedef struct {
     int16_t  pbr_off;                    /* panbrello offset held between rows */
     int8_t   pbr_rnd;                    /* sample-and-hold random value     */
     uint8_t  restore_pan, restore_surround, has_restore;
-    uint8_t  ftick;                      /* this tick is the "first tick"    */
+    uint8_t  ftick, t0;                  /* this tick is the "first tick"    */
     uint8_t  m_vold;                     /* shared volume-column memory (nOldVolParam) */  /* kITDoNotOverrideChannelPan */
     uint8_t  tremor_mute;
 } it_chn_t;

@@ -803,7 +803,7 @@ static void chn_fx(it_player_t *p, unsigned ci, unsigned tick)
 {
     it_chn_t *ch = &p->chn[ci];
     unsigned prm = ch->param, hi = prm >> 4, lo = prm & 15u;
-    int t0 = (tick == 0) || ch->ftick;
+    int t0 = ((tick == 0) && !(BEH(p)->first_tick_delay && ch->nd_pending)) || ch->ftick;
 
     switch (ch->cmd) {
     case 1:  if (t0 && prm) p->speed = (uint8_t)prm; break;                       /* A */
@@ -1072,7 +1072,8 @@ static void tick_channels(it_player_t *p, unsigned tick)
         if (tick == 0) {
             if ((p->present[ci >> 5] >> (ci & 31u)) & 1u) {
                 if (!ch->nd_pending) {
-                    chn_note(p, ci, &p->cells[ci]); volcol(p, ci, 1);
+                    chn_note(p, ci, &p->cells[ci]); /* with a delayed note (SDx) tick 0 is not a first tick for IT files */
+                volcol(p, ci, !(BEH(p)->first_tick_delay && ch->nd_pending));
                     if (ch->cut0) note_cut(p, ch);
                 }
             }

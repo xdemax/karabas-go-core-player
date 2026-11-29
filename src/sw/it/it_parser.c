@@ -737,14 +737,15 @@ int it_load(const uint8_t *f, size_t size, it_arena_t *meta, it_arena_t *pcm,
     /* Tracker detection (Load_it.cpp:455-530, 700-745, 1214-1241).  Files made
      * by ModPlug Tracker or by OpenMPT in compatibility mode are played with
      * MixLevels::Original and with every IT play behaviour reset, which changes
-     * both the pre-amp and several playback quirks.  The conditions are ported
-     * verbatim; the BeRoTracker test needs the plugin chunk scan and is the one
-     * part not implemented yet (see docs/IT_PORT.md). */
+     * both the pre-amp and several playback quirks.  Only the detections that
+     * the reference performs BEFORE the reset (Load_it.cpp:455-530 and the
+     * tracker switch at :724) can trigger it: the branches for the old
+     * 0x0202/0x0200 and 0x0214/0x0200 headers sit at :1236-1263, i.e. after
+     * the reset, so those files keep the IT behaviours.  The BeRoTracker test
+     * needs the plugin chunk scan and is the one part not implemented yet. */
     {
         const uint8_t *res = f + 0x3C;
         uint32_t r32 = U32(res);
-        uint32_t pat0 = m->patnum ? U32(f + tab + 4u * ((size_t)m->insnum + m->smpnum)) : 0;
-        uint32_t smp0 = m->smpnum ? U32(f + tab + 4u * m->insnum) : 0;
         int mpt = 0;
         if ((m->cwt & 0xF000u) == 0x5000u) {
             mpt = memcmp(res, "OMPT", 4) == 0;
@@ -754,11 +755,6 @@ int it_load(const uint8_t *f, size_t size, it_arena_t *meta, it_arena_t *pcm,
             mpt = 1;
         } else if (m->cwt == 0x0300 && m->cmwt == 0x0300 && r32 == 0 &&
                    m->ordnum == 256 && m->sep == 128 && m->pwd == 0) {
-            mpt = 1;
-        } else if (m->cwt == 0x0202 && m->cmwt == 0x0200 && f[0x1E] == 0 && f[0x1F] == 0 &&
-                   r32 == 0 && pat0 && smp0 && pat0 < smp0) {
-            mpt = 1;
-        } else if (m->cwt == 0x0214 && m->cmwt == 0x0200 && f[0x1E] == 0 && f[0x1F] == 0 && r32 == 0) {
             mpt = 1;
         } else if (m->cwt == 0x0217 && m->cmwt == 0x0200 && r32 == 0) {
             mpt = 1;
