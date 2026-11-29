@@ -168,3 +168,29 @@ LUT 11 343 / 15 032 = 75 %, FF 27 %, BRAM 49/52 = 94 %. Широкая асин�
 *регистровым* чтением (1 такт задержки на 0x114), глубина 256 кадров = 8 Кбит;
 `audio_tap_drain()` читает адресный регистр, ждёт такт, затем данные. После
 этого собирать только Go, проверять `Timing Score: 0`, затем mini/minig.
+
+## Что дальше (точные места эталона)
+
+Остались переключатели из `Sndfile.cpp:1176-1235` (полный список IT-квирков),
+для каждого нужно: поле в `it_behaviour_t`, ветка, пара кейсов `X` / `mpt_X`.
+
+1. `kITInstrWithNoteOff` / `kITInstrWithNoteOffOldEffects` — инструмент рядом с
+   note-off/note-cut/note-fade: таблица OldFx x CompatGxx (`Snd_fx.cpp:3138-3150`),
+   также `:452`, `:1221`, `:1998`, `:3320`.
+2. `kITPatternLoopWithJumps` / `kITPatternLoopBreak` / `kITPatternLoopTargetReset`
+   — `SBx` вместе с `Bxx`/`Cxx` и сброс цели петли (`Snd_fx.cpp:3186-3200`, `:6511`).
+3. `kITNNAReset`, `kITEnvelopeReset`, `kITDCTBehaviour` — сброс NNA/огибающих
+   при смене инструмента, DCT/DCA.
+4. `kITArpeggio` — арпеджио по нотам против периодного (`Sndmix.cpp:ProcessArpeggio`).
+5. `kITOffset` / `kITOffsetWithInstrNumber` — память `Oxx`/`SAx` и ретриггер
+   (`Snd_fx.cpp` SampleOffset), сейчас у нас упрощённо.
+6. `kITPortaMemoryShare` / `kITDoublePortamentoSlides` — общая память `Gxx` с
+   `Exx/Fxx` при CompatGxx, `Lxx`.
+7. `kITPingPongMode` / `kITPingPongNoReset`, `kITShortSampleRetrig`,
+   `kITNoSustainOnPortamento`, `kITResetFilterOnPortaSmpChange`.
+
+Известные отличия, которые не являются недоделкой порта:
+- миксер: у нас целочисленный FPGA (nearest/linear), у эталона float с
+  8-точечной интерполяцией и рампами 363/952 мкс — отсюда предел точности
+  сравнения (0.01-0.03 дБ), а не из секвенсора;
+- `mpt_vibrato` r4 — 9.3 цента по медиане, размах сходится.
