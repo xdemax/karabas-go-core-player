@@ -34,7 +34,9 @@ static int playing = 0;
 // (a whole panel repaint, the vertical-blank wait of the buffer swap, an SD write) must not be
 // able to starve the sequencer - the notes would then come out in UI-frame bursts.
 volatile int audio_irq_on;
+volatile uint32_t audio_irq_count;
 void audio_irq(void) {
+  audio_irq_count++;
   if (!(R_IRQ_STAT & 1u)) return;
   R_IRQ_STAT = 1;                    // clear the pending flag (write 1)
   if (audio_irq_on) fmt_service();
@@ -536,6 +538,14 @@ void player_run(void) {
       for (int i = 0; i < 6; i++) if (keys[i] == K_F12) core_reset();
     }
     {
+      /* Diagnostic fallback: if the timer interrupt is not being taken (this
+         VexRiscv build may ignore MEIP), keep the old behaviour instead of a
+         dead player, and count it for the footer. */
+      static uint32_t seen, t0;
+      if (audio_irq_count != seen) { seen = audio_irq_count; t0 = R_US; }
+      else if ((uint32_t) (R_US - t0) > 200000u) { fmt_service(); key_scan(); }
+    }
+    {
       uint32_t sw = R_SW;
       if (sw != osd_sw_last) {
         int v = (int) (sw & 0xFFu), sp = (int) ((sw >> 8) & 0xFFu);
@@ -581,10 +591,12 @@ void player_run(void) {
         plog_str("\r\n");
         plog_flush();
       }
-      char b[40], *q = str_cpy(b, "MIX ");
+      char b[56], *q = str_cpy(b, "MIX ");
       q = u2s(q, wr, 0);
       q = str_cpy(q, " U");
-      u2s(q, audio_under(), 0);
+      q = u2s(q, audio_under(), 0);
+      q = str_cpy(q, " I");
+      q = u2s(q, audio_irq_count, 0);
       str_ncpy(mix_msg, b, sizeof(mix_msg));
     }
     // While a list key is held the player panel refreshes slowly (5 Hz); after the key is
