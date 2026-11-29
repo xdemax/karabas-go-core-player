@@ -1902,7 +1902,9 @@ static uint32_t xm_hw_tick_q(void)
 static uint32_t xm_hw_played(void)
 {
   uint32_t delta = MIX_FRAMES - xm_hw_frames_seen;
-  if (delta > xm_hw_frames + 2u && xm_hw_late < 0xFFFFu) xm_hw_late++;
+  /* One service call can only be as punctual as the main loop calls it; a few
+     milliseconds of jitter is not "late".  Count half a tick. */
+  if (delta > xm_hw_frames + (xm_hw_frames >> 1) && xm_hw_late < 0xFFFFu) xm_hw_late++;
   xm_hw_frames_seen += delta;
   return delta;
 }
@@ -1943,10 +1945,18 @@ static void xm_hw_tick(void)
   xm_hw_frac_us %= 48000u;
 }
 
+static uint32_t xm_hw_late_us;          /* the worst lateness of a tick, us */
+
 static void xm_hw_service(void)
 {
   uint32_t now = R_US;
   int guard = 0;
+
+  /* how much the sequencer was behind its own schedule when it ran */
+  {
+    int32_t d = (int32_t) (now - xm_hw_next_us);
+    if (d > 0 && (uint32_t) d > xm_hw_late_us) xm_hw_late_us = (uint32_t) d;
+  }
 
   /* At most two sequencer ticks per service call: after a UI stall do not run
      a burst that would apply many ticks' effects at one instant. The main
@@ -2675,7 +2685,8 @@ void fpga_xm_service(void) {
         *q++ = ' '; *q++ = 'g'; q = dbg_u(q, xm_svc_gap_us / 1000u);
         *q++ = (char) (xm_gap_phase ? xm_gap_phase : '?');
         *q++ = ' '; *q++ = 's'; q = dbg_u(q, xm_svc_dur_us / 1000u);
-        xm_svc_gap_us = 0; xm_svc_dur_us = 0; xm_gap_phase = 0;
+        *q++ = ' '; *q++ = 't'; q = dbg_u(q, xm_hw_late_us / 1000u);
+        xm_svc_gap_us = 0; xm_svc_dur_us = 0; xm_gap_phase = 0; xm_hw_late_us = 0;
       } else if (xm_hw_reason) {
         *q++ = ' '; *q++ = 'r'; q = dbg_u(q, xm_hw_reason);
       }
