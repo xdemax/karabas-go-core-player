@@ -235,13 +235,17 @@ def balance(l, r):
 
 def align_lag(ours, ref):
     """Our renderer starts row 0 one tick (960 samples) late.  Find the
-    offset from the first onset, falling back to envelope correlation."""
+    offset from the first onset, falling back to envelope correlation.
+    The mono sum is used so that hard-panned material still aligns."""
+    def mono(x):
+        return [l + r for l, r in zip(x[0], x[1])]
+    om, rm = mono(ours), mono(ref)
     def onset(x):
         for i, v in enumerate(x):
             if abs(v) > 300.0:
                 return i
         return -1
-    oo, ro = onset(ours[0]), onset(ref[0])
+    oo, ro = onset(om), onset(rm)
     if oo >= 0 and ro >= 0 and abs(oo - ro) < 4800:
         return oo - ro
     # envelope correlation, +/- 80 ms
@@ -249,7 +253,7 @@ def align_lag(ours, ref):
         step = 64
         return [sum(abs(v) for v in x[i:i + step])
                 for i in range(0, min(len(x), 48000), step)]
-    eo, er = env(ours[0]), env(ref[0])
+    eo, er = env(om), env(rm)
     best, bl = -1.0, 0
     for lag in range(-60, 61):
         s = 0.0
@@ -272,6 +276,7 @@ def main():
     ap.add_argument("--rms-tol", type=float, default=2.0)
     ap.add_argument("--cents-tol", type=float, default=17.0)
     ap.add_argument("--bal-tol", type=float, default=8.0)
+    ap.add_argument("--cents-tol-override", type=float, default=None)
     ap.add_argument("--csv")
     ap.add_argument("--gain-only", action="store_true")
     a = ap.parse_args()
@@ -305,8 +310,15 @@ def main():
         segs = info.get("segments") or []
     if not segs:
         segs = [{"row": "all", "start": 0, "end": n}]
-    if info is not None and info.get("rms_tol") is not None:
-        rms_tol = float(info["rms_tol"])
+    cents_tol = a.cents_tol
+    bal_tol = a.bal_tol
+    if info is not None:
+        if info.get("rms_tol") is not None:
+            rms_tol = float(info["rms_tol"])
+        if info.get("cents_tol") is not None:
+            cents_tol = float(info["cents_tol"])
+        if info.get("bal_tol") is not None:
+            bal_tol = float(info["bal_tol"])
 
     out = []
     out.append("  %-10s %8s %8s %7s %8s %8s %7s %8s  %s" %
@@ -329,6 +341,8 @@ def main():
         om, rm = rms(so_l + so_r), rms(sr_l + sr_r)
         odb, rdb = db(om), db(rm)
         ddb = odb - rdb - a.gain_db
+        if om < 32.8 and rm < 32.8:
+            ddb = 0.0          # both silent: no meaningful level difference
         op, omin, omax = pitch_stats(so_l, 48000)
         rp, rmin, rmax = pitch_stats(sr_l, 48000)
         cents = 1200.0 * math.log2(op / rp) if op > 0 and rp > 0 else 0.0
@@ -348,9 +362,9 @@ def main():
             if abs(ddb) > rms_tol:
                 bad.append("rms")
             gated = (omax > omin * 1.8) and omin > 0
-            if (not (info and info.get("no_pitch"))) and op > 0 and rp > 0 and abs(cents) > (35.0 if gated else a.cents_tol):
+            if (not (info and info.get("no_pitch"))) and op > 0 and rp > 0 and abs(cents) > (35.0 if gated else cents_tol):
                 bad.append("pitch")
-            if abs(bd) > a.bal_tol:
+            if abs(bd) > bal_tol:
                 bad.append("bal")
             if oclip != rclip:
                 bad.append("clip")

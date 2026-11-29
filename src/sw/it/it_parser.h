@@ -24,6 +24,10 @@ extern "C" {
 /* ---- limits ---------------------------------------------------------- */
 #define IT_MAX_CHANNELS   64
 #define IT_MAX_ORDERS     256
+/* IT instruments carry a 120-note keyboard, but a pattern note byte may be
+ * up to 0x7F: the reference's Keyboard[] has NOTE_MAX (128) entries and the
+ * remaining ones stay empty (no sample). */
+#define IT_KEY_NOTES 128
 #define IT_MAX_INSTR      255
 #define IT_MAX_SAMPLES    4000
 #define IT_MAX_PATTERNS   4000
@@ -170,8 +174,8 @@ typedef struct {
     uint8_t  mch, mpr;
     uint16_t mbank;
     uint16_t trkvers;
-    uint8_t  kb_note[120];  /* note remap                                 */
-    uint8_t  kb_smp[120];   /* 1-based sample, 0 = none                   */
+    uint8_t  kb_note[IT_KEY_NOTES];  /* note remap                         */
+    uint8_t  kb_smp[IT_KEY_NOTES];   /* 1-based sample, 0 = none           */
     it_env_t vol, pan, pitch;
 } it_instrument_t;
 

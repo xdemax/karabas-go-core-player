@@ -36,7 +36,7 @@ def sine(n, amp=100, period=64):
 class Sample:
     def __init__(self, vals, name="smp", loop_start=0, loop_len=None, vol=64,
                  c5=8363, signed=True, bits=8, delta=False, sustain=None,
-                 pan=None, gvl=64):
+                 pan=None, gvl=64, vib=None, cvt_extra=0):
         self.vals = vals
         self.name = name
         self.loop_start = loop_start
@@ -49,11 +49,14 @@ class Sample:
         self.sustain = sustain        # (start, end) or None
         self.pan = pan                # 0..64 with the enable bit, or None
         self.gvl = gvl
+        self.vib = vib or (0, 0, 0, 0)  # vis, vid, vir, vit
+        self.cvt_extra = cvt_extra
 
 
 class Instrument:
     def __init__(self, name="ins", keyboard=None, fadeout=0, nna=0, dct=0, dca=0,
-                 volenv=None, panenv=None, pitchenv=None, gbv=128, dfp=32):
+                 volenv=None, panenv=None, pitchenv=None, gbv=128, dfp=32,
+                 note_map=None):
         self.name = name
         # keyboard[note 0..119] -> sample number (1-based), 0 = no sample
         self.keyboard = keyboard or {}
@@ -64,6 +67,7 @@ class Instrument:
         self.envs = [volenv, panenv, pitchenv]
         self.gbv = gbv
         self.dfp = dfp
+        self.note_map = note_map or {}   # pressed note -> note to play
 
 
 def envelope(nodes, flags=1, loop=None, sustain=None):
@@ -124,8 +128,12 @@ class It:
         cvt = 0x01 if s.signed else 0
         if s.delta:
             cvt |= 0x04
+        cvt |= s.cvt_extra
         d.append(cvt)
-        d.append(s.pan if s.pan is not None else (0 | 0x80))
+        # bit 7 = "use this pan"; without it the channel pan applies.  A real
+        # IT sample usually has the bit clear, so default to centre with the
+        # bit clear.
+        d.append(s.pan if s.pan is not None else 32)
         d += struct.pack("<I", len(s.vals))
         d += struct.pack("<I", s.loop_start)
         d += struct.pack("<I", s.loop_start + s.loop_len if s.loop_len else 0)
@@ -134,7 +142,7 @@ class It:
         d += struct.pack("<I", sus[0])
         d += struct.pack("<I", sus[1])
         d += b"\0\0\0\0"                  # samplepointer, patched later
-        d += bytes([0, 0, 0, 0])          # auto-vibrato vis/vid/vir/vit
+        d += bytes(s.vib)                 # auto-vibrato vis/vid/vir/vit
         assert len(d) == 80, len(d)
         return d
 
@@ -151,7 +159,8 @@ class It:
         d.append(sus[0]); d.append(sus[1])
         for i in range(25):
             t, v = nodes[i] if i < len(nodes) else (0, 0)
-            d += struct.pack("<Bh", t if t < 0x8000 else 0x7FFF, v)
+            # ITEnvelope::Node = { int8 value; uint16le tick; } (3 bytes packed)
+            d += bytes([v & 0xFF]) + struct.pack("<H", t if t < 0x10000 else 0xFFFF)
         d.append(0)
         assert len(d) == 82, len(d)
         return bytes(d)
@@ -172,9 +181,12 @@ class It:
         d += ins.name.encode("ascii")[:25].ljust(26, b"\0")
         d += bytes([0, 0, 0, 0])          # ifc, ifr, mch, mpr
         d += b"\0\0"                      # mbank
+        # keyboard[i]: note->sample map, 2 bytes per entry:
+        # byte 0 = note to play (0xFF = same as pressed), byte 1 = sample
         kb = bytearray(240)
         for n, smp in ins.keyboard.items():
-            kb[n * 2] = smp
+            kb[n * 2] = ins.note_map.get(n, n) if n < 120 else 0xFF
+            kb[n * 2 + 1] = smp
         d += kb
         for e in ins.envs:
             d += self.env_bytes(e)
@@ -401,6 +413,238 @@ CASES = {
 }
 
 
+def case_pan_left():
+    m = It(); m.chnpan[0] = 0
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    return m, dict(effect="channel pan 0 (hard left)", segments=[seg(0, 2), seg(2, 4)])
+
+
+def case_pan_right():
+    m = It(); m.chnpan[0] = 64
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    return m, dict(effect="channel pan 64 (hard right)", segments=[seg(0, 2), seg(2, 4)])
+
+
+def case_surround():
+    m = It(); m.chnpan[0] = 100
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    return m, dict(effect="channel pan 100 (surround)", segments=[seg(0, 2), seg(2, 4)])
+
+
+def case_chnvol():
+    m = It(); m.chnvol[0] = 32
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    return m, dict(effect="channel volume 32 of 64", segments=[seg(0, 2), seg(2, 4)])
+
+
+def case_gvol():
+    m = It(gv=64)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    return m, dict(effect="global volume 64 of 128", segments=[seg(0, 2), seg(2, 4)])
+
+
+def case_smp_gvl():
+    m = It()
+    s = m.sample(sine(512, 90, 64), loop_len=512, gvl=32)
+    m.cell(0, 0, 0, note(0), s)
+    return m, dict(effect="sample global volume 32 of 64", segments=[seg(0, 2), seg(2, 4)])
+
+
+def case_tempo():
+    m = It()
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    for r in range(0, 32, 2):
+        m.cell(0, r, 0, note(0), s)
+    m.cell(0, 8, 0, 0, 0, 0, 20, 200)      # Txx 200: rows become shorter
+    return m, dict(effect="Txx tempo 125 -> 200 at row 8",
+                   segments=[seg(0, 8), seg(8, 16), seg(16, 24)])
+
+
+def case_speed():
+    m = It()
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    for r in range(0, 32, 2):
+        m.cell(0, r, 0, note(0), s)
+    m.cell(0, 8, 0, 0, 0, 0, 1, 2)         # Axy speed 2: rows 3x faster
+    return m, dict(effect="Axx speed 6 -> 2 at row 8",
+                   segments=[seg(0, 8), seg(8, 16), seg(16, 24)])
+
+
+def case_note_cut():
+    m = It()
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    for r in range(0, 32, 4):
+        m.cell(0, r, 0, note(0), s)
+    for r in range(2, 32, 4):
+        m.cell(0, r, 0, 0xFE)              # note cut
+    return m, dict(effect="note cut (0xFE) two rows after each note",
+                   segments=[seg(0, 4), seg(4, 8), seg(8, 12)])
+
+
+def case_note_fade():
+    m = It(instrument_mode=True)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    ins = m.instrument(keyboard={NOTE_C5: s}, fadeout=64)
+    m.cell(0, 0, 0, note(0), ins)
+    m.cell(0, 4, 0, 0xFC)                  # note fade (0xFD is ignored in IT)
+    return m, dict(effect="note fade (0xFC) starts fadeout", segments=[seg(0, 4), seg(4, 8)])
+
+
+def case_note_fd_ignored():
+    m = It(instrument_mode=True)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    ins = m.instrument(keyboard={NOTE_C5: s}, fadeout=64)
+    m.cell(0, 0, 0, note(0), ins)
+    m.cell(0, 4, 0, 0xFD)                  # ignored in .it files
+    return m, dict(effect="0xFD note is ignored (Load_it.cpp:1104)",
+                   segments=[seg(0, 4), seg(4, 8)])
+
+
+def case_patloop():
+    m = It()
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    m.cell(0, 1, 0, 0, 0, 0, 19, 0xB0)     # SB0: loop start
+    m.cell(0, 3, 0, 0, 0, 0, 19, 0xB2)     # SB2: repeat twice
+    m.cell(0, 6, 0, note(12))
+    m.cell(0, 8, 0, note(7))
+    return m, dict(effect="SB0/SB2 pattern loop", segments=[seg(0, 4), seg(4, 8), seg(8, 10)])
+
+
+def case_vcol_fine():
+    m = It()
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    m.cell(0, 2, 0, 0, 0, 65 + 4)           # fine volume up
+    m.cell(0, 4, 0, 0, 0, 75 + 4)           # fine volume down
+    m.cell(0, 6, 0, 0, 0, 195)              # tone portamento speed
+    return m, dict(effect="volume column fine slides",
+                   segments=[seg(0, 2), seg(2, 4), seg(4, 6), seg(6, 10)])
+
+
+CASES.update({
+    "pan_left": case_pan_left, "pan_right": case_pan_right,
+    "surround": case_surround, "chnvol": case_chnvol, "gvol": case_gvol,
+    "smp_gvl": case_smp_gvl, "tempo": case_tempo, "speed": case_speed,
+    "note_cut": case_note_cut, "note_fade": case_note_fade,
+    "note_fd_ignored": case_note_fd_ignored,
+    "patloop": case_patloop, "vcol_fine": case_vcol_fine,
+})
+
+
+def _two_notes(ins_kw, second_row=4, second_note=None):
+    m = It(instrument_mode=True)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    ins = m.instrument(keyboard={NOTE_C5: s}, **ins_kw)
+    m.cell(0, 0, 0, note(0), ins)
+    m.cell(0, second_row, 0, note(second_note if second_note is not None else 0), ins)
+    return m
+
+
+def case_nna_continue():
+    m = _two_notes(dict(nna=1))
+    return m, dict(effect="NNA continue: old voice keeps playing",
+                   segments=[seg(0, 4), seg(4, 8)])
+
+
+def case_nna_fade():
+    m = _two_notes(dict(nna=3, fadeout=128))
+    return m, dict(effect="NNA fade: old voice fades out",
+                   segments=[seg(0, 4), seg(4, 8)])
+
+
+def case_dct_note():
+    m = _two_notes(dict(nna=1, dct=1, dca=0), second_row=4)
+    return m, dict(effect="DCT note: same note cuts instead of NNA",
+                   segments=[seg(0, 4), seg(4, 8)])
+
+
+def case_autovib():
+    m = It()
+    s = m.sample(sine(512, 90, 64), loop_len=512, vib=(16, 8, 0, 0))
+    m.cell(0, 0, 0, note(0), s)
+    return m, dict(effect="sample auto-vibrato (sine, rate 16, depth 8)",
+                   segments=[seg(2, 6), seg(6, 10)])
+
+
+def case_notemap():
+    m = It(instrument_mode=True)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    ins = m.instrument(keyboard={NOTE_C5: s}, note_map={NOTE_C5: NOTE_C5 + 12})
+    m.cell(0, 0, 0, note(0), ins)
+    return m, dict(effect="note map +12 semitones", segments=[seg(0, 3), seg(3, 6)])
+
+
+def case_inst_pan():
+    m = It(instrument_mode=True)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    ins = m.instrument(keyboard={NOTE_C5: s}, dfp=0x80 | 8)
+    m.cell(0, 0, 0, note(0), ins)
+    return m, dict(effect="instrument pan (DfP bit 7) = 8", segments=[seg(0, 3), seg(3, 6)])
+
+
+def case_smp_pan():
+    m = It()
+    s = m.sample(sine(512, 90, 64), loop_len=512, pan=0x80 | 56)
+    m.cell(0, 0, 0, note(0), s)
+    return m, dict(effect="sample pan (DfP bit 7) = 56", segments=[seg(0, 3), seg(3, 6)])
+
+
+def case_env_loop():
+    m = It(instrument_mode=True)
+    s = m.sample(sine(512, 90, 128), loop_len=512)
+    env = envelope([(0, 64), (64, 8), (128, 64)], flags=1 | 2, loop=(1, 2))
+    ins = m.instrument(keyboard={NOTE_C5: s}, volenv=env)
+    m.cell(0, 0, 0, note(0), ins)
+    return m, dict(effect="volume envelope loop 1..2", segments=[seg(0, 4), seg(4, 8), seg(8, 12)])
+
+
+def case_env_sustain():
+    m = It(instrument_mode=True)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    env = envelope([(0, 64), (64, 0)], flags=1 | 4, sustain=(0, 0))
+    ins = m.instrument(keyboard={NOTE_C5: s}, volenv=env)
+    m.cell(0, 0, 0, note(0), ins)
+    m.cell(0, 6, 0, 0xFF)
+    return m, dict(effect="volume envelope sustain held until key-off",
+                   segments=[seg(0, 6), seg(6, 10), seg(10, 14)])
+
+
+def case_env_pan():
+    m = It(instrument_mode=True)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    env = envelope([(0, -32), (32, 32)], flags=1)
+    ins = m.instrument(keyboard={NOTE_C5: s}, panenv=env)
+    m.cell(0, 0, 0, note(0), ins)
+    return m, dict(effect="pan envelope -32 -> +32", segments=[seg(0, 3), seg(3, 6)])
+
+
+def case_env_pitch():
+    m = It(instrument_mode=True)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    # pitch nodes are stored as value-32 (ITEnvelope offset 32 in
+    # ITTools.cpp:337), so raw 0 is the centre and raw 10 is +10/32 of max
+    env = envelope([(0, 0), (12, 10)], flags=1)
+    ins = m.instrument(keyboard={NOTE_C5: s}, pitchenv=env)
+    m.cell(0, 0, 0, note(0), ins)
+    return m, dict(effect="pitch envelope centre -> +10/32 (steady from row 2)",
+                   segments=[seg(2, 5), seg(5, 8)])
+
+
+CASES.update({
+    "nna_continue": case_nna_continue, "nna_fade": case_nna_fade,
+    "dct_note": case_dct_note, "autovib": case_autovib,
+    "notemap": case_notemap, "inst_pan": case_inst_pan, "smp_pan": case_smp_pan,
+    "env_loop": case_env_loop, "env_sustain": case_env_sustain,
+    "env_pan": case_env_pan, "env_pitch": case_env_pitch,
+})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--outdir", default="out")
@@ -421,6 +665,11 @@ def main():
         meta = dict(meta, name=name)
         meta.setdefault("no_pitch", False)
         meta.setdefault("repeat", False)
+        # the IT port aims at exact agreement with libopenmpt, so the
+        # tolerances are tight (the shared defaults are sized for XM)
+        meta.setdefault("rms_tol", 0.4)
+        meta.setdefault("cents_tol", 8.0)
+        meta.setdefault("bal_tol", 1.5)
         json.dump(meta, open(os.path.join(args.outdir, name + ".json"), "w"), indent=1)
 
 

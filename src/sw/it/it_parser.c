@@ -295,6 +295,7 @@ static int load_instrument(ctx_t *c, unsigned n /*0-based*/, uint32_t off)
         in->kb_note[i] = note > 119 ? (uint8_t)i : note;
         in->kb_smp[i]  = smp;
     }
+    for (; i < IT_KEY_NOTES; i++) { in->kb_note[i] = (uint8_t)i; in->kb_smp[i] = 0; }
 
     if (!c->m->old_instruments) {
         in->nna = p[0x11]; in->dct = p[0x12]; in->dca = p[0x13];

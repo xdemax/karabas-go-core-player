@@ -40,7 +40,7 @@ static int32_t note_pitch(const it_player_t *p, unsigned note, uint32_t c5)
        subtracts NOTE_MIN=1 before this formula). */
     uint64_t num;
     (void) p;
-    if (note > 119) note = 119;
+    if (note > 127) note = 127;
     if (!c5) c5 = 8363;
     num = (uint64_t) c5 * (it_lin_up[(note % 12) * 16] << (note / 12));
     return (int32_t) (num / (65536ull << 5));
@@ -433,10 +433,18 @@ static void apply_defaults(it_player_t *p, it_chn_t *ch, const it_sample_t *s, c
     int vol = s->vol, pan = -1;
     if (ins && ins->rv) vol += ((int)(rnd(p) % (2u * ins->rv + 1u)) - (int)ins->rv) * vol / 100;
     ch->vol = (uint8_t)clampi(vol, 0, 64);
-    /* IT: instrument DfP bit7 set = use instrument pan; sample DfP bit7 set
-       = use the sample's pan (MikMod load_it.c:701, OCP itplay.c:220). */
-    if (s->dfp & 0x80) pan = s->dfp & 0x7F;
-    if (ins && (ins->dfp & 0x80)) pan = ins->dfp & 0x7F;
+    /* ITTools.cpp:269-271 and ITSample::ConvertToMPT: the *instrument* DfP
+       bit 7 means "ignore panning" (INS_SETPANNING when clear), while the
+       *sample* bit 7 means "enable panning".  The instrument pan is applied
+       first, then the sample pan overrides it (Snd_fx.cpp:773-784). */
+    if (ins && !(ins->dfp & 0x80)) {
+        int ip = ins->dfp & 0x7F;
+        pan = ip > 64 ? 32 : ip;                 /* nPan > 256 -> centre */
+    }
+    if (s->dfp & 0x80) {
+        int sp = s->dfp & 0x7F;
+        pan = sp > 64 ? 32 : sp;
+    }
     if (pan >= 0) { ch->pan = (uint8_t)clampi(pan, 0, 64); ch->surround = 0; }
     if (ins && ins->rp)
         ch->pan = (uint8_t)clampi((int)ch->pan + (int)(rnd(p) % (2u * ins->rp + 1u)) - (int)ins->rp, 0, 64);
@@ -541,9 +549,14 @@ static void chn_note(it_player_t *p, unsigned ci, const it_cell_t *c)
         return;
     }
     n = c->note;
-    if (n < 120)        note_on(p, ci, n, set_def);
+    /* Load_it.cpp:1102 note mapping: bytes < 0x80 are notes (byte N plays at
+     * 2^((N-60)/12)), 0xFF key-off, 0xFE note cut, 0xFD is turned into
+     * NOTE_NONE for IT files (only MPTM keeps it as a fade), everything else
+     * above 0x80 is NOTE_FADE. */
+    if (n < 0x80)       note_on(p, ci, n, set_def);
     else if (n == 255)  { if (ch->vidx >= 0) voice_keyoff(p, ch->vidx); }
     else if (n == 254)  { if (ch->vidx >= 0) vox_kill(p, ch->vidx); }
+    else if (n == 253)  { }
     else                { if (ch->vidx >= 0) p->vox[ch->vidx].fadeflag = 1; }
 }
 
