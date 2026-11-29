@@ -1854,7 +1854,13 @@ static void xm_hw_advance(int frames)
       end = end_eff;
     }
     step = ch->step;
-    if (k) step &= ~((1u << k) - 1u);      /* word 1 = floor(step / 2^k) */
+    if (k) {
+      /* word 1 is (step + half) >> k (xm_hw_build), so the RTL advances by
+         that many decimated frames per output frame: the model must use the
+         same rounded value, not the truncated one, or the two drift apart */
+      uint32_t half = 1u << (k - 1);
+      step = ((step + half) >> k) << k;
+    }
     p = ch->pos + (uint64_t) step * (uint32_t) frames;
     idx = (uint32_t) (p >> 16);
     if (idx >= end) {
@@ -1880,6 +1886,21 @@ static uint32_t xm_hw_tick_q(void)
   return (uint32_t) tick_len() << 16;
 }
 
+/* Frames the engine played since the last tick, from its own counter (0xFC).
+ * The mixer runs on its own; the sequencer only decides when notes change.
+ * Every frame it played must reach the position model, otherwise the model
+ * stays behind the mixer and the next note's seek makes the mixer jump back
+ * (the same audio plays twice).  A stall of the CPU (UI, SD, display) makes
+ * the sequencer late - that is counted for the diagnostics - but the model
+ * still consumes the whole distance the engine covered. */
+static uint32_t xm_hw_played(void)
+{
+  uint32_t delta = MIX_FRAMES - xm_hw_frames_seen;
+  if (delta > xm_hw_frames + 2u && xm_hw_late < 0xFFFFu) xm_hw_late++;
+  xm_hw_frames_seen += delta;
+  return delta;
+}
+
 /* close the previous tick, run the sequencer, commit, schedule the next one */
 static void xm_hw_tick(void)
 {
@@ -1889,18 +1910,8 @@ static void xm_hw_tick(void)
   if (xm_hw_tick_open) {
     /* Advance by the frames the engine really accepted (0xFC), not by wall
        clock: a FIFO stall, a disabled mixer or a held frame then keeps the
-       software positions in step with the FPGA ones. During a UI stall do not
-       jump: at most one nominal tick of frames per processed tick. The rest
-       stays pending in frames_seen and is consumed by the next ticks. */
-    uint32_t delta = MIX_FRAMES - xm_hw_frames_seen;
-    uint32_t cap = xm_hw_frames + 2u;
-    /* more than one tick of audio since the last service: the CPU (UI, SD,
-       display) starved the sequencer, so the notes are late even though the
-       mixer keeps playing.  Counted for the device diagnostics. */
-    if (delta > cap && xm_hw_late < 0xFFFFu) xm_hw_late++;
-    if (delta > cap) delta = cap;
-    xm_hw_frames_seen += delta;
-    xm_hw_advance((int)delta);
+       software positions in step with the FPGA ones. */
+    xm_hw_advance((int) xm_hw_played());
   }
 
   for (i = 0; i < XM_HW_VOICES; i++) ppos[i] = X.ch[i].pos;

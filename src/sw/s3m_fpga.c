@@ -1626,6 +1626,17 @@ static uint32_t s3m_hw_tick_q(void)
   return (uint32_t)(((uint64_t)120000u << 16) / bpm);
 }
 
+/* Frames the engine played since the last tick (0xFC).  The mixer runs on its
+ * own; every frame it played must reach the position model, or the model stays
+ * behind and the next note's seek makes the mixer jump back (an audible
+ * repeat).  A CPU stall makes the sequencer late, not the positions. */
+static uint32_t s3m_hw_played(void)
+{
+  uint32_t delta = MIX_FRAMES - s3m_hw_frames_seen;
+  s3m_hw_frames_seen += delta;
+  return delta;
+}
+
 /* close the previous tick, run the sequencer, commit, schedule the next one */
 static void s3m_hw_tick(void)
 {
@@ -1636,13 +1647,8 @@ static void s3m_hw_tick(void)
   if (s3m_hw_tick_open) {
     /* Advance by the frames the engine really accepted (0xFC), not by wall
        clock: a FIFO stall, a disabled mixer or a held frame then keeps the
-       software positions in step with the FPGA ones. During a UI stall do not
-       jump: at most one nominal tick of frames per processed tick. */
-    uint32_t delta = MIX_FRAMES - s3m_hw_frames_seen;
-    uint32_t cap = s3m_hw_frames + 2u;
-    if (delta > cap) delta = cap;
-    s3m_hw_frames_seen += delta;
-    s3m_hw_advance((int)delta);
+       software positions in step with the FPGA ones. */
+    s3m_hw_advance((int) s3m_hw_played());
   }
 
   for (i = 0; i < S3M_HW_VOICES; i++) ppos[i] = m->vox[i].pos;

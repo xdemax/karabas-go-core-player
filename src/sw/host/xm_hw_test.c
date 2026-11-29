@@ -16,6 +16,10 @@ static int errors;
 #define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "FAIL: " __VA_ARGS__); \
                                        fprintf(stderr, "\n"); errors++; } } while (0)
 
+// the register window of the host build (mmio.h): the tests write MIX_FRAMES
+static uint32_t hregs[64];
+volatile uint32_t *host_reg(uint32_t off) { return &hregs[(off >> 2) & 63]; }
+
 static uint8_t *sdram;
 
 static void w16(uint8_t *p, uint16_t v) { p[0] = (uint8_t) v; p[1] = (uint8_t) (v >> 8); }
@@ -74,6 +78,24 @@ static int compat(void) { return xm_hw_compat_expand(); }
 
 int main(void)
 {
+  // A CPU stall must not leave the position model behind the mixer.  The
+  // engine keeps playing and reports every frame in MIX_FRAMES (0xFC); if the
+  // model consumes only one tick of them, the difference stays forever and the
+  // seek of the next note makes the mixer jump back - the audio repeats.
+  {
+    reset_fake();
+    memset(hregs, 0, sizeof(hregs));
+    xm_hw_frames = 960;
+    xm_hw_frames_seen = 0;
+    xm_hw_late = 0;
+    MIX_FRAMES = 30000;                      /* half a second of a UI stall */
+    CHECK(xm_hw_played() == 30000, "stall delta not consumed");
+    CHECK(xm_hw_frames_seen == 30000, "frames_seen %u after a stall", xm_hw_frames_seen);
+    CHECK(xm_hw_late == 1, "late counter %u", xm_hw_late);
+    MIX_FRAMES = 30960;                      /* the next nominal tick */
+    CHECK(xm_hw_played() == 960, "nominal delta wrong");
+    CHECK(xm_hw_frames_seen == 30960, "frames_seen %u after the next tick", xm_hw_frames_seen);
+  }
   // Q7.8 gain: lgain * og / 64, then the RTL >>1 storage
   CHECK(xm_hw_gain(64 * 127, 64) == 4064, "center gain %d", xm_hw_gain(64 * 127, 64));
   CHECK(xm_hw_gain(64 * 255, 64) == 8160, "left gain %d", xm_hw_gain(64 * 255, 64));
@@ -257,7 +279,8 @@ int main(void)
         cm->len = 16; cm->loop = 4; cm->llen = 8; cm->end = 12;
         cm->step = steps[si];
         cm->pos = 0;
-        step = steps[si] >> si;                     /* the RTL's word 1 */
+        /* the RTL's word 1: xm_hw_build rounds the decimated step */
+        step = (steps[si] + (si ? (1u << (si - 1)) : 0u)) >> si;
         for (f = 0; f < 20000; f++) {
           rtl += step;
           /* the model is already in decimated 16.16 frames */

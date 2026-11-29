@@ -9,6 +9,10 @@
 #include <stdint.h>
 #include <sys/mman.h>
 
+// the register window of the host build (mmio.h): the tests write MIX_FRAMES
+static uint32_t hregs[64];
+volatile uint32_t *host_reg(uint32_t off) { return &hregs[(off >> 2) & 63]; }
+
 // the static driver helpers must be visible
 #include "../s3m_fpga.c"
 
@@ -673,6 +677,18 @@ static void test_mix16(void)
 
 int main(void)
 {
+  // A CPU stall must not leave the position model behind the mixer (see the
+  // XM driver's test): the next note would seek the mixer backwards.
+  {
+    reset_fake();
+    s3m_hw_frames = 960;
+    s3m_hw_frames_seen = 0;
+    MIX_FRAMES = 30000;
+    CHECK(s3m_hw_played() == 30000, "stall delta not consumed");
+    CHECK(s3m_hw_frames_seen == 30000, "frames_seen %u after a stall", s3m_hw_frames_seen);
+    MIX_FRAMES = 30960;
+    CHECK(s3m_hw_played() == 960, "nominal delta wrong");
+  }
   s3m_mod.gvol = 64;
   s3m_mod.master_gain = 292;
   s3m_volume = 64;
