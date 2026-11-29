@@ -1,5 +1,8 @@
 // Full IT parser/replayer, using fastmix. MikMod remains available as the old path in fmt_it.
 #include <string.h>
+#ifdef HOST
+#include <stdio.h>
+#endif
 #include <stdio.h>
 #include "it_fpga.h"
 #include "it/it_parser.h"
@@ -669,6 +672,11 @@ int it_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress
       cfg.out_gain = 2 * mv;
     }
   }
+#ifdef HOST
+  fprintf(stderr, "GAIN preamp_orig=%d nch=%u mv=%u out_gain=%d\n",
+          it_mod.beh.preamp_original, (unsigned)it_mod.used_channels,
+          (unsigned)it_mod.mv, cfg.out_gain);
+#endif
   it_cfg = cfg;
   it_player_init(&it_pl, &it_mod, &it_cfg);
   it_len_loop = 0;
