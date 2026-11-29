@@ -3238,7 +3238,13 @@ void fpga_xm_audio(fmt_audio_t *o) {
        screen - the picture must not touch the sound, so the bands are the
        per-channel levels the tick already computed. */
     int chn = X.chn > 0 ? X.chn : 1;
-    for (int b = 0; b < FMT_BANDS; b++) o->bands[b] = X.vu[b * chn / FMT_BANDS];
+    /* map a channel level (0..255) into the analyzer's display window: the
+       skin subtracts 85 and scales by 255/85, so a silent channel is 85 (empty)
+       and a full one 170 (full bar) */
+    for (int b = 0; b < FMT_BANDS; b++) {
+      int vu = X.vu[b * chn / FMT_BANDS];
+      o->bands[b] = (uint8_t) (85 + vu * 85 / 255);
+    }
   } else
 #endif
   analysis_bands(o->bands, FMT_BANDS);
