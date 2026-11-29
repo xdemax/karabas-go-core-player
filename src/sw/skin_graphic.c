@@ -236,6 +236,7 @@ static void marquee_tick(const player_view_t *v) {
 static void draw_list_area(const player_view_t *v) {
   cur_font_step = v->font_step;
   gfx_fill(0, LIST_Y - 4, LEFT_W - 1, (BODY_Y + BODY_H) - (LIST_Y - 4), c_bg);
+  if (v->idle) v->idle();
   if (!v->nent) {
     gfx_text_center(&f20, LEFT_W / 2, 300, "no mod / xm / s3m / it files here", r_dim);
     return;
@@ -245,6 +246,7 @@ static void draw_list_area(const player_view_t *v) {
     int k = v->top + i;
     if (k >= v->nent) break;
     draw_row(v, k);
+    if (v->idle && (i & 1)) v->idle();   // refill the audio FIFO while the list is painted
   }
 }
 
@@ -519,6 +521,7 @@ static void update_channels(const player_view_t *v) {
      a block repaint. */
   if (per * bw + (per - 1) * gap > PW) { bw = 5; gap = 1; }
   for (int r = 0; r < rows; r++) {
+  if (v->idle) v->idle();
   int cnt = n - r * per;
   if (cnt > per) cnt = per;
   int total = cnt * bw + (cnt - 1) * gap;
@@ -757,6 +760,7 @@ static void update_spectrum(const player_view_t *v) {
   int gy[3] = { SP_BASE - 40, SP_BASE - 80, SP_BASE - 120 };
   for (int i = 0; i < SP_BARS; i++) {
     int bx = SP_X + i * SP_STEP;
+    if (v->idle && !(i & 7)) v->idle();
 
     // erase the old peak cap (it is above the bar, so this does not touch the bar)
     if (cap_hi[i] > cap_lo[i]) {
@@ -936,8 +940,14 @@ static void update_player_dynamic(const player_view_t *v, int force) {
   if (!v->now) return;
   update_progress(v);
   update_meter(v->peak_l, 132, &disp_vu_l);
+  /* The panel is the longest block between two passes of the main loop: run the
+     audio engine (the sequencer of the FPGA players) between its parts, or the
+     ticks bunch up at the frame boundaries and the rhythm jerks. */
+  if (v->idle) v->idle();
   update_meter(v->peak_r, 154, &disp_vu_r);
+  if (v->idle) v->idle();
   update_channels(v);
+  if (v->idle) v->idle();
   update_spectrum(v);
   const char *wnow = v->warning ? v->warning : "";
   int warn_changed = strcmp(wnow, last_warn) != 0;

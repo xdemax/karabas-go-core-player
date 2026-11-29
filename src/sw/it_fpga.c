@@ -389,6 +389,8 @@ static void it_hw_stop(void)
   if (!it_hw_ready) return;
   it_hw_ready = 0;
   MIX_CTRL = 0;                          /* mute; the next setup resets the core */
+  R_IRQ_CTRL = 0;
+  R_IRQ_STAT = 1;
 }
 
 /* 8-bit samples are expanded to signed 16-bit in the load arena: (int8 << 8)
@@ -473,6 +475,7 @@ static void it_hw_service(void)
   uint32_t now = R_US;
   int guard = 0;
 
+  if (R_IRQ_STAT & 1u) R_IRQ_STAT = 1;   /* the 0xB4 tick hint, polled       */
   it_hw_elapsed_us += now - it_hw_last_us;
   it_hw_last_us = now;
   while ((int32_t)(now - it_hw_next_us) >= 0 && guard++ < 8) {

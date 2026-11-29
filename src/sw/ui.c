@@ -3,8 +3,6 @@
 #include <stdio.h>
 #include "ui.h"
 #include "mmio.h"
-void irq_lock(void);
-void irq_unlock(void);
 #include "rpc.h"
 #include "images_gen.h"
 #include "sound.h"
@@ -87,8 +85,12 @@ void scr_end(void) {
   int b = gfx_target_buffer();
   R_FB = (uint32_t) b;
   R_SHOW = 1;
+  /* The hardware swaps the buffers at the end of a display frame, so this
+     waits up to a whole frame (~20 ms).  Keep the audio engine running while
+     it waits: a sequencer that only gets the CPU between two waits plays the
+     ticks in bursts (the XM hardware driver counted them as late). */
   uint32_t t0 = R_MS;
-  while ((int) (R_FB & 1) != b && R_MS - t0 < 100) ;
+  while ((int) (R_FB & 1) != b && R_MS - t0 < 100) gfx_yield();
   gfx_sprite_forget();             // the pointer was in the other buffer
   pointer_show();
 }
@@ -154,10 +156,7 @@ static uint8_t pad_key(uint32_t j) {
          (j & (64 | 128)) ? K_ENTER : (j & (256 | 4096)) ? K_ESC : (j & 32) ? K_PAD_START : 0;
 }
 
-/* The scan runs in the audio timer interrupt (player.c: audio_irq), so a key is
-   never lost while the screen is being painted; the main loop only pops the
-   queue. */
-void key_scan(void) {
+int key_next(key_ev_t *e) {
   static uint8_t prev[6];
   static uint8_t held = 0, held_pad = 0, last_pad = 0;
   static uint32_t t_down = 0, t_rep = 0;
@@ -180,15 +179,10 @@ void key_scan(void) {
     last_pad = pk;
   }
   if (held && repeats(held) && now - t_down > 400 && now - t_rep > 60) { t_rep = now; push(held, shift, held_pad, 1); }
-}
-
-int key_next(key_ev_t *e) {
   if (!qn) return 0;
-  irq_lock();
   *e = q[0];
   for (int i = 1; i < qn; i++) q[i - 1] = q[i];
   qn--;
-  irq_unlock();
   return 1;
 }
 

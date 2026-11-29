@@ -49,7 +49,6 @@ typedef struct {
   uint8_t pad;                   // from a pad
   uint8_t repeat;                // a repeat of a held key
 } key_ev_t;
-void key_scan(void);             // the interrupt scan (player.c): fills the queue
 int key_next(key_ev_t *e);       // 1 with the next key press (and the repeats of a held one)
 char key_digit(uint8_t key);     // '0'..'9' of the digits and the keypad, else 0
 
