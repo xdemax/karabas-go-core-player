@@ -92,7 +92,7 @@
 | D3 | Sndmix.cpp:2520-2580 | FT2 pan law, уровень 1.5 | есть | = |
 | D4 | Sndmix.cpp:1977-2035 | ProcessRamping: 5 мс, не рамить из тишины | `chan_update_vol:1125` (vramp + fast/tick) | = |
 | D5 | Fastmix.cpp:420-560 | интерполяция 8-tap | линейная | ≠ (осознанно) |
-| D6 | Sndmix.cpp:2010-2040 | end-of-sample nLOfs/nROfs | — | — |
+| D6 | MixerLoops.cpp:115 (EndChannelOfs), Fastmix.cpp:475 | end-of-sample nLOfs/nROfs: последнее значение затухает, а не обрывается | `ofs_decay` + `ofs_l/ofs_r` в `mix`, `mix_slow` | = |
 | D7 | Sndfile.cpp:1875-1883 | Classic tick = muldiv (trunc) | есть | = |
 | D8 | Sndfile.cpp:1237-1280 | kFT2VolumeRamping только version>=0x0104 | `X.ramping` в `parse_xm` | = |
 | D9 | Fastmix.cpp:360-560 | стерео-сэмплы L/R | есть | = |
@@ -108,7 +108,7 @@
 
 ## Как проверять
 
-- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (66 кейсов)
+- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (67 кейсов)
 - Наш рендер: `host/render_xm song.xm out.wav 15` (`XM_SOLO=<n>`, `XM_TRACE_CH=<n>`)
 - Эталон: `host/ref_render song.xm out.wav 15` (libopenmpt API; `REF_IL` — фильтр)
 - Корреляция: `/tmp/opencode/corr ours ref 15 3000`

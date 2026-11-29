@@ -783,6 +783,14 @@ def case_loop_e60_restart():
                               dict(row="p1b", start=int(6 * ROW), end=int(8 * ROW))])
 
 
+def case_sample_end_ofs():
+    vals = [0] * 4 + [9000] * 28
+    ins = Instrument([Sample(vals, loop=False, bits=16)])
+    return one_channel_case(rows((0, note(25, 1))), [ins],
+                            effect="end-of-sample DC offset decays instead of cutting",
+                            segments=[dict(row="end", start=650, end=1350)])
+
+
 def case_order_restart():
     r0 = rows((0, note(C4, 1, 0x40)))
     r1 = rows((0, note(C4 + 12, 1, 0x40)))
@@ -897,6 +905,7 @@ CASES = {
     "retrig_mem": case_retrig_mem,
     "volcol_d0": case_volcol_d0,
     "order_restart": case_order_restart,
+    "sample_end_ofs": case_sample_end_ofs,
     "pattern_loop_ch": case_pattern_loop_ch,
     "loop_e60_restart": case_loop_e60_restart,
     "orders_empty": case_orders_empty,

@@ -87,6 +87,11 @@ typedef struct {
   int vol_slide, pan_slide;
   int row_ins, row_note, pend_note, pend_ins, note_delay;
   int loop_row, loop_cnt;               // E6x is per channel in FT2
+  /* D6 end-of-sample pop reduction (nLOfs/nROfs, MixerLoops.cpp:115): when a
+     one-shot sample stops, its last output value is kept and decayed instead
+     of cutting the waveform dead. */
+  int ofs_l, ofs_r;
+  int last_l, last_r;
 } xchan_t;
 
 typedef struct {
@@ -2058,6 +2063,13 @@ static inline void emit_sample(int32_t l32, int32_t r32, int32_t og) {
   mixer_write((int16_t) l, (int16_t) r);
 }
 
+/* One step of the end-of-sample offset decay.  Mirrors EndChannelOfs
+ * (MixerLoops.cpp:88): x = (ofs + (ofs > 0 ? 255 : 0)) >> 8, ofs -= x, so the
+ * last output value fades out over ~256 frames (5 ms). */
+static int ofs_decay(int ofs) {
+  return ofs - ((ofs + (ofs > 0 ? 255 : 0)) >> 8);
+}
+
 /* Slow path: ping-pong loops and split-stereo samples.  Both are rare, so they
  * get a per-frame loop that mirrors Fastmix.cpp's boundary handling. */
 static void mix_slow(xchan_t *ch, int n, int add) {
@@ -2074,7 +2086,7 @@ static void mix_slow(xchan_t *ch, int n, int add) {
   int dir = ch->dir ? -1 : 1;
   int ping = (ch->ltype == 2);
   int lg = ch->lgain, rg = ch->rgain;
-  int i;
+  int i, stop = 0;
 
 
   for (i = 0; i < n; i++) {
@@ -2083,7 +2095,7 @@ static void mix_slow(xchan_t *ch, int n, int add) {
     for (;;) {
       if (!llen) {
         idx = (uint32_t) (pos >> 16);
-        if (pos < 0 || idx >= ch->len) { ch->active = 0; ch->pos = 0; ch->dir = (dir < 0); return; }
+        if (pos < 0 || idx >= ch->len) { stop = 1; break; }
         break;
       }
       if (!ping) {
@@ -2111,6 +2123,7 @@ static void mix_slow(xchan_t *ch, int n, int add) {
       idx = (uint32_t) (pos >> 16);
       break;
     }
+    if (stop) break;
     if (X.interp && idx < ch->len) {
       uint32_t fr = ((uint32_t) pos >> 8) & 0xFFu;
       int a = smp_read(L, idx, is16);
@@ -2131,12 +2144,30 @@ static void mix_slow(xchan_t *ch, int n, int add) {
       sR = stereo ? smp_read(R, idx, is16) : sL;
     }
 
+    ch->last_l = (sL * lg) >> shift;
+    ch->last_r = (sR * rg) >> shift;
     if (add) {
-      mixbuf[2 * i] += (sL * lg) >> shift;
-      mixbuf[2 * i + 1] += (sR * rg) >> shift;
+      mixbuf[2 * i] += ch->last_l;
+      mixbuf[2 * i + 1] += ch->last_r;
     }
     if (dir > 0) pos += ch->step;
     else pos -= ch->step;
+  }
+  if (stop) {
+    /* the sample ran out: keep decaying its last value for the rest of the
+       block instead of cutting the waveform (D6) */
+    ch->active = 0; ch->pos = 0; ch->dir = 0;
+    ch->ofs_l = ch->last_l;
+    ch->ofs_r = ch->last_r;
+    for (; i < n; i++) {
+      ch->ofs_l = ofs_decay(ch->ofs_l);
+      ch->ofs_r = ofs_decay(ch->ofs_r);
+      if (add) {
+        mixbuf[2 * i] += ch->ofs_l;
+        mixbuf[2 * i + 1] += ch->ofs_r;
+      }
+    }
+    return;
   }
   if (llen) {
     /* the last step may leave the position just outside the loop: fold it back
@@ -2217,6 +2248,24 @@ static void mix(int n) {
     xchan_t *ch = &X.ch[c];
     int gl, gr, dl, dr, rl;
     int add = 1;
+    if (!ch->active && (ch->ofs_l | ch->ofs_r)) {
+      /* a stopped sample still owes the mixer its decaying DC offset (D6) */
+#ifdef HOST
+      {
+        int solo = xm_solo_ch();
+        if (solo >= 0 && c != solo) add = 0;
+      }
+#endif
+      for (int i = 0; i < n; i++) {
+        ch->ofs_l = ofs_decay(ch->ofs_l);
+        ch->ofs_r = ofs_decay(ch->ofs_r);
+        if (add) {
+          mixbuf[2 * i] += ch->ofs_l;
+          mixbuf[2 * i + 1] += ch->ofs_r;
+        }
+      }
+      continue;
+    }
     if (!ch->active || (ch->lgain | ch->rgain | ch->cgl | ch->cgr) == 0) continue;
 #ifdef HOST
     /* host-only channel isolation for diagnostics: the other channels keep
@@ -2268,7 +2317,21 @@ static void mix(int n) {
         idx = (uint32_t) (pos >> 16);
         if (idx >= end) {
           uint32_t over;
-          if (!llen) { ch->active = 0; break; }
+          if (!llen) {
+            /* one-shot ends: decay the last value (D6) */
+            ch->active = 0;
+            ch->ofs_l = ch->last_l;
+            ch->ofs_r = ch->last_r;
+            for (; i < n; i++) {
+              ch->ofs_l = ofs_decay(ch->ofs_l);
+              ch->ofs_r = ofs_decay(ch->ofs_r);
+              if (add) {
+                mixbuf[2 * i] += ch->ofs_l;
+                mixbuf[2 * i + 1] += ch->ofs_r;
+              }
+            }
+            break;
+          }
           over = idx - end;
           if (over >= llen) over %= llen;
           pos = ((uint64_t) (loop + over) << 16) | (pos & 0xFFFF);
@@ -2282,9 +2345,11 @@ static void mix(int n) {
         } else {
           s = smp_read(data, idx, is16);
         }
+        ch->last_l = (s * gll) >> shift;
+        ch->last_r = (s * grr) >> shift;
         if (add) {
-          mixbuf[2 * i] += (s * gll) >> shift;
-          mixbuf[2 * i + 1] += (s * grr) >> shift;
+          mixbuf[2 * i] += ch->last_l;
+          mixbuf[2 * i + 1] += ch->last_r;
         }
         pos += step;
       }
