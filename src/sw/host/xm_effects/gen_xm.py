@@ -543,6 +543,35 @@ def case_EE():
                             segments=[seg(0, 1), seg(1, 2), seg(2, 4), seg(4, 6)])
  
 
+def case_E5():
+    return one_channel_case(rows((0, note(C4, 1, None, 0x0E, 0x5C)),
+                                 (2, note(C4, 1, None, 0x0E, 0x50)),
+                                 (4, note(C4, 1, None, 0x0E, 0x58))),
+                            effect="E5x set finetune (E5C, E50, E58)",
+                            segments=[seg(0, 2), seg(2, 4), seg(4, 6)])
+
+
+def case_vib_rand():
+    cells = [(0, note(C4, 1)), (1, note(None, None, None, 0x0E, 0x43))]
+    for r in range(2, 8):
+        cells.append((r, note(None, None, None, 0x04, 0x84)))
+    return one_channel_case(rows(*cells),
+                            effect="E4x waveform 3 (random) + vibrato",
+                            segments=[seg(2, 4), seg(4, 6), seg(6, 8)])
+
+
+def case_s16():
+    ins = Instrument([Sample(bits=16)])
+    return one_channel_case(rows((0, note(C4, 1))), [ins],
+                            effect="16-bit sample (native int16 path)")
+
+
+def case_s16_pp():
+    ins = Instrument([Sample(bits=16, pingpong=True)])
+    return one_channel_case(rows((0, note(C4, 1))), [ins],
+                            effect="16-bit ping-pong sample")
+
+
 def case_E6():
     return one_channel_case(rows((0, note(C4, 1, None, 0x0E, 0x60)),
                                  (1, note(C4 + 4, 1)),
@@ -663,6 +692,10 @@ CASES = {
     "EAEB": case_EAEB,
     "ECED": case_ECED,
     "EE": case_EE,
+    "E5": case_E5,
+    "vib_rand": case_vib_rand,
+    "s16": case_s16,
+    "s16_pp": case_s16_pp,
     "E6": case_E6,
     "porta_mem": case_porta_mem,
     "volcol_pan": case_volcol_pan,
