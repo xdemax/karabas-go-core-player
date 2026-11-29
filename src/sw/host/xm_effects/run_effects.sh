@@ -24,17 +24,17 @@ else
   python3 "$GEN" --outdir "$OUT" --all >/dev/null
 fi
 
-# The reference comes from the libopenmpt C API (host/ref_render), built
-# against 0.8.10 when that tree is available (LIBOPENMPT_0810 overrides).
-LO=${LIBOPENMPT_0810:-/tmp/opencode/lo0810/openmpt-libopenmpt-0.8.10}
+# The reference comes from the libopenmpt C API (host/ref_render).  The
+# harness only needs the library: either the system one, or any build pointed
+# to by LIBOPENMPT_PREFIX (an install prefix or a build directory).
 REF=host/ref_render
-if [ -f "$LO/bin/libopenmpt.so" ]; then
-  cc -O2 -I"$LO" -o host/ref_render_xm host/ref_render.c \
-     -L"$LO/bin" -lopenmpt -Wl,-rpath,"$LO/bin" >/dev/null 2>&1
-  REF=host/ref_render_xm
+if [ -n "$LIBOPENMPT_PREFIX" ]; then
+  cc -O2 ${LIBOPENMPT_CFLAGS:+-I"$LIBOPENMPT_PREFIX"} -o "$REF" host/ref_render.c \
+     -L"$LIBOPENMPT_PREFIX" -lopenmpt -Wl,-rpath,"$LIBOPENMPT_PREFIX" >/dev/null 2>&1
 else
-  cc -O2 -o host/ref_render host/ref_render.c -lopenmpt >/dev/null 2>&1
+  cc -O2 -o "$REF" host/ref_render.c -lopenmpt >/dev/null 2>&1
 fi
+echo "reference: $("$REF" --version 2>/dev/null)"
 
 render_pair() {
   name=$1

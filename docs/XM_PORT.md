@@ -4,8 +4,10 @@
 (1) ссылка на код эталона `файл:строка`, (2) правка, (3) кейс в
 `src/sw/host/xm_effects/`, (4) коммит. Метрики треков — контроль, а не источник задач.
 
-Эталон: тег `libopenmpt-0.8.10` (исходники в `/tmp/opencode/*_0810.cpp`,
-пользовательский клон для трасс — `/tmp/opencode/lo0810`).
+Эталон: libopenmpt 0.8.10 через C API (`src/sw/host/ref_render.c`).  Харнесс
+берёт библиотеку из системы; другую сборку можно указать через
+`LIBOPENMPT_PREFIX=<prefix>` (например, собранный из тега `libopenmpt-0.8.10`).
+Версия печатается в начале прогона харнесса.
 
 ## Статус (обновлять при закрытии пункта)
 
@@ -111,4 +113,5 @@
 - Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (75 кейсов)
 - Наш рендер: `host/render_xm song.xm out.wav 15` (`XM_SOLO=<n>`, `XM_TRACE_CH=<n>`)
 - Эталон: `host/ref_render song.xm out.wav 15` (libopenmpt API; `REF_IL` — фильтр)
-- Корреляция: `/tmp/opencode/corr ours ref 15 3000`
+- Корреляция: `corr ours.wav ref.wav <sec> <maxlag>` (сборка — `cc -O2 -o corr
+  corr.c -lm`, исходник в `src/sw/host/corr.c` при наличии)

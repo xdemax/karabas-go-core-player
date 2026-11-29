@@ -22,7 +22,14 @@ static void put16(FILE *f, uint16_t v) { fwrite(&v, 2, 1, f); }
 
 int main(int argc, char **argv)
 {
-  if (argc < 3) { fprintf(stderr, "usage: %s song.s3m out.wav [seconds]\n", argv[0]); return 2; }
+  if (argc >= 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-v"))) {
+    uint32_t v = openmpt_get_library_version();
+    /* libopenmpt packs the version as 0x00MMmm00 | pp */
+    printf("libopenmpt %u.%u.%u\n", (unsigned) (v >> 24) & 0xFFu,
+           (unsigned) (v >> 16) & 0xFFu, (unsigned) v & 0xFFu);
+    return 0;
+  }
+  if (argc < 3) { fprintf(stderr, "usage: %s song out.wav [seconds]\n", argv[0]); return 2; }
   double secs = argc > 3 ? atof(argv[3]) : 10.0;
   FILE *mf = fopen(argv[1], "rb");
   if (!mf) { perror(argv[1]); return 1; }
