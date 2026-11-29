@@ -122,10 +122,10 @@ static void tone_porta(it_chn_t *ch, const it_player_t *p, int amt)
     if (!ch->target || ch->target == ch->pitch) return;
     if (ch->pitch < ch->target) {
         do_freq_slide(ch, p, amt);
-        if (ch->pitch >= ch->target) { ch->pitch = ch->target; ch->target = 0; }
+        if (ch->pitch >= ch->target) { ch->pitch = ch->target; if (!p->modplug) ch->target = 0; }
     } else {
         do_freq_slide(ch, p, -amt);
-        if (ch->pitch <= ch->target) { ch->pitch = ch->target; ch->target = 0; }
+        if (ch->pitch <= ch->target) { ch->pitch = ch->target; if (!p->modplug) ch->target = 0; }
     }
 }
 
@@ -406,7 +406,7 @@ static void voice_tick(it_player_t *p, int i)
     if (step == 0) step = 1;
     f->step = step;
 
-    ramp = v->fresh ? (uint16_t)START_RAMP : (uint16_t)clampi((int)(p->tick_len_q16 >> 16), 1, 65535);
+    ramp = v->fresh ? (uint16_t)START_RAMP : (uint16_t)clampi((int)p->tick_len, 1, 65535);
     fm_voice_set_gain(f, vol, pan, ramp);
     v->fresh = 0;
     v->freq = freq; v->out_vol = vol; v->out_pan = pan;
@@ -506,7 +506,9 @@ static void note_on(it_player_t *p, unsigned ci, unsigned n, int set_def)
 
     if (set_def) apply_defaults(p, ch, s, ins);
     ch->pitch = note_pitch(p, ntr, s->c5speed);
-    ch->target = 0;
+    /* kITClearPortaTarget is off for ModPlug-made files (m_playBehaviour is
+     * reset), so there every note also sets the portamento target. */
+    ch->target = p->modplug ? ch->pitch : 0;
     ch->last_note = (uint8_t)n;
 
     if (ch->cmd == 15) {
@@ -577,7 +579,13 @@ static int slide_d(int val, int max, unsigned prm, int t0)
 static void set_tempo(it_player_t *p, int t)
 {
     p->tempo = (uint8_t)clampi(t, 32, 255);
-    p->tick_len_q16 = (uint32_t)(((uint64_t)p->mixrate * 5u << 16) / (2u * p->tempo));
+    /* Classic tempo mode of the reference (Sndfile.cpp:1853 RecalculateSamplesPerTick,
+     * GetTickDuration): samples per tick = (rate * 5) / (tempo * 2), TRUNCATED,
+     * with no fractional accumulation.  At 48 kHz / tempo 128 that is 937, not
+     * 937.5: measured on an onset probe against libopenmpt, the reference's row
+     * is exactly 3*937 = 2811 samples while ours was 2812 or 2813. */
+    p->tick_len = (uint32_t)(((uint64_t)p->mixrate * 5u) / (2u * p->tempo));
+    if (!p->tick_len) p->tick_len = 1;
 }
 
 static void porta_exec(it_player_t *p, it_chn_t *ch, int up, unsigned prm, int t0)
@@ -978,6 +986,7 @@ void it_player_init(it_player_t *p, const it_module_t *m, const it_player_cfg_t 
     p->oldeff = (m->flags & IT_F_OLDEFF) != 0;
     p->compatg = (m->flags & IT_F_COMPATGXX) != 0;
     p->instmode = (m->flags & IT_F_INSTR) != 0;
+    p->modplug = m->modplug;
     p->nch = m->used_channels;
     p->speed = m->speed ? m->speed : 6; p->gv = m->gv; p->mv = m->mv; p->sep = m->sep;
     p->rng = 0x12345678u;
@@ -998,7 +1007,7 @@ void it_player_init(it_player_t *p, const it_module_t *m, const it_player_cfg_t 
     resolve_order(p, 0, 0);
 }
 
-uint32_t it_player_tick_frames(it_player_t *p) { return p->tick_len_q16 >> 16; }
+uint32_t it_player_tick_frames(it_player_t *p) { return p->tick_len; }
 
 int it_player_active_voices(const it_player_t *p)
 {
@@ -1014,9 +1023,7 @@ void it_player_render(it_player_t *p, int16_t *dst, int frames)
         int n;
         if (p->left == 0) {
             it_player_tick(p);
-            p->tick_frac += p->tick_len_q16;
-            p->left = p->tick_frac >> 16;
-            p->tick_frac &= 0xFFFFu;
+            p->left = p->tick_len;
             if (p->left == 0) continue;
         }
         n = frames < (int)p->left ? frames : (int)p->left;

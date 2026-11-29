@@ -95,7 +95,7 @@ typedef struct it_player {
     uint32_t loops;
     uint32_t ticks;                      /* ticks processed since init */
     /* timing */
-    uint32_t tick_len_q16, tick_frac, left;
+    uint32_t tick_len, left;
     /* decoding */
     it_patdec_t dec;
     uint16_t    dec_next;                /* row the decoder will return next */
@@ -103,6 +103,7 @@ typedef struct it_player {
     it_cell_t   cells[IT_MAX_CHANNELS];
     uint32_t    present[2];
     uint8_t     nch, linear, oldeff, compatg, instmode;
+    uint8_t     modplug;                /* MixLevels::Original / quirks reset */
     uint32_t    rng;
     it_chn_t    chn[IT_MAX_CHANNELS];
     it_voice_t  vox[FM_MAX_VOICES];

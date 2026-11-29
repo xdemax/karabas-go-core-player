@@ -56,7 +56,7 @@ class Sample:
 class Instrument:
     def __init__(self, name="ins", keyboard=None, fadeout=0, nna=0, dct=0, dca=0,
                  volenv=None, panenv=None, pitchenv=None, gbv=128, dfp=32,
-                 note_map=None):
+                 note_map=None, ifc=0, ifr=0):
         self.name = name
         # keyboard[note 0..119] -> sample number (1-based), 0 = no sample
         self.keyboard = keyboard or {}
@@ -68,6 +68,8 @@ class Instrument:
         self.gbv = gbv
         self.dfp = dfp
         self.note_map = note_map or {}   # pressed note -> note to play
+        self.ifc = ifc                   # filter cutoff: bit7 enable, 0..127
+        self.ifr = ifr                   # resonance: bit7 enable, 0..127
 
 
 def envelope(nodes, flags=1, loop=None, sustain=None):
@@ -78,8 +80,12 @@ def envelope(nodes, flags=1, loop=None, sustain=None):
 class It:
     def __init__(self, title="harness", cwtv=0x0214, cmwt=0x0214, flags=0x09,
                  gv=128, mv=48, speed=SPEED, tempo=125, instrument_mode=False,
-                 linear=True, old_fx=False, compat_gxx=False):
+                 linear=True, old_fx=False, compat_gxx=False, mpt=False):
         self.title = title
+        if mpt:
+            # what ModPlug Tracker / OpenMPT 1.17 compatibility export writes
+            cwtv, cmwt = 0x0217, 0x0200
+        self.mpt = mpt
         self.cwtv = cwtv
         self.cmwt = cmwt
         self.gv = gv
@@ -179,7 +185,7 @@ class It:
         d.append(1)                       # nos
         d.append(0)
         d += ins.name.encode("ascii")[:25].ljust(26, b"\0")
-        d += bytes([0, 0, 0, 0])          # ifc, ifr, mch, mpr
+        d += bytes([ins.ifc, ins.ifr, 0, 0])   # ifc, ifr, mch, mpr
         d += b"\0\0"                      # mbank
         # keyboard[i]: note->sample map, 2 bytes per entry:
         # byte 0 = note to play (0xFF = same as pressed), byte 1 = sample
@@ -645,22 +651,74 @@ CASES.update({
 })
 
 
+def case_onsets():
+    """A short non-looping burst on every row: measures the row period exactly."""
+    m = It(tempo=128, speed=3)
+    burst = [int(6000 * math.exp(-i / 40.0) * math.sin(2 * math.pi * i / 8.0)) for i in range(300)]
+    s = m.sample(burst, loop_len=0)          # no loop: silence between bursts
+    for r in range(64):
+        m.cell(0, r, 0, note(0), s)
+    return m, dict(effect="burst every row: row period probe", no_pitch=True,
+                   segments=[seg(0, 8), seg(8, 16)])
+
+
+# timing probe, not a spectral case: run it explicitly with --case onsets
+PROBES = {"onsets": case_onsets}
+
+
+def case_mpt_base():
+    m = It(mpt=True)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    return m, dict(effect="MPT-made file (cwtv 0217): MixLevels::Original",
+                   segments=[seg(0, 2), seg(2, 4)])
+
+
+def case_mpt_nch22():
+    m = It(mpt=True)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    for ch in range(22):
+        m.cell(0, 0, ch, note(0), s)
+    return m, dict(effect="MPT-made, 22 channels: pre-amp attenuation table",
+                   segments=[seg(0, 2), seg(2, 4)])
+
+
+def case_mpt_porta():
+    """In a reset (ModPlug) file the porta target is not cleared: Gxx with no
+    note slides towards the last plain note after the E/F slides (see the
+    non-MPT `effects` case, where it must do nothing)."""
+    m = It(mpt=True)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    m.cell(0, 4, 0, 0, 0, 0, 5, 0x03)     # E03 porta down
+    m.cell(0, 8, 0, 0, 0, 0, 6, 0x04)     # F04 porta up
+    m.cell(0, 12, 0, 0, 0, 0, 7, 0x10)    # G10 with no note
+    return m, dict(effect="MPT-made: Gxx without note slides to the last note",
+                   segments=[seg(0, 4), seg(4, 8), seg(12, 16)])
+
+
+CASES.update({"mpt_base": case_mpt_base, "mpt_nch22": case_mpt_nch22,
+              "mpt_porta": case_mpt_porta})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--outdir", default="out")
     ap.add_argument("--case")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--probe", action="store_true")
     args = ap.parse_args()
     if args.list:
         for name in sorted(CASES):
             _, meta = CASES[name]()
             print("%-14s %s" % (name, meta["effect"]))
         return
-    names = sorted(CASES) if args.all else [args.case]
+    table = PROBES if args.probe else CASES
+    names = sorted(table) if args.all else [args.case]
     os.makedirs(args.outdir, exist_ok=True)
     for name in names:
-        m, meta = CASES[name]()
+        m, meta = table[name]()
         open(os.path.join(args.outdir, name + ".it"), "wb").write(m.build())
         meta = dict(meta, name=name)
         meta.setdefault("no_pitch", False)

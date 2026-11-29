@@ -265,6 +265,8 @@ typedef struct {
 
     uint8_t  used_channels;      /* highest channel with data + 1           */
     uint8_t  old_instruments;    /* Cmwt < 0x200                            */
+    uint8_t  modplug;            /* made by ModPlug/OpenMPT => MixLevels::Original
+                                  * and all play behaviours reset (Load_it.cpp:1000) */
 } it_module_t;
 
 void it_arena_init(it_arena_t *a, void *mem, size_t size);

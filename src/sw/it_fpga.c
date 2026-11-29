@@ -316,10 +316,9 @@ static void it_hw_tick(void)
     if (it_hw_seek[i]) it_hw_have[i] = 0;
   }
 
-  q = it_pl.tick_len_q16;
-  it_hw_frac16 += q;
-  frames = (int)(it_hw_frac16 >> 16);
-  it_hw_frac16 &= 0xFFFFu;
+  /* the reference's tick length is an integer number of frames (classic tempo
+     mode truncates: 48000*5/(tempo*2)), so no fraction accumulates here */
+  frames = (int)it_pl.tick_len;
   if (frames < 1) frames = 1;
   it_hw_frames = (uint32_t)frames;
   it_hw_tick_open = 1;
@@ -630,8 +629,14 @@ int it_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress
   int use_hw = 0;
 #endif
   /* the FPGA mixer is a 48 kHz engine; the software path keeps the old rule
-     (24 kHz + nearest above 16 channels, to halve its CPU load) */
+     (24 kHz + nearest above 16 channels, to halve its CPU load).  The host
+     harness always renders at 48 kHz so that it can be compared with
+     libopenmpt sample for sample. */
+#ifdef HOST
+  uint32_t rate = 48000;
+#else
   uint32_t rate = (use_hw || it_mod.used_channels <= 16) ? 48000 : 24000;
+#endif
   it_mixrate = rate;
   cfg.mixrate = rate;
   cfg.flags = (rate < 48000) ? IT_CFG_NEAREST : 0;
@@ -643,7 +648,26 @@ int it_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress
     int mv = it_mod.mv;
     if (mv > 128) mv = 128;
     if (mv < 0) mv = 0;
-    cfg.out_gain = 2 * mv;
+    if (it_mod.modplug) {
+      /* MixLevels::Original (Load_it.cpp:1003), the mode used for files made by
+         ModPlug/OpenMPT themselves.  The reference then applies the global
+         pre-amp, which is attenuated with the channel count:
+           nMasterVol = ((128*mv)/64) << 7 / PreAmpTable[clamp(nch,1,31)/2]
+           realvol    = nRealVolume * nMasterVol / 128 / 16   (MIXING_ATTENUATION)
+         against Compatible's mv/512, i.e. 64/PreAmpTable[..] of the Compatible
+         gain.  Measured on En-trance.it (22 channels): 64/172 = 0.372, which is
+         exactly the 8.6 dB the reference was quieter by. */
+      static const uint8_t preamp_tab[16] = {
+        0x60, 0x60, 0x60, 0x70, 0x80, 0x88, 0x90, 0x98,
+        0xA0, 0xA4, 0xA8, 0xAC, 0xB0, 0xB4, 0xB8, 0xBC
+      };
+      int nch = it_mod.used_channels;
+      if (nch < 1) nch = 1;
+      if (nch > 31) nch = 31;
+      cfg.out_gain = 128 * mv / preamp_tab[nch / 2];
+    } else {
+      cfg.out_gain = 2 * mv;
+    }
   }
   it_cfg = cfg;
   it_player_init(&it_pl, &it_mod, &it_cfg);
@@ -692,7 +716,7 @@ int it_fpga_seek(int32_t delta_s) {
   /* Re-run the sequencer and the voice positions to the target tick. Positions
      must advance exactly as the mixer would, or the seek lands on a stale pos. */
   it_player_init(&it_pl, &it_mod, &it_cfg);
-  uint32_t frac16 = 0, frames = 1;
+  uint32_t frames = 1;
   uint64_t played = 0;
   int open = 0;
   while (played < tframes && !it_pl.finished) {
@@ -701,8 +725,7 @@ int it_fpga_seek(int32_t delta_s) {
         if (it_pl.fm[i].flags & FM_ACTIVE) fm_voice_advance(&it_pl.fm[i], (int)frames);
     }
     it_player_tick(&it_pl);
-    frac16 += it_pl.tick_len_q16;
-    frames = frac16 >> 16; frac16 &= 0xFFFFu;
+    frames = it_pl.tick_len;
     if (frames < 1) frames = 1;
     played += frames;
     open = 1;
