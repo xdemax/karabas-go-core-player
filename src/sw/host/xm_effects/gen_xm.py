@@ -455,6 +455,27 @@ def case_autovib():
                             segments=[seg(0, 4)])
 
 
+def case_autovib_sweep():
+    ins = Instrument([Sample()], autovib=(0, 43, 15, 25))
+    return one_channel_case(rows((0, note(C4, 1))), [ins],
+                            effect="auto-vibrato sine sweep 43 depth 15 rate 25",
+                            segments=[seg(0, 10), seg(10, 20), seg(20, 40)])
+
+
+def case_autovib_square():
+    ins = Instrument([Sample()], autovib=(1, 0, 14, 63))
+    return one_channel_case(rows((0, note(C4, 1))), [ins],
+                            effect="auto-vibrato square depth 14 rate 63",
+                            segments=[seg(0, 10), seg(10, 20)])
+
+
+def case_autovib_ramp():
+    ins = Instrument([Sample()], autovib=(2, 6, 12, 40))
+    return one_channel_case(rows((0, note(C4, 1))), [ins],
+                            effect="auto-vibrato ramp-up sweep 6 depth 12 rate 40",
+                            segments=[seg(0, 10), seg(10, 20)])
+
+
 def case_G():
     return one_channel_case(rows((0, note(C4, 1)), (1, note(None, None, None, 0x10, 16)),
                                  (2, note(None, None, None, 0x10, 64))),
@@ -601,6 +622,14 @@ def case_volcol_pan():
                             segments=[seg(0, 1), seg(1, 2), seg(2, 4)])
 
 
+def case_volcol_setpan():
+    return one_channel_case(rows((0, note(C4, 1, 0xC0)),
+                                 (2, note(C4, 1, 0xC8)),
+                                 (4, note(C4, 1, 0xCF))),
+                            effect="volume column pan 0xCx (0, 8, 15 -> 0/128/240)",
+                            segments=[seg(0, 2), seg(2, 4), seg(4, 6)])
+
+
 def case_order_restart():
     r0 = rows((0, note(C4, 1, 0x40)))
     r1 = rows((0, note(C4 + 12, 1, 0x40)))
@@ -680,6 +709,9 @@ CASES = {
     "panenv": case_panenv,
     "panenv_loop": case_panenv_loop,
     "autovib": case_autovib,
+    "autovib_sweep": case_autovib_sweep,
+    "autovib_square": case_autovib_square,
+    "autovib_ramp": case_autovib_ramp,
     "G": case_G,
     "H": case_H,
     "L": case_L,
@@ -699,6 +731,7 @@ CASES = {
     "E6": case_E6,
     "porta_mem": case_porta_mem,
     "volcol_pan": case_volcol_pan,
+    "volcol_setpan": case_volcol_setpan,
     "order_restart": case_order_restart,
     "invalid_order": case_invalid_order,
     "broken_instrument": case_broken_instrument,
