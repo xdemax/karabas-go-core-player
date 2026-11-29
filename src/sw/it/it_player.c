@@ -906,14 +906,30 @@ static void chn_fx(it_player_t *p, unsigned ci, unsigned tick)
         int w;
         if (prm & 0xF0u) ch->pbr_speed = (uint8_t)(prm >> 4);
         if (prm & 0x0Fu) ch->pbr_depth = (uint8_t)(prm & 15u);
-        w = wave_val(p, ch->pbr_wave, ch->pbr_pos);
+        if (BEH(p)->classic) {
+            /* non-IT panbrello: the classic table indexed by
+               (pos + 0x10) >> 2 (Sndmix.cpp:1419-1424) */
+            w = reset_wave_val(ch->pbr_wave, (ch->pbr_pos + 0x10u) >> 2);
+            ch->pbr_pos = (uint8_t)(ch->pbr_pos + ch->pbr_speed);
+        } else if ((ch->pbr_wave & 3u) == 3u) {
+            /* kITSampleAndHoldPanbrello: the random value is regenerated once
+               per panbrello period and held (Sndmix.cpp:1427-1437) */
+            if (ch->pbr_pos == 0 || ch->pbr_pos >= ch->pbr_speed) {
+                ch->pbr_pos = 0;
+                ch->pbr_rnd = (int8_t)((int)(rnd(p) & 127u) - 64);
+            }
+            ch->pbr_pos++;
+            w = ch->pbr_rnd;
+        } else {
+            w = wave_val(p, ch->pbr_wave, ch->pbr_pos);
+            ch->pbr_pos = (uint8_t)(ch->pbr_pos + ch->pbr_speed);
+        }
         /* kITVibratoTremoloPanbrello: the panbrello position advances by the
            speed (no x4 like vibrato/tremolo) and the delta is
            (delta*depth+2)/8 in the 0..256 pan scale; the offset is held
            between rows until a note or a panning command (kITPanbrelloHold). */
         ch->pbr_off = (int16_t)(((w * (int)ch->pbr_depth) + 2) / 8);
         ch->pan_delta = BEH(p)->pbr_hold ? ch->pbr_off : 0;
-        ch->pbr_pos = (uint8_t)(ch->pbr_pos + ch->pbr_speed);
         break; }
     default: break;                                                               /* Z: MIDI macros not implemented */
     }
@@ -1043,7 +1059,8 @@ static void tick_channels(it_player_t *p, unsigned tick)
     unsigned ci;
     for (ci = 0; ci < p->nch; ci++) {
         it_chn_t *ch = &p->chn[ci];
-        ch->mod_lf = 0; ch->vol_delta = 0; ch->pan_delta = ch->pbr_off; ch->tremor_mute = 0;
+        ch->mod_lf = 0; ch->vol_delta = 0; ch->tremor_mute = 0;
+        ch->pan_delta = BEH(p)->pbr_hold ? ch->pbr_off : 0;
         ch->ftick = 0;
         if (tick == 0) {
             if ((p->present[ci >> 5] >> (ci & 31u)) & 1u) {

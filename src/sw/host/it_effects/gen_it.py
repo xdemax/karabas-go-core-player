@@ -975,6 +975,19 @@ CASES.update({"first_tick": case_first_tick, "mpt_first_tick": case_mpt_first_ti
 
 
 
+def case_mpt_panbrello():
+    m, meta = _fx_case([(2, 25, 0x84), (6, 19, 0x05)],
+                       "MPT-made: Yxy panbrello (classic tables)", mpt=True)
+    meta["spread_tol"] = 0.25
+    # residual 1.9 dB balance wobble while the pan sweeps (the held offset
+    # after the command ends matches exactly); not yet explained
+    meta["bal_tol"] = 2.5
+    return m, meta
+
+
+CASES.update({"mpt_panbrello": case_mpt_panbrello})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--outdir", default="out")

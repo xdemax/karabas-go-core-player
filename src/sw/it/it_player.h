@@ -77,6 +77,7 @@ typedef struct {
     int8_t   vidx;                       /* index into voices, -1 = none */
     int16_t  vol_delta, pan_delta;       /* tremolo / panbrello of this tick */
     int16_t  pbr_off;                    /* panbrello offset held between rows */
+    int8_t   pbr_rnd;                    /* sample-and-hold random value     */
     uint8_t  restore_pan, restore_surround, has_restore;
     uint8_t  ftick;                      /* this tick is the "first tick"    */
     uint8_t  m_vold;                     /* shared volume-column memory (nOldVolParam) */  /* kITDoNotOverrideChannelPan */
