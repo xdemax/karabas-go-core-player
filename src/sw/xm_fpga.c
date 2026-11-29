@@ -35,6 +35,7 @@ typedef struct {
   uint32_t len, loop, llen;   // in frames, 8-bit data (stereo: two blocks)
   uint8_t vol, pan, ltype;    // ltype: 0 none, 1 forward, 2 ping-pong
   uint8_t stereo;             // the XM sample type bit 5: left block then right block
+  uint8_t is16;               // 16-bit XM sample: the data is native int16
   uint8_t peak;               // max |int8| of the decoded sample (the VU base)
   uint8_t hw_shift;           // the hardware copy is decimated by 1 << hw_shift
   int8_t ft, rel;
@@ -72,13 +73,15 @@ typedef struct {
   int retrig_count;
   int venv_pos, penv_pos;
   int fade, dir;
-  int is_stereo, ltype;
+  int is_stereo, ltype, is16;
   int trem_vol, tremor_off;             // per-tick modifications
   int vib_on, trem_on;
   int mix_vol, lgain, rgain;   // lgain/rgain are the per-tick targets
-  int cgl, cgr;                // current Q gain in the software mixer
-  int tgain_l, tgain_r;        // target the ramp is heading for
-  int dgl, dgr, rleft;         // ramp step and samples left
+  int cgl, cgr;                // current gain, Q16 of the mixer's Q scale
+  int tgain_l, tgain_r;        // target, also Q16
+  int dgl, dgr;                // step per output frame
+  int rleft;                   // ramp samples left
+  int fast_ramp;               // CHN_FASTVOLRAMP: 5 ms instead of a whole tick
   int vol_slide, pan_slide;
   int row_ins, row_note, pend_note, pend_ins, note_delay;
 } xchan_t;
@@ -145,6 +148,25 @@ static const int8_t modsin[64] = {
   0, -12, -25, -37, -49, -60, -71, -81, -90, -98, -106, -112, -117, -122, -125, -126,
   -127, -126, -125, -122, -117, -112, -106, -98, -90, -81, -71, -60, -49, -37, -25, -12
 };
+
+// ModRandomTable (Tables.cpp): waveform type 3 of vibrato and tremolo
+static const int8_t modrand[64] = {
+  98, -127, -43, 88, 102, 41, -65, -94, 125, 20, -71, -86, -70, -32, -16, -96,
+  17, 72, 107, -5, 116, -69, -62, -40, 10, -61, 65, 109, -18, -38, -13, -76,
+  -23, 88, 21, -94, 8, 106, 21, -112, 6, 109, 20, -88, -30, 9, -127, 118,
+  42, -34, 89, -4, -51, -72, 21, -29, 112, 123, 84, -101, -92, 98, -54, -95
+};
+
+// GetVibratoDelta (Sndmix.cpp:834) for the non-IT tables
+static int vib_delta(int type, int pos) {
+  pos &= 0x3F;
+  switch (type & 3) {
+    case 1: return (pos < 32 ? 0 : 255) - pos * 4;   /* ramp down */
+    case 2: return pos < 32 ? 127 : -127;            /* square */
+    case 3: return modrand[pos];                     /* random */
+    default: return modsin[pos];                     /* sine */
+  }
+}
 
 // libopenmpt's FT2 panning law (Tables.cpp XMPanningTable): 65536*sqrt(p/256).
 // XM modules made by FT2 use MixLevels::CompatibleFT2, i.e. this square-root law.
@@ -249,18 +271,40 @@ static uint32_t period_step(int p) {
 // as cache friendly. Writing d[i] while reading d[2i], d[2i+1] is safe (i <= 2i).
 static void sample_decode(xsmp_t *s, uint8_t *d, uint32_t bytes, int bits) {
   if (bits == 16) {
+    /* keep the native int16 (little endian, in place): the mixer reads it
+       byte-wise, so no alignment is assumed. 8-bit compaction lost the low
+       byte of every frame. */
     int16_t old = 0;
     uint32_t n = bytes / 2;
     for (uint32_t i = 0; i < n; i++) {
       old = (int16_t) (old + (int16_t) (d[i * 2] | (d[i * 2 + 1] << 8)));
-      d[i] = (uint8_t) (int8_t) (old >> 8);
+      d[i * 2] = (uint8_t) (uint16_t) old;
+      d[i * 2 + 1] = (uint8_t) ((uint16_t) old >> 8);
     }
+    (void) s;
   } else {
     int8_t old = 0;
     for (uint32_t i = 0; i < bytes; i++) {
       old = (int8_t) (old + (int8_t) d[i]);
       d[i] = (uint8_t) old;
     }
+  }
+}
+
+static inline int smp_read(const uint8_t *d, uint32_t idx, int is16) {
+  if (is16) return (int16_t) (d[idx * 2] | (d[idx * 2 + 1] << 8));
+  return (int8_t) d[idx];
+}
+
+static inline int s_next(const uint8_t *d, uint32_t idx, uint32_t end,
+                         uint32_t loop, uint32_t llen, int a, int is16) {
+  uint32_t j = idx + 1;
+  if (j < end) return smp_read(d, j, is16);
+  if (!llen) return a;
+  {
+    uint32_t o = j - end;
+    if (o >= llen) o %= llen;
+    return smp_read(d, loop + o, is16);
   }
 }
 
@@ -292,6 +336,7 @@ static void use_sample(xchan_t *c, int smp, int reset_pos) {
     c->end = s->llen ? s->loop + s->llen : frames;
     c->smp = smp;
     c->is_stereo = s->stereo;
+    c->is16 = s->is16;
     c->ltype = s->ltype;
     c->ft = s->ft;
     c->rel = s->rel;
@@ -422,6 +467,7 @@ static void apply_volume_column(xchan_t *c, int first) {
   if (v < 0x10) return;
   if (v <= 0x50) {
     c->vol = v - 0x10;
+    c->fast_ramp = 1;
   } else if (v >= 0x60 && v <= 0x6F) {
     int p = v & 15;
     if (p) c->vol_slide = -p;
@@ -429,9 +475,9 @@ static void apply_volume_column(xchan_t *c, int first) {
     int p = v & 15;
     if (p) c->vol_slide = p;
   } else if (v >= 0x80 && v <= 0x8F) {
-    if (first) { c->vol -= v & 15; if (c->vol < 0) c->vol = 0; }
+    if (first) { c->vol -= v & 15; if (c->vol < 0) c->vol = 0; c->fast_ramp = 1; }
   } else if (v >= 0x90 && v <= 0x9F) {
-    if (first) { c->vol += v & 15; if (c->vol > 64) c->vol = 64; }
+    if (first) { c->vol += v & 15; if (c->vol > 64) c->vol = 64; c->fast_ramp = 1; }
   } else if (v >= 0xA0 && v <= 0xAF) {
     c->vib_speed = v & 15;
   } else if (v >= 0xB0 && v <= 0xBF) {
@@ -457,6 +503,7 @@ static void do_note_cell(xchan_t *c, int note, int inst) {
   int n0 = note - 1;
 
   if (c->eff == 0x14 && c->par == 0) { note = 0; inst = 0; }  // K00 swallows the note
+  if (note || inst) c->fast_ramp = 1;
 
   if (note == 97) {
     const xins_t *ins = chan_ins(c);
@@ -598,6 +645,7 @@ static void retrig_volume(xchan_t *c, int dv) {
   if (v < 0) v = 0;
   if (v > 64) v = 64;
   c->vol = v;
+  c->fast_ramp = 1;
 }
 
 static void do_retrig(xchan_t *c) {
@@ -637,12 +685,9 @@ static void tremor_tick(xchan_t *c, int tick) {
 }
 
 static void tremolo_tick(xchan_t *c, int tick) {
-  int delta = 0;
+  int delta;
   if (!c->trem_depth) return;
-  if ((c->trem_type & 3) == 0) delta = modsin[c->trem_pos & 63];
-  else if ((c->trem_type & 3) == 1) delta = (c->trem_pos < 32 ? 0 : 255) - c->trem_pos * 4;
-  else if ((c->trem_type & 3) == 2) delta = c->trem_pos < 32 ? 127 : -127;
-  else delta = 0;
+  delta = vib_delta(c->trem_type, c->trem_pos);
   c->trem_vol = (delta * c->trem_depth) / 64;
   if (tick) c->trem_pos = (c->trem_pos + c->trem_speed) & 63;
 }
@@ -695,7 +740,7 @@ static void run_effect(xchan_t *c, int tick) {
       if (first) X.jump = c->par;
       break;
     case 0x0C:
-      if (first) c->vol = c->par > 64 ? 64 : c->par;
+      if (first) { c->vol = c->par > 64 ? 64 : c->par; c->fast_ramp = 1; }
       break;
     case 0x0D:
       if (first) { X.brk = 1; X.brow = ((c->par >> 4) * 10) + (c->par & 15); }
@@ -724,7 +769,13 @@ static void run_effect(xchan_t *c, int tick) {
           c->vib_type = c->par & 7;
           break;
         case 0x5:
-          break;                                  // set finetune: rare, not modelled
+          /* E5x: set finetune from the note (Snd_fx.cpp:5341). FT2 writes the
+             value as (x-8)<<4 and keeps it for the following notes. */
+          if (first && c->row_note >= 1 && c->row_note <= 96) {
+            c->ft = (int8_t) (uint8_t) (((c->par & 15) - 8) << 4);
+            if (c->period) c->period = note_period(c->row_note - 1, c->rel, c->ft);
+          }
+          break;
         case 0x6:
           if (first) {
             int p = c->par & 15;
@@ -765,7 +816,7 @@ static void run_effect(xchan_t *c, int tick) {
           if (c->vol < 0) c->vol = 0;
           break;
         case 0xC:
-          if (tick == (c->par & 15)) c->vol = 0;
+          if (tick == (c->par & 15)) { c->vol = 0; c->fast_ramp = 1; }
           break;
         case 0xD:
           if (tick == (c->par & 15)) {
@@ -801,6 +852,7 @@ static void run_effect(xchan_t *c, int tick) {
     case 0x14:
       if (tick == c->par) {
         const xins_t *ins = chan_ins(c);
+        c->fast_ramp = 1;
         c->keyoff = 1;
         if (!ins || !ins->nvol || !(ins->vtype & 1)) { c->vol = 0; c->fade = 0; c->notefade = 1; }
         else c->notefade = 0;
@@ -970,13 +1022,20 @@ static void chan_update_vol(xchan_t *ch) {
       int pr = pan < 256 ? xmpan[pan] : 65536;
       ch->lgain = (3 * v * pl) / 512;
       ch->rgain = (3 * v * pr) / 512;
-      if (ch->lgain != ch->tgain_l || ch->rgain != ch->tgain_r) {
-        ch->dgl = (ch->lgain - ch->cgl) / XM_RAMP;
-        ch->dgr = (ch->rgain - ch->cgr) / XM_RAMP;
-        ch->rleft = XM_RAMP;
-        ch->tgain_l = ch->lgain;
-        ch->tgain_r = ch->rgain;
+      {
+        int tl = ch->lgain << 16, tr = ch->rgain << 16;
+        if (tl != ch->tgain_l || tr != ch->tgain_r) {
+          int rlen = ch->fast_ramp ? XM_RAMP : X.spt;
+          if (rlen < XM_RAMP) rlen = XM_RAMP;
+          if (rlen > (1 << 19)) rlen = 1 << 19;
+          ch->dgl = (int) (((int64_t) tl - ch->cgl) / rlen);
+          ch->dgr = (int) (((int64_t) tr - ch->cgr) / rlen);
+          ch->rleft = rlen;
+          ch->tgain_l = tl;
+          ch->tgain_r = tr;
+        }
       }
+      ch->fast_ramp = 0;
     }
   }
   {
@@ -988,7 +1047,8 @@ static void chan_update_vol(xchan_t *ch) {
         uint32_t j = idx + (uint32_t) (((uint64_t) ch->step * (uint32_t) (span * k) / 4u) >> 16);
         int t;
         if (j >= ch->len) j = ch->loop < ch->len ? ch->loop : 0;
-        t = (int8_t) ch->data[j];
+        t = smp_read(ch->data, j, ch->is16);
+        if (ch->is16) t >>= 8;
         if (t < 0) t = -t;
         if (t > vu) vu = t;
       }
@@ -1008,12 +1068,12 @@ static void chan_tick(xchan_t *ch, int tick) {
   if (ch->vib_on && ch->vib_depth) {
     int delta;
     int type = ch->vib_type & 3;
-    if (type == 0) delta = modsin[ch->vib_pos & 63];
-    else if (type == 1) { delta = (ch->vib_pos < 32 ? 0 : 255) - ch->vib_pos * 4; delta = -delta; }
-    else if (type == 2) delta = ch->vib_pos < 32 ? 127 : -127;
-    else delta = 0;
+    delta = vib_delta(type, ch->vib_pos);
+    if (type == 1) delta = -delta;              // FT2: ramp down is upside down
     delta = (-delta * ch->vib_depth) / 64;
-    p += delta;
+    /* ProcessVibrato passes this to DoFreqSlide, which for XM does
+       period -= amount (Snd_fx.cpp:6300), so the period moves the other way */
+    p -= delta;
     if (!first) ch->vib_pos = (ch->vib_pos + ch->vib_speed) & 63;
   }
   if (ch->trem_on) tremolo_tick(ch, tick);
@@ -1616,8 +1676,9 @@ static int xm_hw_compat_expand(void)
     int k = 0;
     if (!s->data || !s->len) continue;
     if (s->stereo) { xm_hw_reason = 2; return 0; }
-    /* ltype 2 (bidirectional) is played as a forward loop, exactly like the
-       software mixer below, so it is not a reason to fall back */
+    /* the RTL plays one direction only: a bidi loop has to use the software
+       mixer, which reflects at the loop end */
+    if (s->ltype == 2 && s->llen) { xm_hw_reason = 2; return 0; }
     /* the state words hold a 16-bit length: decimate only the long samples by a
        power of two and scale the voice step, so the pitch stays the same */
     while ((s->len >> k) > 0xFFFFu) k++;
@@ -1633,7 +1694,7 @@ static int xm_hw_compat_expand(void)
     /* the source bytes may be odd: they are read byte by byte and copied to an
        aligned 16-bit arena, so only the window matters here */
     if (a < SDRAM_BASE ||
-        a + s->len > SDRAM_BASE + SDRAM_FILE_MAX) { xm_hw_reason = 4; return 0; }
+        a + s->len * (s->is16 ? 2u : 1u) > SDRAM_BASE + SDRAM_FILE_MAX) { xm_hw_reason = 4; return 0; }
     s->hw_shift = (uint8_t) k;
     need += (nlen * 2u + 7u) & ~7u;
   }
@@ -1662,8 +1723,10 @@ static int xm_hw_compat_expand(void)
     cur = (cur + 7u) & ~7u;
     dst = (int16_t *)(uintptr_t)cur;
     if (!k) {
-      for (j = 0; j < (int)s->len; j++)
-        dst[j] = (int16_t)((int)(int8_t)s->data[j] << 8);
+      for (j = 0; j < (int)s->len; j++) {
+        if (s->is16) dst[j] = (int16_t)(s->data[j * 2] | (s->data[j * 2 + 1] << 8));
+        else dst[j] = (int16_t)((int)(int8_t)s->data[j] << 8);
+      }
     } else {
       /* box average of 1 << k source frames: cheap anti-aliasing, and the
          step is scaled by the same factor */
@@ -1673,12 +1736,14 @@ static int xm_hw_compat_expand(void)
         int sum = 0;
         for (t = 0; t < w; t++) {
           uint32_t idx = base + t;
-          sum += (int)(int8_t)s->data[idx < s->len ? idx : s->len - 1u];
+          if (idx >= s->len) idx = s->len - 1u;
+          if (s->is16) sum += smp_read(s->data, idx, 1);
+          else sum += (int)(int8_t)s->data[idx];
         }
         {
           int half = (int)w / 2;
           int avg = (sum >= 0) ? (sum + half) / (int)w : (sum - half) / (int)w;
-          dst[j] = (int16_t)(avg << 8);
+          dst[j] = s->is16 ? (int16_t) avg : (int16_t)(avg << 8);
         }
       }
     }
@@ -1716,8 +1781,10 @@ static inline void emit_sample(int32_t l32, int32_t r32, int32_t og) {
  * get a per-frame loop that mirrors Fastmix.cpp's boundary handling. */
 static void mix_slow(xchan_t *ch, int n) {
   int stereo = (ch->smp >= 0 && ch->smp < X.nsmp) ? X.smp[ch->smp].stereo : 0;
+  int is16 = ch->is16;
+  int shift = is16 ? 16 : 8;
   const uint8_t *L = ch->data;
-  const uint8_t *R = ch->data + ch->len;
+  const uint8_t *R = ch->data + ch->len * (is16 ? 2 : 1);
   uint32_t loop = ch->loop, end = ch->end, llen = ch->llen;
   int64_t pos = (int64_t) ch->pos;
   int64_t lo64 = (int64_t) ((uint64_t) loop << 16);
@@ -1765,26 +1832,26 @@ static void mix_slow(xchan_t *ch, int n) {
     }
     if (X.interp && idx < ch->len) {
       uint32_t fr = ((uint32_t) pos >> 8) & 0xFFu;
-      int a = (int8_t) L[idx];
+      int a = smp_read(L, idx, is16);
       int b;
-      if (idx + 1 < end) b = (int8_t) L[idx + 1];
+      if (idx + 1 < end) b = smp_read(L, idx + 1, is16);
       else if (!llen || ping) b = a;
-      else { b = (int8_t) L[loop + (idx + 1 - end) % llen]; }
+      else b = smp_read(L, loop + (idx + 1 - end) % llen, is16);
       sL = a + (((b - a) * (int32_t) fr) >> 8);
       if (stereo) {
-        a = (int8_t) R[idx];
-        if (idx + 1 < end) b = (int8_t) R[idx + 1];
+        a = smp_read(R, idx, is16);
+        if (idx + 1 < end) b = smp_read(R, idx + 1, is16);
         else if (!llen || ping) b = a;
-        else b = (int8_t) R[loop + (idx + 1 - end) % llen];
+        else b = smp_read(R, loop + (idx + 1 - end) % llen, is16);
         sR = a + (((b - a) * (int32_t) fr) >> 8);
       } else sR = sL;
     } else {
-      sL = (int8_t) L[idx];
-      sR = stereo ? (int8_t) R[idx] : sL;
+      sL = smp_read(L, idx, is16);
+      sR = stereo ? smp_read(R, idx, is16) : sL;
     }
 
-    mixbuf[2 * i] += (sL * lg) >> 8;
-    mixbuf[2 * i + 1] += (sR * rg) >> 8;
+    mixbuf[2 * i] += (sL * lg) >> shift;
+    mixbuf[2 * i + 1] += (sR * rg) >> shift;
     if (dir > 0) pos += ch->step;
     else pos -= ch->step;
   }
@@ -1814,17 +1881,6 @@ static void mix_slow(xchan_t *ch, int n) {
 
 // Next source frame for interpolation: a forward loop wraps across its start,
 // so the last loop frame interpolates into the first one.
-static inline int s_next(const uint8_t *d, uint32_t idx, uint32_t end,
-                         uint32_t loop, uint32_t llen, int a) {
-  if (idx + 1 < end) return (int8_t) d[idx + 1];
-  if (!llen) return a;
-  {
-    uint32_t o = idx + 1 - end;
-    if (o >= llen) o %= llen;
-    return (int8_t) d[loop + o];
-  }
-}
-
 #ifdef HOST
 static int xm_solo = -2;
 static int xm_solo_ch(void) {
@@ -1895,8 +1951,8 @@ static void mix(int n) {
         pos += ch->step;
       }
       ch->pos = pos;
-      ch->cgl = ch->lgain;
-      ch->cgr = ch->rgain;
+      ch->cgl = ch->tgain_l;
+      ch->cgr = ch->tgain_r;
       ch->rleft = 0;
       continue;
     }
@@ -1906,13 +1962,17 @@ static void mix(int n) {
     }
     gl = ch->cgl; gr = ch->cgr; dl = ch->dgl; dr = ch->dgr; rl = ch->rleft;
     {
+      int gll = gl >> 16, grr = gr >> 16;
+    {
       uint64_t pos = ch->pos;
       uint32_t step = ch->step, end = ch->end, loop = ch->loop, llen = ch->llen;
       const uint8_t *data = ch->data;
+      int is16 = ch->is16;
+      int shift = is16 ? 16 : 8;
       for (int i = 0; i < n; i++) {
         uint32_t idx;
         int s;
-        if (rl) { gl += dl; gr += dr; rl--; }
+        if (rl) { gl += dl; gr += dr; rl--; gll = gl >> 16; grr = gr >> 16; }
         idx = (uint32_t) (pos >> 16);
         if (idx >= end) {
           uint32_t over;
@@ -1923,20 +1983,19 @@ static void mix(int n) {
           idx = loop + over;
         }
         if (X.interp) {
-          s = s_next(data, idx, end, loop, llen, (int8_t) data[idx]);
-          {
-            int a = (int8_t) data[idx];
-            uint32_t fr = (uint32_t) (pos >> 8) & 0xFFu;
-            s = a + (((s - a) * (int32_t) fr) >> 8);
-          }
+          int a = smp_read(data, idx, is16);
+          int b = s_next(data, idx, end, loop, llen, a, is16);
+          uint32_t fr = (uint32_t) (pos >> 8) & 0xFFu;
+          s = a + (((b - a) * (int32_t) fr) >> 8);
         } else {
-          s = (int8_t) data[idx];
+          s = smp_read(data, idx, is16);
         }
-        mixbuf[2 * i] += (s * gl) >> 8;
-        mixbuf[2 * i + 1] += (s * gr) >> 8;
+        mixbuf[2 * i] += (s * gll) >> shift;
+        mixbuf[2 * i + 1] += (s * grr) >> shift;
         pos += step;
       }
       ch->pos = pos;
+    }
     }
     ch->cgl = gl; ch->cgr = gr;
     ch->dgl = dl; ch->dgr = dr; ch->rleft = rl;
@@ -2174,6 +2233,7 @@ static int parse_xm(uint32_t size) {
           s->vol = h[12] > 64 ? 64 : h[12];
           s->pan = h[15];                       // 0 is hard left, not centre
           s->ltype = (uint8_t) (type & 3u);
+          s->is16 = (uint8_t) (bits == 16);
           s->hw_data = 0;
           s->ft = ft;
           s->rel = (int8_t) h[16];
@@ -2191,11 +2251,15 @@ static int parse_xm(uint32_t size) {
           {
             int pk = 0;
             for (int q = 0; q < (int) s->len; q++) {
-              int v = (int8_t) s->data[q];
+              int v;
+              if (s->is16) {
+                v = (int16_t) (s->data[q * 2] | (s->data[q * 2 + 1] << 8));
+                v >>= 8;
+              } else v = (int8_t) s->data[q];
               if (v < 0) v = -v;
               if (v > pk) pk = v;
             }
-            s->peak = (uint8_t) pk;
+            s->peak = (uint8_t) (pk > 255 ? 255 : pk);
           }
           X.nsmp++;
           ins->nsmp++;
