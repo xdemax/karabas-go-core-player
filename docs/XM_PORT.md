@@ -47,7 +47,7 @@
 | B9 | Snd_fx.cpp:1663-1680 | nVolume из сэмпла, SMP_NODEFAULTVOLUME | есть | = |
 | B10 | Snd_fx.cpp:1692-1705 | pan сэмпла только при bUpdVol | есть | = |
 | B11 | Snd_fx.cpp:3024-3065 | K00 глотает ноту; note-off без env = cut, с env = release | ≈ | ≈ |
-| B12 | Snd_fx.cpp:3050-3058 | note-off + vol column/instr не режет | режем всегда | ≠ |
+| B12 | Snd_fx.cpp:3050-3058 | note-off + vol column/instr не режет (+ kFT2ReloadSampleSettings) | `do_note_cell` (has_inst/has_vol) | = |
 | B13 | Sndmix.cpp:1380-1400 | fade -= fade*2/тик, тихая точка → stop | есть | = |
 | B14 | Snd_fx.cpp:5304 | E1/E2/E5/E6/E9/EA/EB/EC/ED/EE + E3 glissando | E3 нет | ≈ |
 | B15 | Snd_fx.cpp:4915 | Vibrato: depth*4, memory, waveform | есть | = |
@@ -108,7 +108,7 @@
 
 ## Как проверять
 
-- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (62 кейса)
+- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (64 кейса)
 - Наш рендер: `host/render_xm song.xm out.wav 15` (`XM_SOLO=<n>`, `XM_TRACE_CH=<n>`)
 - Эталон: `host/ref_render song.xm out.wav 15` (libopenmpt API; `REF_IL` — фильтр)
 - Корреляция: `/tmp/opencode/corr ours ref 15 3000`

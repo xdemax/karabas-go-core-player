@@ -661,12 +661,25 @@ static void do_note_cell(xchan_t *c, int note, int inst) {
 
   if (note == 97) {
     const xins_t *ins = chan_ins(c);
+    /* XM: key-off + sample is a note cut, but only if no instrument number
+       and no volume command sit in the same cell (Snd_fx.cpp:3054) */
+    int has_inst = (inst > 0 && inst <= X.nins);
+    int has_vol = (c->volcol >= 0x10 && c->volcol <= 0x50) || c->eff == 0x0C;
     c->keyoff = 1;
     if (!ins || !ins->nvol || !(ins->vtype & 1)) {
-      // no volume envelope: note-off is a note cut (Snd_fx.cpp:3043)
-      c->vol = 0;
-      c->fade = 0;
-      c->notefade = 1;
+      if (!has_inst && !has_vol) {
+        // no volume envelope and a bare key-off: note cut (Snd_fx.cpp:3043)
+        c->vol = 0;
+        c->fade = 0;
+        c->notefade = 1;
+        return;
+      }
+      if (has_inst) {
+        /* kFT2ReloadSampleSettings: any instrument number recalls the volume
+           and panning of the sample that is already playing */
+        if (c->len && c->smp >= 0) set_volume_pan(c, c->smp);
+        c->fast_ramp = 1;
+      }
     }
     return;
   }

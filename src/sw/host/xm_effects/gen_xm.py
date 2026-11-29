@@ -424,6 +424,22 @@ def case_keyoff_noenv():
                             segments=[seg(0, 2), seg(2, 8)])
 
 
+def case_keyoff_instr():
+    return one_channel_case(rows((0, note(C4, 1, 0x30)),
+                                 (1, note(KEYOFF, 1)),
+                                 (3, note(None, None, 0x20))),
+                            effect="key-off + instrument is not a note cut",
+                            segments=[seg(0, 1), seg(1, 3), seg(3, 5)])
+
+
+def case_keyoff_volcol():
+    return one_channel_case(rows((0, note(C4, 1, 0x20)),
+                                 (1, note(KEYOFF, None, 0x10)),
+                                 (3, note(None, None, 0x30))),
+                            effect="key-off + volume column is not a note cut",
+                            segments=[seg(0, 1), seg(1, 3), seg(3, 5)])
+
+
 def case_venv_decay():
     env = envelope([(0, 64), (60, 0)])
     ins = Instrument([Sample()], vol_env=env)
@@ -809,6 +825,8 @@ CASES = {
     "venv_decay": case_venv_decay,
     "venv_release": case_venv_release,
     "keyoff_noenv": case_keyoff_noenv,
+    "keyoff_instr": case_keyoff_instr,
+    "keyoff_volcol": case_keyoff_volcol,
     "panenv": case_panenv,
     "panenv_loop": case_panenv_loop,
     "autovib": case_autovib,
