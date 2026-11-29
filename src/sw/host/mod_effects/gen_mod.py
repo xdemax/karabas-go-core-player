@@ -138,11 +138,14 @@ def case_loop():
     return m, dict(effect="forward loop 64+128", segments=[seg(0, 2), seg(2, 5)])
 
 
-def case_sig_15():                     # N.T. = 15 sample slots, NoiseTracker
-    m = Mod(magic="N.T.", slots=15)
+def case_nst31():                      # N.T. with 31 slots: NoiseTracker, vblank timing
+    # 15-slot (15-instrument) modules are not supported by the reference
+    # (Load_mod.cpp always reads 31 headers); such files must fail to load.
+    m = Mod(magic="N.T.")
     ins = m.sample(sine(256, 90, 32), loop_len=256)
     m.cell(0, 0, 0, note(0), ins)
-    return m, dict(effect="N.T. 15-slot header, vblank timing", segments=[seg(0, 2), seg(2, 4)])
+    m.cell(0, 1, 0, 0, 0, 0x0F, 0x0C)   # vblank: F0C is the speed
+    return m, dict(effect="N.T. 31-slot header, vblank timing", segments=[seg(0, 2), seg(2, 4)])
 
 
 def case_sig_xchn():                   # 8CHN
@@ -253,7 +256,7 @@ def case_one_shot_loop():
 CASES = {
     "base": case_base,
     "loop": case_loop,
-    "sig_15": case_sig_15,
+    "nst31": case_nst31,
     "sig_xchn": case_sig_xchn,
     "sig_xxch": case_sig_xxch,
     "sig_tdz": case_sig_tdz,

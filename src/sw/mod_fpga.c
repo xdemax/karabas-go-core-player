@@ -10,7 +10,7 @@
 #include "fastmix.h"
 #include "mmio.h"
 
-#define MOD_MAX_CH 8
+#define MOD_MAX_CH 32   /* MAX_BASECHANNELS of the reference */
 #define MIX_CHUNK 256
 
 static const uint16_t periods[36] = {
@@ -74,7 +74,10 @@ typedef struct {
   int loop_row, loop_count, loop_jump;
   int pat_delay;              // EEx: extra passes over the current row
   int replaying;              // the row is being replayed by EEx
-  int n_inst;                 // 15 for N.T., else 31
+  int n_inst;                 // 31 (the reference always reads 31 headers)
+  int vblank;                 // kMODVBlankTiming: Fxx sets the speed (50 Hz ticks)
+  int flt8;                   // Startrekker 8 channel: two 4-channel patterns per order
+  int delta;                  // Inconexia: delta-coded sample data
   int loops;                  // wraps at the end of the order list (restart order)
   int active, ended;
   char err[48];
@@ -174,12 +177,21 @@ static int wave_delta(uint8_t type, uint8_t pos, int depth, int shift) {
   return (v * depth) >> shift;
 }
 
+/* One pattern cell: FLT8 keeps two 4-channel patterns per logical pattern. */
+static const uint8_t *pat_cell(int pat, int row, int ch) {
+  if (M.flt8) {
+    int half = ch >= 4, c = ch & 3;
+    return M.pat + ((uint32_t) (pat * 2 + half) * 64u + (uint32_t) row) * 16u + (uint32_t) (c * 4);
+  }
+  return M.pat + ((uint32_t) pat * 64u + (uint32_t) row) * (uint32_t) M.chn * 4u + (uint32_t)(ch * 4);
+}
+
 static void parse_row(void) {
   int pat_idx = M.orders[M.order];
   if (pat_idx >= M.num_pat) pat_idx = 0;
   for (int c = 0; c < M.chn; c++) {
     mod_chan_t *ch = &M.ch[c];
-    const uint8_t *p = M.pat + ((pat_idx * 64 + M.row) * M.chn + c) * 4;
+    const uint8_t *p = pat_cell(pat_idx, M.row, c);
     uint8_t b0 = p[0], b1 = p[1], b2 = p[2], b3 = p[3];
     int inst = (b0 & 0xF0) | (b2 >> 4);
     uint16_t period = (uint16_t) (((b0 & 0x0F) << 8) | b1);
@@ -269,6 +281,7 @@ static void parse_row(void) {
         if (ex) ch->trem_speed = (uint8_t) ex;
         if (ey) ch->trem_depth = (uint8_t) ey;
         break;
+      case 0x8: ch->pan = (uint8_t) b3; break;         /* 8xx: panning 0..255 */
       case 0x9: ch->pos = (uint32_t) b3 << 8 << 16; break;
       case 0xA: break;
       case 0xB: M.pos_jump = b3; break;
@@ -285,7 +298,9 @@ static void parse_row(void) {
         break;
       case 0xF:
         if (b3) {
-          if (b3 < 32) M.speed = b3;
+          /* kMODVBlankTiming (Snd_fx.cpp:3671): every Fxx sets the tick count.
+             Otherwise Fxx < 0x20 is the speed, the rest is the tempo (BPM). */
+          if (M.vblank || b3 < 32) M.speed = b3;
           else M.tempo = b3;
           int spt = 120000 / (M.tempo ? M.tempo : 125);
           if (spt < 1) spt = 1;
@@ -539,14 +554,17 @@ static void mix(int n) {
       ch->active = 0;
     }
   }
-  int shift = M.chn > 4 ? 1 : 0;
+  /* Load_mod.cpp:430: the reference pre-amps by Clamp(256 / channels, 32, 128)
+     ("256 / #channels" is the level at which every channel at full volume just
+     does not clip).  2.0 is unity against its 48 kHz output at four channels
+     (measured on the harness base case). */
+  int pre = 256 / (M.chn ? M.chn : 4);
+  if (pre < 32) pre = 32; else if (pre > 128) pre = 128;
   for (int i = 0; i < n; i++) {
-    int32_t l = fmout[2 * i] >> shift;
-    int32_t r = fmout[2 * i + 1] >> shift;
-    // Calibrated against libopenmpt on dintro.mod: unity gain was 1.6x too quiet
-    // (RMS 2002 vs 3226), so apply 8/5. Peak stays below full scale.
-    l = (l * s_vol * 8) / (64 * 5);
-    r = (r * s_vol * 8) / (64 * 5);
+    int32_t l = fmout[2 * i];
+    int32_t r = fmout[2 * i + 1];
+    l = (int32_t) (((int64_t) l * s_vol * 2 * pre) / (64 * 64));
+    r = (int32_t) (((int64_t) r * s_vol * 2 * pre) / (64 * 64));
     if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
     if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
     int32_t al = l < 0 ? -l : l, ar = r < 0 ? -r : r;
@@ -634,74 +652,136 @@ int fpga_mod_pause(int on) {
   return s_paused;
 }
 
+/* The signatures of Load_mod.cpp:160-240 (CheckMODMagic). */
+typedef struct {
+  int channels, pattern_off, vblank, flt8, swap, delta;
+} mod_magic_t;
+
+static int check_magic(const uint8_t *m, mod_magic_t *r) {
+  memset(r, 0, sizeof(*r));
+  r->pattern_off = 1084;
+  if (!memcmp(m, "M.K.", 4) || !memcmp(m, "M!K!", 4) || !memcmp(m, "PATT", 4) ||
+      !memcmp(m, "NSMS", 4) || !memcmp(m, "LARD", 4)) {
+    r->channels = 4;                                   /* ProTracker and compatible */
+  } else if (!memcmp(m, "M&K!", 4) || !memcmp(m, "FEST", 4) || !memcmp(m, "N.T.", 4)) {
+    r->channels = 4; r->vblank = 1;                    /* NoiseTracker / His Master's */
+  } else if (!memcmp(m, "OKTA", 4) || !memcmp(m, "OCTA", 4)) {
+    r->channels = 8;
+  } else if (!memcmp(m, "CD81", 4) || !memcmp(m, "CD61", 4)) {
+    r->channels = m[2] - '0';                          /* Octalyser (Atari) */
+  } else if (m[0] == 'M' && !m[1] && !m[2] && !m[3]) {
+    r->channels = 4; r->delta = 1;                     /* Inconexia, delta samples */
+  } else if (m[0] == '8' && !m[1] && !m[2] && !m[3]) {
+    r->channels = 8; r->delta = 1;
+  } else if (!memcmp(m, "FA0", 3) && m[3] >= '4' && m[3] <= '8') {
+    r->channels = m[3] - '0'; r->pattern_off = 1088;   /* Digital Tracker (Atari) */
+  } else if ((!memcmp(m, "FLT", 3) || !memcmp(m, "EXO", 3)) && (m[3] == '4' || m[3] == '8')) {
+    r->channels = m[3] - '0'; r->vblank = 1;           /* Startrekker */
+    r->flt8 = (m[3] == '8');
+  } else if (m[0] >= '1' && m[0] <= '9' && !memcmp(m + 1, "CHN", 3)) {
+    r->channels = m[0] - '0';
+  } else if (m[0] >= '1' && m[0] <= '9' && m[1] >= '0' && m[1] <= '9' &&
+             (!memcmp(m + 2, "CH", 2) || !memcmp(m + 2, "CN", 2))) {
+    r->channels = (m[0] - '0') * 10 + (m[1] - '0');
+  } else if (!memcmp(m, "TDZ", 3) && m[3] >= '1' && m[3] <= '9') {
+    r->channels = m[3] - '0';                          /* TakeTracker */
+  } else if (!memcmp(m, ".M.K", 4)) {
+    r->channels = 4; r->swap = 1;                      /* Apocalypse Abyss */
+  } else if (!memcmp(m, "WARD", 4)) {
+    r->channels = 8;                                   /* Aleshar */
+  } else {
+    return 0;
+  }
+  if (r->channels < 1 || r->channels > MOD_MAX_CH) return 0;
+  return 1;
+}
+
 static int parse_mod(uint32_t size) {
-  if (size < 604) { set_error("MOD: too short"); return -1; }
+  if (size < 1084) { set_error("MOD: too short"); return -1; }
   const uint8_t *p = M.mod;
+  mod_magic_t mg;
+  if (!check_magic(p + 1080, &mg)) { set_error("MOD: unknown signature"); return -1; }
   memcpy(M.title, p, 20);
   M.title[20] = 0;
   for (int i = 19; i >= 0 && M.title[i] == ' '; i--) M.title[i] = 0;
+  M.chn = mg.channels;
+  M.flt8 = mg.flt8;
+  M.vblank = mg.vblank;
+  M.delta = mg.delta;
+  M.n_inst = 31;
 
-  /* 15-instrument modules (N.T.) keep 15 sample headers: the orders, the
-   * signature and the patterns all move 480 bytes earlier. xmlmod.c:242 reads
-   * only ninst headers and then computes every offset from the file position. */
-  int slots = 31;
-  const uint8_t *sig = p + 1080;
-  int nchan = 0;
-  /* the 31-instrument header is 1084 bytes: a shorter file has no marker there */
-  if (size >= 1084) {
-    if (!memcmp(sig, "M.K.", 4) || !memcmp(sig, "M!K!", 4) || !memcmp(sig, "4CHN", 4) ||
-        !memcmp(sig, "N.T.", 4) || !memcmp(sig, "FLT4", 4)) nchan = 4;
-    else if (!memcmp(sig, "6CHN", 4)) nchan = 6;
-    else if (!memcmp(sig, "8CHN", 4) || !memcmp(sig, "OCTA", 4) || !memcmp(sig, "CD81", 4)) nchan = 8;
-  }
-  if (!nchan && !memcmp(p + 600, "N.T.", 4)) { slots = 15; nchan = 4; sig = p + 600; }
-  if (!nchan) { set_error("MOD: unknown signature"); return -1; }
-  int chn = nchan;
-  M.chn = chn;
-  M.n_inst = (!memcmp(sig, "N.T.", 4)) ? 15 : slots;
-
-  uint32_t hdr = 20u + (uint32_t) slots * 30u;      /* sample headers end here */
-  M.song_len = p[hdr];
-  M.restart = p[hdr + 1];
-  if (M.song_len < 1 || M.song_len > 128) M.song_len = 1;
-  if (M.restart < 0 || M.restart >= M.song_len) M.restart = 0;
-  for (int i = 0; i < 128; i++) M.orders[i] = p[hdr + 2 + i];
-
-  M.num_pat = 1;
-  for (int i = 0; i < M.song_len; i++) if (M.orders[i] + 1 > M.num_pat) M.num_pat = M.orders[i] + 1;
-  M.pat = p + hdr + 134;                            /* after orders + signature */
-  uint32_t data_off = hdr + 134 + (uint32_t) M.num_pat * 64 * chn * 4;
-  if (data_off > size) { set_error("MOD: bad patterns"); return -1; }
-
+  /* Sample headers (MODTools.cpp:180-240, MODSampleHeader::ConvertToMPT). */
+  M.song_len = p[950];
+  M.restart = p[951];
+  for (int i = 0; i < 128; i++) M.orders[i] = p[952 + i];
   memset(M.smp, 0, sizeof(M.smp));
-  uint32_t off = data_off;
-  for (int i = 0; i < M.n_inst; i++) {
-    const uint8_t *s = p + 20 + i * 30;
-    uint32_t len = (uint32_t) be16(s + 22) * 2;          // the MOD header is in words
-    uint32_t loop_start = (uint32_t) be16(s + 26) * 2;
-    uint32_t loop_len = (uint32_t) be16(s + 28) * 2;
-    uint8_t vol = s[25] > 64 ? 64 : s[25];
-    int8_t ft = (int8_t) (s[24] & 0x0F);
-    if (ft >= 8) ft -= 16;
-    /* A file may be truncated mid-sample (TUNE.MOD is 26 bytes short): keep the
-     * bytes that exist instead of refusing the whole module. */
-    if (off >= size) len = 0;
-    else if (len > size - off) len = size - off;
-    M.smp[i].finetune = ft;
-    M.smp[i].len = len;
-    M.smp[i].loop_start = loop_start;
-    if (loop_len > 2 && loop_start < len) {
-      if (loop_start + loop_len > len) loop_len = len - loop_start;   // PT truncates the loop
-    } else loop_len = 0;
-    M.smp[i].loop_len = loop_len;
-    M.smp[i].vol = vol;
-    M.smp[i].data = len ? (const int8_t *) (p + off) : 0;
-    off += len;
+  {
+    uint32_t off = (uint32_t) mg.pattern_off;
+    /* the patterns between the order list and the sample data */
+    int npat = 0;
+    for (int i = 0; i < 128; i++) if (M.orders[i] < 128 && M.orders[i] + 1 > npat) npat = M.orders[i] + 1;
+    if (npat < 1) npat = 1;
+    if (mg.flt8) npat *= 2;                          /* two physical patterns per order item */
+    M.pat = p + mg.pattern_off;
+    off += (uint32_t) npat * 64u * (uint32_t) (mg.flt8 ? 4 : M.chn) * 4u;
+    if (off > size) { set_error("MOD: bad patterns"); return -1; }
+    /* sample header lengths use 31 slots for every signature (Load_mod.cpp:360) */
+    for (int i = 0; i < 31; i++) {
+      const uint8_t *h = p + 20 + i * 30;
+      uint32_t len, ls, ll;
+      uint8_t vol = h[25], ft = h[24] & 0x0F;
+      len = (uint32_t) be16(h + 22) * 2;             /* header counts words */
+      ls = (uint32_t) be16(h + 26) * 2;
+      ll = (uint32_t) be16(h + 28) * 2;
+      if (len == 2) len = 0;                         /* ConvertToMPT: a 2-byte sample is empty */
+      if (vol > 64) vol = 64;
+      M.smp[i].vol = (uint8_t) (vol * 4 > 255 ? 255 : vol * 4);
+      M.smp[i].finetune = (int8_t) ((ft >= 8) ? (int) ft - 16 : (int) ft);
+      /* loop start stored as words but meant as bytes (Soundtracker modules) */
+      if (ll > 2 && ls + ll > len && ls / 2 + ll <= len) ls /= 2;
+      if (len) {
+        if (ls >= len) ls = len - 1;
+        if (ls > ls + ll || ll < 4 || ll < 4) { ls = 0; ll = 0; }
+        if (ls + ll > len) ll = len - ls;
+        if (ll < 4) { ls = 0; ll = 0; }
+        /* breakpoint loop at the very start in a 4-channel module: no loop */
+        if (ll && ls == 0 && ll <= 8 && len > ll && M.chn == 4) ll = 0;
+      } else { ls = ll = 0; }
+      if (off >= size) len = 0;                      /* a truncated file keeps what exists */
+      else if (len > size - off) len = size - off;
+      if (len < 0) len = 0;
+      if (ls + ll > len) { ll = ls < len ? len - ls : 0; ls = ls < len ? ls : 0; }
+      M.smp[i].len = len;
+      M.smp[i].loop_start = ls;
+      M.smp[i].loop_len = ll;
+      M.smp[i].data = len ? (const int8_t *) (p + off) : 0;
+      off += len;
+    }
+    if (M.delta) {
+      /* Inconexia: the sample data is delta coded in place */
+      for (int i = 0; i < 31; i++) {
+        int8_t *d = (int8_t *) M.smp[i].data;
+        for (uint32_t k = 1; k < M.smp[i].len; k++) d[k] = (int8_t) (d[k] + d[k - 1]);
+      }
+    }
   }
+  /* Orders: clamp, the restart 0x78 quirk on 4 channels, FLT8 halves the order value */
+  if (M.song_len > 128) M.song_len = 128;
+  if (M.song_len == 0) {
+    M.song_len = 128;
+    while (M.song_len > 1 && M.orders[M.song_len - 1] == 0) M.song_len--;
+  }
+  if (M.flt8) for (int i = 0; i < 128; i++) M.orders[i] /= 2;
+  if (M.restart >= M.song_len || (M.restart == 0x78 && M.chn == 4)) M.restart = 0;
+  M.num_pat = 1;
+  for (int i = 0; i < 128; i++)
+    if (M.orders[i] < 128 && M.orders[i] + 1 > M.num_pat) M.num_pat = M.orders[i] + 1;
   M.size = size;
 
   memset(M.ch, 0, sizeof(M.ch));
-  for (int c = 0; c < chn; c++) M.ch[c].pan = ((c & 3) == 0 || (c & 3) == 3) ? 0 : 255;
+  /* ProTracker panning L-R-R-L (Sndfile.cpp:2130 SetupMODPanning) */
+  for (int c = 0; c < M.chn; c++)
+    M.ch[c].pan = ((c & 3) == 1 || (c & 3) == 2) ? 0xC0 : 0x40;
   M.order = 0;
   M.row = 0;
   M.tick = 0;
