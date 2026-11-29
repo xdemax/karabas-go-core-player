@@ -749,6 +749,40 @@ def case_transpose_limit():
                             segments=[dict(row="all", start=0, end=int(2 * RATE))])
 
 
+def case_pattern_loop_ch():
+    """E6x is per channel: channel 0 loops 3 times, channel 1 five times, so
+    rows 0-2 run five times (a global loop counter would stop after three)."""
+    r = rows((0, [note(C4, 1, 0x40, 0x0E, 0x60), note(C4 - 5, 1, 0x30, 0x0E, 0x60)]),
+             (1, [note(C4 + 4, 1, 0x40), None]),
+             (2, [note(C4 + 7, 1, 0x40, 0x0E, 0x62), note(C4 - 5, None, 0x30, 0x0E, 0x65)]),
+             (4, [note(C4 + 12, 1, 0x40), None]))
+    pats = [pattern(r, nch=2, nrows=8)]
+    xm = make_xm("case", pats, [0], [single_instrument()], channels=2, nrows=8)
+    P = int(3 * ROW)                     # one pass over rows 0-2
+    return xm, dict(name="case", effect="per-channel pattern loop counts",
+                    segments=[dict(row="p1", start=0, end=P),
+                              dict(row="p3", start=2 * P, end=3 * P),
+                              dict(row="p4", start=3 * P, end=4 * P),
+                              dict(row="p5", start=4 * P, end=5 * P),
+                              dict(row="end", start=9 * P, end=11 * P)])
+
+
+def case_loop_e60_restart():
+    """kFT2LoopE60Restart: the next pattern starts on the row of the last E60."""
+    r0 = rows((0, note(C4, 1, 0x40)),
+              (2, note(C4, None, None, 0x0E, 0x60)))
+    r1 = rows((0, note(C4, 1, 0x40)),
+              (1, note(C4 + 2, 1, 0x40)),
+              (2, note(C4 + 4, 1, 0x40)),
+              (3, note(C4 + 5, 1, 0x40)))
+    pats = [pattern(r0, nrows=4), pattern(r1, nrows=4)]
+    xm = make_xm("case", pats, [0, 1], [single_instrument()], nrows=4)
+    return xm, dict(name="case", effect="next pattern starts on the last E60 row",
+                    segments=[dict(row="p0", start=0, end=int(4 * ROW)),
+                              dict(row="p1a", start=int(4 * ROW), end=int(6 * ROW)),
+                              dict(row="p1b", start=int(6 * ROW), end=int(8 * ROW))])
+
+
 def case_order_restart():
     r0 = rows((0, note(C4, 1, 0x40)))
     r1 = rows((0, note(C4 + 12, 1, 0x40)))
@@ -863,6 +897,8 @@ CASES = {
     "retrig_mem": case_retrig_mem,
     "volcol_d0": case_volcol_d0,
     "order_restart": case_order_restart,
+    "pattern_loop_ch": case_pattern_loop_ch,
+    "loop_e60_restart": case_loop_e60_restart,
     "orders_empty": case_orders_empty,
     "keymap_bad": case_keymap_bad,
     "transpose_limit": case_transpose_limit,

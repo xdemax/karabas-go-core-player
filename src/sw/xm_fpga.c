@@ -86,6 +86,7 @@ typedef struct {
   int vramp;                   // CHN_VOLUMERAMP from the previous tick
   int vol_slide, pan_slide;
   int row_ins, row_note, pend_note, pend_ins, note_delay;
+  int loop_row, loop_cnt;               // E6x is per channel in FT2
 } xchan_t;
 
 typedef struct {
@@ -102,7 +103,8 @@ typedef struct {
   int order, row, tick, speed, bpm, tleft, spt;
   uint32_t tickq;                 // Q16 remainder of the tick length
   int jump, brk, brow, pdelay;
-  int loop_row, loop_cnt;
+  int pat_loop_row;               // E6x loop target for this row (-1 = none)
+  int next_pat_start;             // kFT2LoopE60Restart: row the next pattern starts on
   int gvol;
   int active, ended;
   char err[48];
@@ -964,12 +966,30 @@ static void run_effect(xchan_t *c, int tick) {
           }
           break;
         case 0x6:
+          /* PatternLoop (Snd_fx.cpp:6511): E60 sets the start row, E6x with
+             x>0 loops; both are remembered per channel (kITFT2PatternLoop). */
           if (first) {
             int p = c->par & 15;
-            if (p == 0 && X.loop_cnt == 0) X.loop_row = X.row;
-            else if (p) {
-              if (X.loop_cnt == 0) { X.loop_cnt = p; X.brk = 1; X.brow = X.loop_row; X.jump = X.order; }
-              else { X.loop_cnt--; if (X.loop_cnt) { X.brk = 1; X.brow = X.loop_row; X.jump = X.order; } }
+            if (p == 0) {
+              c->loop_row = X.row;
+            } else {
+              int go = 0;
+              if (c->loop_cnt) {
+                c->loop_cnt--;
+                if (c->loop_cnt) go = 1;
+              } else {
+                c->loop_cnt = p;
+                go = 1;
+              }
+              if (go) {
+                X.next_pat_start = c->loop_row;   // FT2 E60 quirk
+                if (c->loop_row >= 0) {
+                  /* kFT2PatternLoopWithJumps: E6x overwrites the break row of
+                     a Dxx located to its left */
+                  if (X.brk) X.brow = c->loop_row;
+                  X.pat_loop_row = c->loop_row;
+                }
+              }
             }
           }
           break;
@@ -1101,6 +1121,7 @@ static void parse_row(void) {
   int pat = X.orders[X.order];
   const uint8_t *p, *end;
   int rows;
+  X.pat_loop_row = -1;
   if (!valid_pattern(pat)) return;
   p = X.pat[pat].d;
   end = X.pat[pat].end;
@@ -1155,23 +1176,50 @@ static void parse_row(void) {
   }
 }
 
+/* Skip orders that point past the pattern list; at the end of the order list
+   FT2 wraps to the restart position (0 = stop).  Returns -1 at song end. */
+static int next_valid_order(int o) {
+  while (o < X.song && !valid_pattern(X.orders[o])) o++;
+  if (o >= X.song || o < 0) {
+    o = X.restart;
+    while (o < X.song && !valid_pattern(X.orders[o])) o++;
+    if (o >= X.song) return -1;
+  }
+  return o;
+}
+
 static void next_row(void) {
   int rows = pat_rows();
-  X.row++;
-  if (X.row >= rows || X.brk) {
-    int o = X.jump >= 0 ? X.jump : X.order + 1;
+  int nextrow = X.row + 1;
+  int neworder = X.order;
+  int wrapped = 0;
+
+  if (nextrow >= rows) { nextrow = 0; neworder = X.order + 1; wrapped = 1; }
+
+  if (X.brk || X.jump >= 0) {
+    /* kFT2PatternLoopWithJumps: Dxx/Bxx fire even while a loop runs */
+    int o = next_valid_order(X.jump >= 0 ? X.jump : X.order + 1);
     int r = X.brk ? X.brow : 0;
     X.jump = -1; X.brk = 0; X.brow = 0; X.pdelay = 0;
-    while (o < X.song && !valid_pattern(X.orders[o])) o++;
-    if (o >= X.song || o < 0) {
-      o = X.restart;
-      while (o < X.song && !valid_pattern(X.orders[o])) o++;
-      if (o >= X.song) { X.active = 0; X.ended = 1; return; }
-    }
+    if (o < 0) { X.active = 0; X.ended = 1; return; }
     X.order = o;
     X.row = r;
-    if (X.row >= pat_rows()) X.row = 0;
+  } else if (X.pat_loop_row >= 0) {
+    /* Pattern loop: repeat the same order from the loop row (Snd_fx.cpp:4110) */
+    X.row = X.pat_loop_row;
+    if (X.row >= rows) { X.order = X.order + 1; X.row = 0; }
+  } else if (wrapped) {
+    /* FT2 starts the next pattern on the row of the last E60
+       (kFT2LoopE60Restart, Sndmix.cpp:818) */
+    int o = next_valid_order(neworder);
+    if (o < 0) { X.active = 0; X.ended = 1; return; }
+    X.order = o;
+    X.row = X.next_pat_start;
+    X.next_pat_start = 0;
+  } else {
+    X.row = nextrow;
   }
+  if (X.row >= pat_rows()) X.row = 0;
   X.tick = 0;
   parse_row();
 }
@@ -2550,7 +2598,9 @@ static int parse_xm(uint32_t size) {
   X.tickq = 0;
   X.tleft = X.spt;
   X.jump = -1; X.brk = 0; X.brow = 0; X.pdelay = 0;
-  X.loop_row = X.loop_cnt = 0;
+  X.pat_loop_row = -1;
+  X.next_pat_start = 0;
+  for (int i = 0; i < XM_CH; i++) X.ch[i].loop_row = -1, X.ch[i].loop_cnt = 0;
   X.gvol = 64;
   X.vol = 64;
   X.paused = 0;

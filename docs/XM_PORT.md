@@ -72,7 +72,7 @@
 | C12 | Snd_fx.cpp:5896-5970 | SampleOffset: param<<8, вне длины → nPeriod=0 | ≈ | ≈ |
 | C13 | Snd_fx.cpp:5650-5745 | kFT2OffsetMemoryRequiresNote (vol-col offset) | нет vol-col offset | ≈ |
 | C14 | Snd_fx.cpp:5650-5745 | kFT2ST3OffsetOutOfRange | есть | = |
-| C15 | Snd_fx.cpp:3186-3200 | kFT2PatternLoopWithJumps, E6x по каналу | глобальный loop | ≠ |
+| C15 | Snd_fx.cpp:3186-3200, 6511 | kFT2PatternLoopWithJumps, E6x по каналу, kFT2LoopE60Restart | `xchan_t.loop_row/loop_cnt`, `next_row` | = |
 | C16 | Snd_fx.cpp:2911-2945 | kFT2VolColDelay/OutOfRangeDelay/PortaDelay | ≈ | ≈ |
 | C17 | Snd_fx.cpp:3400-3540 | volume column + kFT2VolColMemory (D0 с нулём → pan 0) | `apply_volume_column:567` | = |
 | C18 | Snd_fx.cpp:3560-3600 | Cxx set volume | есть | = |
@@ -108,7 +108,7 @@
 
 ## Как проверять
 
-- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (64 кейса)
+- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (66 кейсов)
 - Наш рендер: `host/render_xm song.xm out.wav 15` (`XM_SOLO=<n>`, `XM_TRACE_CH=<n>`)
 - Эталон: `host/ref_render song.xm out.wav 15` (libopenmpt API; `REF_IL` — фильтр)
 - Корреляция: `/tmp/opencode/corr ours ref 15 3000`
