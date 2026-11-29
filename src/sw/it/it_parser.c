@@ -762,6 +762,11 @@ int it_load(const uint8_t *f, size_t size, it_arena_t *meta, it_arena_t *pcm,
             }
             if (minptr > tabend && minptr <= size) {
                 size_t pp = tabend;
+                /* the reference reads the pattern and channel names first, so
+                   the plugin area starts after them */
+                if (pp + 8 <= minptr && !memcmp(f + pp, "PNAM", 4)) pp += 8 + U32(f + pp + 4);
+                if (pp + 8 <= minptr && !memcmp(f + pp, "CNAM", 4)) pp += 8 + U32(f + pp + 4);
+                if (pp > minptr) pp = minptr;
                 while (pp + 9 <= minptr) {
                     const uint8_t *code = f + pp;
                     uint32_t csz = U32(code + 4);
