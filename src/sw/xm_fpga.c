@@ -361,19 +361,32 @@ static void reset_envs(xchan_t *c) {
   c->av_pos = 0;
 }
 
-// One envelope point lookup: value of a point at tick pos, interpolated.
+// One envelope point lookup, interpolated in Q16 like the reference's
+// InstrumentEnvelope::GetValueFromPosition (ModInstrument.cpp:77) and scaled
+// to 0..256. Integer interpolation in 0..64 lost too much at the quiet end of
+// a volume envelope (2/64 instead of 1.07/64).
 static int env_raw(const uint8_t *p, int n, int pos) {
   int x0 = le16(p), y0 = le16(p + 2), i;
-  if (pos <= x0) return y0;
-  for (i = 1; i < n; i++) {
-    int x1 = le16(p + i * 4), y1 = le16(p + i * 4 + 2);
-    if (pos <= x1) {
-      int dx = x1 - x0;
-      return dx ? y0 + (y1 - y0) * (pos - x0) / dx : y1;
+  int32_t v;
+  if (pos <= x0) v = (int32_t) y0 << 16;
+  else {
+    for (i = 1; i < n; i++) {
+      int x1 = le16(p + i * 4), y1 = le16(p + i * 4 + 2);
+      if (pos <= x1) {
+        int dx = x1 - x0;
+        int32_t d = ((int32_t) y1 - (int32_t) y0) << 16;
+        v = ((int32_t) y0 << 16) +
+            (int32_t) (((int64_t) (pos - x0) * d) / dx);
+        goto done;
+      }
+      x0 = x1; y0 = y1;
     }
-    x0 = x1; y0 = y1;
+    v = (int32_t) y0 << 16;
   }
-  return y0;
+done:
+  if (v < 0) v = 0;
+  if (v > (64 << 16)) v = 64 << 16;
+  return (int) ((v * 4 + 32768) >> 16);      /* 0..256 with rounding */
 }
 
 // Envelope position for this tick (Sndmix.cpp:1250): loop first, then sustain.
@@ -992,7 +1005,7 @@ static void chan_update_vol(xchan_t *ch) {
   if (ch->tremor_off) v = 0;
   if (ins) {
     ev = env_value(ins, 0, ch->venv_pos, ch->keyoff);
-    if (ev >= 0) v = v * ev / 64;
+    if (ev >= 0) v = v * ev / 256;
     if (ch->notefade) {
       if (ins->fade) {
         ch->fade -= (int) ins->fade * 2;
@@ -1008,9 +1021,9 @@ static void chan_update_vol(xchan_t *ch) {
     if (ins) {
       pv = env_value(ins, 1, ch->penv_pos, ch->keyoff);
       if (pv >= 0) {
-        int ev = pv - 32;
-        if (pan >= 128) pan += ev * (256 - pan) / 32;
-        else pan += ev * pan / 32;
+        int ev = pv - 128;                    /* -128..128 (4x the -32..32) */
+        if (pan >= 128) pan += ev * (256 - pan) / 128;
+        else pan += ev * pan / 128;
       }
     }
     if (pan < 0) pan = 0;
