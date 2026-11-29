@@ -447,6 +447,12 @@ static void detect_log_key(void) {
   log_enabled = seen;
 }
 
+/* Which block of the main loop has the CPU (the footer shows it next to the
+   longest service gap): v = the panel, b = the one-second block, k = a key,
+   l = the file list, a = anything else. */
+extern uint8_t xm_loop_phase;
+#define PH(a) (xm_loop_phase = (a))
+
 void player_run(void) {
   spi_div(2);
   spi_cs(0xF);
@@ -494,6 +500,7 @@ void player_run(void) {
 #endif
   uint32_t list_t = 0;
   for (;;) {
+    PH('a');
     // F12 is a recovery key. Check the raw keyboard report too, so a short press is not lost
     // while an audio engine is busy filling the FIFO.
     {
@@ -530,6 +537,7 @@ void player_run(void) {
       if (playing) fmt_set_volume(volume_setting);
     }
     if ((uint32_t) (R_US - mix_t0) >= 1000000u) {
+      PH('b');
       uint32_t dt = (uint32_t) (R_US - mix_t0);
       mix_t0 = R_US;
       uint32_t wr = audio_written() - mix_w0;
@@ -568,6 +576,7 @@ void player_run(void) {
       uint32_t c, t;
       int r = fmt_position(&c, &t);
       if (r) info_track_s(c, t, r == 2);
+      PH('v');
       update_view();
     } else if (!np_on && br.nent && (uint32_t) (R_US - list_t) >= 50000u) {
       // Keep the long selected name moving while the player is idle.
@@ -590,6 +599,6 @@ void player_run(void) {
       }
     }
     key_ev_t e;
-    if (key_next(&e)) key(&e);
+    if (key_next(&e)) { PH('k'); key(&e); }
   }
 }

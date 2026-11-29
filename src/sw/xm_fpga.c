@@ -2216,6 +2216,8 @@ static int16_t fmout[XM_MIXBUF * 2];
 static char xm_dbg[64];
 static uint32_t xm_dbg_us, xm_dbg_cycles, xm_dbg_pcycles, xm_dbg_ocycles, xm_dbg_tcycles;
 static uint32_t xm_svc_end_us, xm_svc_gap_us, xm_svc_dur_us;
+uint8_t xm_loop_phase;                 /* the main-loop block that owns the CPU now */
+static uint8_t xm_gap_phase;
 /* g: the longest gap between the end of one service call and the start of the
  *    next (the main loop / the paint), s: the longest call itself (the tick and
  *    the MMIO commits of the mixer) - both in ms, of the last second */
@@ -2582,7 +2584,7 @@ void fpga_xm_service(void) {
     uint32_t now = R_US;
     if (xm_svc_end_us) {
       uint32_t d = now - xm_svc_end_us;
-      if (d > xm_svc_gap_us) xm_svc_gap_us = d;
+      if (d > xm_svc_gap_us) { xm_svc_gap_us = d; xm_gap_phase = xm_loop_phase; }
     }
     xm_svc_end_us = now;
   }
@@ -2671,8 +2673,9 @@ void fpga_xm_service(void) {
         if (st & 0x78u) { *q++ = ' '; *q++ = 't'; q = dbg_u(q, (st >> 3) & 0xFu); }
         if (xm_hw_late) { *q++ = ' '; *q++ = 'l'; q = dbg_u(q, xm_hw_late); }
         *q++ = ' '; *q++ = 'g'; q = dbg_u(q, xm_svc_gap_us / 1000u);
+        *q++ = (char) (xm_gap_phase ? xm_gap_phase : '?');
         *q++ = ' '; *q++ = 's'; q = dbg_u(q, xm_svc_dur_us / 1000u);
-        xm_svc_gap_us = 0; xm_svc_dur_us = 0;
+        xm_svc_gap_us = 0; xm_svc_dur_us = 0; xm_gap_phase = 0;
       } else if (xm_hw_reason) {
         *q++ = ' '; *q++ = 'r'; q = dbg_u(q, xm_hw_reason);
       }
