@@ -2467,6 +2467,52 @@ const char *fpga_xm_debug(void) {
 #endif
 }
 
+/* Read the pattern headers/data; returns the offset after the last pattern,
+   0 on error.  Version 1.02 stores the row count as a byte + 1. */
+static uint32_t xm_read_patterns(uint32_t p, uint32_t size) {
+  for (int i = 0; i < X.npat; i++) {
+    if (p + 9 > size) { set_error("XM: pattern"); return 0; }
+    uint32_t hl = le32(X.mod + p);
+    int rows = (X.ver == 0x0102) ? (int) X.mod[p + 4] + 1
+                                 : (int) le16(X.mod + p + 5);
+    if (rows > 1024) rows = 1024;               // MAX_PATTERN_ROWS
+    /* 1.02 stores the row count as one byte, so the packed size moves up */
+    uint32_t ps = le16(X.mod + p + (X.ver == 0x0102 ? 6 : 7));
+    if (hl < 9 || p + hl + ps > size) { set_error("XM: pattern data"); return 0; }
+    X.pat[i].d = X.mod + p + hl;
+    X.pat[i].end = X.mod + p + hl + ps;
+    X.pat[i].rows = rows;
+    p += hl + ps;
+  }
+  return p ? p : 1;
+}
+
+/* Delta-decode a sample's data in place and remember its peak. */
+static void xm_finish_sample(xsmp_t *s, const uint8_t *d, uint32_t bytes) {
+  int bits = s->is16 ? 16 : 8;
+  s->data = d;
+  if (s->stereo) {
+    /* split stereo: delta-code each half, keep [L][R] */
+    sample_decode(s, (uint8_t *) d, bytes / 2, bits);
+    sample_decode(s, (uint8_t *) d + bytes / 2, bytes / 2, bits);
+  } else {
+    sample_decode(s, (uint8_t *) d, bytes, bits);
+  }
+  {
+    int pk = 0;
+    for (int q = 0; q < (int) s->len; q++) {
+      int v;
+      if (s->is16) {
+        v = (int16_t) (d[q * 2] | (d[q * 2 + 1] << 8));
+        v >>= 8;
+      } else v = (int8_t) d[q];
+      if (v < 0) v = -v;
+      if (v > pk) pk = v;
+    }
+    s->peak = (uint8_t) (pk > 255 ? 255 : pk);
+  }
+}
+
 static int parse_xm(uint32_t size) {
   if (size < 80 || memcmp(X.mod, "Extended Module: ", 17)) { set_error("XM: signature"); return -1; }
   if (X.mod[37] != 0x1A) { set_error("XM: 0x1a"); return -1; }
@@ -2484,8 +2530,6 @@ static int parse_xm(uint32_t size) {
   X.linear = le16(X.mod + 74) & 1;
   X.ver = le16(X.mod + 58);
   X.ramping = (X.ver >= 0x0104);
-  X.ver = le16(X.mod + 58);
-  X.ramping = (X.ver >= 0x0104);
   X.speed = le16(X.mod + 76);
   X.bpm = le16(X.mod + 78);
   if (X.song < 1 || X.song > 256) X.song = 1;
@@ -2495,7 +2539,6 @@ static int parse_xm(uint32_t size) {
   // stays off for very wide songs, where the nearest path is what keeps the
   // FIFO alive on the MCU.
   X.rate = 48000;
-  X.interp = X.chn <= 16;
   // Linear interpolation is a quality win, but a dense 32-channel XM needs the nearest-sample
   // path to keep the 48 kHz FIFO alive. Keep interpolation for normal-width modules.
   X.interp = X.chn <= 16;
@@ -2507,17 +2550,11 @@ static int parse_xm(uint32_t size) {
   if (X.empty_orders) { X.orders[0] = 0; X.song = 1; }
 
   uint32_t p = 60 + hs;
-  for (int i = 0; i < X.npat; i++) {
-    if (p + 9 > size) { set_error("XM: pattern"); return -1; }
-    uint32_t hl = le32(X.mod + p);
-    int rows = le16(X.mod + p + 5);
-    if (rows > 1024) rows = 1024;               // MAX_PATTERN_ROWS
-    uint32_t ps = le16(X.mod + p + 7);
-    if (hl < 9 || p + hl + ps > size) { set_error("XM: pattern data"); return -1; }
-    X.pat[i].d = X.mod + p + hl;
-    X.pat[i].end = X.mod + p + hl + ps;
-    X.pat[i].rows = rows;
-    p += hl + ps;
+  int old_xm = (X.ver < 0x0104);
+  /* XM < 1.04 stores the patterns after the instruments (Load_xm.cpp:935) */
+  if (!old_xm) {
+    p = xm_read_patterns(p, size);
+    if (!p) return -1;
   }
 
   X.nsmp = 0;
@@ -2588,9 +2625,9 @@ static int parse_xm(uint32_t size) {
           samples = bits == 16 ? ln / 2 : ln;
           ls = bits == 16 ? lps / 2 : lps;
           ll = bits == 16 ? lpl / 2 : lpl;
-          if (dpos + ln > size) { set_error("XM: sample data"); return -1; }
+          if (!old_xm && dpos + ln > size) { set_error("XM: sample data"); return -1; }
           s = &X.smp[X.nsmp];
-          s->data = X.mod + dpos;
+          s->data = old_xm ? 0 : X.mod + dpos;
           s->stereo = (uint8_t) ((type & 0x20u) != 0);
           if (s->stereo) { samples >>= 1; ls >>= 1; ll >>= 1; }
           s->len = samples;
@@ -2608,35 +2645,28 @@ static int parse_xm(uint32_t size) {
           s->vib_sweep = X.mod[p + 236];
           s->vib_depth = X.mod[p + 237];
           s->vib_rate = X.mod[p + 238];
-          if (s->stereo) {
-            /* split stereo: delta-code each half in place, keep [L][R] */
-            sample_decode(s, (uint8_t *) (X.mod + dpos), ln / 2, bits);
-            sample_decode(s, (uint8_t *) (X.mod + dpos + ln / 2), ln / 2, bits);
-          } else {
-            sample_decode(s, (uint8_t *) (X.mod + dpos), ln, bits);
-          }
-          {
-            int pk = 0;
-            for (int q = 0; q < (int) s->len; q++) {
-              int v;
-              if (s->is16) {
-                v = (int16_t) (s->data[q * 2] | (s->data[q * 2 + 1] << 8));
-                v >>= 8;
-              } else v = (int8_t) s->data[q];
-              if (v < 0) v = -v;
-              if (v > pk) pk = v;
-            }
-            s->peak = (uint8_t) (pk > 255 ? 255 : pk);
-          }
+          if (!old_xm) xm_finish_sample(s, X.mod + dpos, ln);
           X.nsmp++;
           ins->nsmp++;
-          dpos += ln;
+          if (!old_xm) dpos += ln;
         }
-        p = dpos;
-        if (ins->nsmp == 0) p = sh + (uint32_t) ns * shs;
+        p = old_xm || ins->nsmp == 0 ? sh + (uint32_t) ns * shs : dpos;
       }
     } else {
       p += isz;
+    }
+  }
+
+  if (old_xm) {
+    /* patterns, then the sample data (Load_xm.cpp:935) */
+    p = xm_read_patterns(p, size);
+    if (!p) return -1;
+    for (int i = 0; i < X.nsmp; i++) {
+      xsmp_t *s = &X.smp[i];
+      uint32_t bytes = s->len * (s->is16 ? 2u : 1u) * (s->stereo ? 2u : 1u);
+      if (p + bytes > size) { set_error("XM: sample data"); return -1; }
+      xm_finish_sample(s, X.mod + p, bytes);
+      p += bytes;
     }
   }
 

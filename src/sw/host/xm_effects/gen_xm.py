@@ -128,6 +128,11 @@ class Instrument:
         self.autovib = autovib          # type, sweep, depth, rate
 
     def build(self):
+        return b"".join(self.build_parts())
+
+    def build_parts(self):
+        """(header bytes, sample data) so the XM 1.02/1.03 layout can put the
+        sample data after the patterns."""
         ns = len(self.samples)
         body = bytearray(263)
         body[4:26] = b" " * 22          # FT2 pads instrument names with spaces
@@ -172,14 +177,14 @@ class Instrument:
             body[238] = self.autovib[3] & 0xFF
             struct.pack_into("<H", body, 239, self.fade & 0xFFFF)
         if not ns:
-            return bytes(body[:33])      # FT2: an empty instrument is 33 bytes
+            return (bytes(body[:33]), b"")   # an empty instrument is 33 bytes
         hdrs = b""
         data = b""
         for s in self.samples:
             h, _ = s.header_and_data()
             hdrs += h[:40]
             data += h[40:]
-        return bytes(body) + hdrs + data
+        return (bytes(body) + hdrs, data)
 
 
 def pattern(rows, nch=1, nrows=64):
@@ -221,7 +226,8 @@ def pattern(rows, nch=1, nrows=64):
 
 
 def make_xm(title, patterns, orders, instruments, channels=1, linear=True,
-            restart=0, speed=SPEED, bpm=BPM, song_len=None, nrows=64):
+            restart=0, speed=SPEED, bpm=BPM, song_len=None, nrows=64,
+            version=0x0104):
     hdr = bytearray(336)
     sig = b"Extended Module: "
     hdr[0:17] = sig
@@ -229,7 +235,7 @@ def make_xm(title, patterns, orders, instruments, channels=1, linear=True,
     hdr[17:37] = (t + b" " * 20)[:20]   # FT2 pads the song name with spaces
     hdr[37] = 0x1A
     hdr[38:58] = b"FastTracker v2.00   "
-    struct.pack_into("<H", hdr, 58, 0x0104)
+    struct.pack_into("<H", hdr, 58, version)
     struct.pack_into("<I", hdr, 60, 276)
     struct.pack_into("<H", hdr, 64, song_len if song_len is not None else len(orders))
     struct.pack_into("<H", hdr, 66, restart)
@@ -241,16 +247,32 @@ def make_xm(title, patterns, orders, instruments, channels=1, linear=True,
     struct.pack_into("<H", hdr, 78, bpm)
     for i, o in enumerate(orders[:256]):
         hdr[80 + i] = o
-    out = bytearray(hdr)
+    pats = bytearray()
     for p in patterns:
         ph = bytearray(9)
         struct.pack_into("<I", ph, 0, 9)
         ph[4] = 0
-        struct.pack_into("<H", ph, 5, nrows)
-        struct.pack_into("<H", ph, 7, len(p))
-        out += ph + p
-    for ins in instruments:
-        out += ins.build()
+        if version == 0x0102:
+            ph[5] = (nrows - 1) & 0xFF
+            struct.pack_into("<H", ph, 6, len(p))
+        else:
+            struct.pack_into("<H", ph, 5, nrows)
+            struct.pack_into("<H", ph, 7, len(p))
+        pats += ph + p
+    out = bytearray(hdr)
+    if version < 0x0104:
+        # XM 1.02/1.03: instruments, patterns, then all sample data
+        ins_hdr = bytearray()
+        ins_data = bytearray()
+        for ins in instruments:
+            h, d = ins.build_parts()
+            ins_hdr += h
+            ins_data += d
+        out += ins_hdr + pats + ins_data
+    else:
+        out += pats
+        for ins in instruments:
+            out += ins.build()
     return bytes(out)
 
 
@@ -791,6 +813,25 @@ def case_sample_end_ofs():
                             segments=[dict(row="end", start=650, end=1350)])
 
 
+def case_xm_ver103():
+    r0 = rows((0, note(C4, 1)),
+              (1, note(C4 + 4, 1)),
+              (2, note(C4 + 7, 1)))
+    xm = make_xm("case", [pattern(r0)], [0], [single_instrument()],
+                 version=0x0103)
+    return xm, dict(name="case", effect="XM 1.03: patterns stored after the instruments",
+                    segments=[seg(0, 1), seg(1, 2), seg(2, 3)])
+
+
+def case_xm_ver102():
+    r0 = rows((0, note(C4, 1, 0x40)),
+              (100, note(C4 + 7, 1, 0x40)))
+    xm = make_xm("case", [pattern(r0, nrows=200)], [0], [single_instrument()],
+                 version=0x0102, nrows=200)
+    return xm, dict(name="case", effect="XM 1.02: row count is a byte, +1",
+                    segments=[seg(0, 2), seg(100, 102)])
+
+
 def case_order_restart():
     r0 = rows((0, note(C4, 1, 0x40)))
     r1 = rows((0, note(C4 + 12, 1, 0x40)))
@@ -905,6 +946,8 @@ CASES = {
     "retrig_mem": case_retrig_mem,
     "volcol_d0": case_volcol_d0,
     "order_restart": case_order_restart,
+    "xm_ver103": case_xm_ver103,
+    "xm_ver102": case_xm_ver102,
     "sample_end_ofs": case_sample_end_ofs,
     "pattern_loop_ch": case_pattern_loop_ch,
     "loop_e60_restart": case_loop_e60_restart,

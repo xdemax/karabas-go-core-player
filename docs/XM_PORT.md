@@ -20,7 +20,7 @@
 | A2 | Load_xm.cpp:1045-1056 | MixLevels: CompatibleFT2 для FT2, Original для остальных | всегда CompatibleFT2 | ≠ |
 | A3 | Load_xm.cpp:713-716 | пустой список ордеров → ордер 0 | `X.empty_orders` в `parse_xm` | = |
 | A4 | Load_xm.cpp:240-330 | rows clamp 1024, packedSize=0 → пустой, усечённые ячейки = 0 | rows clamp + `read_cell` | = |
-| A5 | Load_xm.cpp:900-940 | XM < 0x0104: паттерны после инструментов, старые флаги | — | — |
+| A5 | Load_xm.cpp:900-940 | XM < 0x0104: паттерны после инструментов, rows = байт+1 (1.02) | `xm_read_patterns`, `old_xm` в `parse_xm`, `xm_finish_sample` | = |
 | A6 | Load_xm.cpp:1045-1100 | extended properties влияют на детект | не читаем | ≠ (через A1/A2) |
 | A7 | XMTools.cpp:370-415 | 16-bit/8-bit, stereo split, loop/ping-pong, pan, finetune, relnote | есть | = |
 | A8 | XMTools.cpp:419-432 | ADPCM (0xAD) | играем как PCM | — |
@@ -108,7 +108,7 @@
 
 ## Как проверять
 
-- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (67 кейсов)
+- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (69 кейсов)
 - Наш рендер: `host/render_xm song.xm out.wav 15` (`XM_SOLO=<n>`, `XM_TRACE_CH=<n>`)
 - Эталон: `host/ref_render song.xm out.wav 15` (libopenmpt API; `REF_IL` — фильтр)
 - Корреляция: `/tmp/opencode/corr ours ref 15 3000`
