@@ -950,6 +950,29 @@ def case_mpt_scx():
 CASES.update({"scx_stop": case_scx_stop, "mpt_scx": case_mpt_scx})
 
 
+def _first_tick(mpt):
+    m = It(mpt=mpt)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    # note delayed by 3 ticks with a fine volume slide down 15 in the volume
+    # column: the IT convention runs it on the delayed tick (volume 49), the
+    # reset one on tick 0 where the note start overwrites it (volume 64)
+    m.cell(0, 2, 0, note(12), s, 75 + 9, 19, 0xD3)
+    return m, dict(effect="SDx + fine volume slide: first tick is the delayed tick",
+                   segments=[seg(0, 2), seg(2, 4), seg(4, 6)])
+
+
+def case_first_tick():
+    return _first_tick(False)
+
+
+def case_mpt_first_tick():
+    return _first_tick(True)
+
+
+CASES.update({"first_tick": case_first_tick, "mpt_first_tick": case_mpt_first_tick})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--outdir", default="out")

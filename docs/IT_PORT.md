@@ -100,7 +100,7 @@ chip_summer 1.254, Keijsig 0.988, 4.09K 1.008, lateq 0.976, Leo 0.997, GRD_Creek
 а не добавлять третью таблицу. Поля сейчас: `classic` (таблицы/шаги MOD),
 `vib_shift`/`vib_shift_old`/`vib_negate`, `trm_shift`, `pbr_hold`,
 `porta_clear`, `porta_reached`, `pan_restore`, `preamp_original`, `volcol_mem`,
-`scx_stop`.
+`scx_stop`, `first_tick_delay`.
 Дальше сюда же добавятся `first_tick`, `scx`, `instr_noteoff`, `loop`,
 `nna_reset`, `env_reset`, `arp`, `offset`.
 
@@ -109,6 +109,14 @@ chip_summer 1.254, Keijsig 0.988, 4.09K 1.008, lateq 0.976, Leo 0.997, GRD_Creek
 один общий `nOldVolParam`, подставляемый до выполнения команды. Пары
 `vcol_mem`/`mpt_vcol_mem` (`a05` затем `e00`): в IT-ветке слайд питча не
 срабатывает (у него своя пустая память), в reset — срабатывает.
+
+`first_tick_delay` (kITFirstTickHandling) портирован: в IT-ветке «первый тик» —
+это тик, на который пришёлся отложенный нота (`SDx`), в reset-ветке — всегда
+тик 0. Заодно громкостная колонка теперь обрабатывается на тике 0 и при
+отложенной ноте. Пары `first_tick`/`mpt_first_tick` (нота + `SD3` + тонкий
+слайд громкости вниз 9): IT-файл тише на 1.1 дБ (слайд сработал на
+отложенном тике), reset-файл — без изменений (слайд на тике 0 затирается
+стартом ноты). Оба сошлись с эталоном.
 
 `scx_stop` (kITSCxStopsSample) портирован: в IT-ветке `SCx` останавливает
 сэмпл (голос гасится), в reset-ветке только `volume = 0`, поэтому следующая

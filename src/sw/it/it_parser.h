@@ -260,6 +260,7 @@ typedef struct {
     uint8_t preamp_original;/* MixLevels::Original (ModPlug-made files)      */
     uint8_t volcol_mem;     /* kITVolColMemory: per-command vol-col memory   */
     uint8_t scx_stop;       /* kITSCxStopsSample: SCx stops the sample       */
+    uint8_t first_tick_delay;/* kITFirstTickHandling: SDx tick is the first   */
 } it_behaviour_t;
 
 /* ---- module ------------------------------------------------------------ */

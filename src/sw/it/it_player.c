@@ -797,7 +797,7 @@ static void chn_fx(it_player_t *p, unsigned ci, unsigned tick)
 {
     it_chn_t *ch = &p->chn[ci];
     unsigned prm = ch->param, hi = prm >> 4, lo = prm & 15u;
-    int t0 = (tick == 0);
+    int t0 = (tick == 0) || ch->ftick;
 
     switch (ch->cmd) {
     case 1:  if (t0 && prm) p->speed = (uint8_t)prm; break;                       /* A */
@@ -1042,6 +1042,7 @@ static void tick_channels(it_player_t *p, unsigned tick)
     for (ci = 0; ci < p->nch; ci++) {
         it_chn_t *ch = &p->chn[ci];
         ch->mod_lf = 0; ch->vol_delta = 0; ch->pan_delta = ch->pbr_off; ch->tremor_mute = 0;
+        ch->ftick = 0;
         if (tick == 0) {
             if ((p->present[ci >> 5] >> (ci & 31u)) & 1u) {
                 if (!ch->nd_pending) {
@@ -1051,7 +1052,10 @@ static void tick_channels(it_player_t *p, unsigned tick)
             }
         } else {
             if (ch->nd_pending && tick == ch->nd_tick) {
-                chn_note(p, ci, &ch->nd_cell); volcol(p, ci, 1); ch->nd_pending = 0;
+                chn_note(p, ci, &ch->nd_cell);
+                ch->ftick = BEH(p)->first_tick_delay;
+                volcol(p, ci, ch->ftick);
+                ch->nd_pending = 0;
             } else if (ch->has_vcol) volcol(p, ci, 0);
             if (ch->cut_tick && tick == ch->cut_tick) note_cut(p, ch);
         }
