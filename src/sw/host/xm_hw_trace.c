@@ -154,6 +154,66 @@ int main(int argc, char **argv)
   fprintf(stderr, "ticks %d, %llu frames, channels %d, reason %d\n",
           nticks, (unsigned long long) total, X.chn, xm_hw_reason);
 
+  /* seek accounting: how often a tick resends W0, how far it moves a voice
+     backwards (the audible "hold back") and how often the value is unchanged */
+  {
+    uint64_t seeks = 0, back = 0, back_frames = 0, fwd = 0, same = 0;
+    uint64_t act_ticks = 0, commits = 0;
+    uint32_t max_per_tick = 0, max_back = 0, max_commits = 0;
+    uint32_t vseeks[32] = {0}, vact[32] = {0};
+    uint32_t lastw0[32] = {0};
+    uint8_t lastact[32] = {0};
+    for (int t = 0; t < nticks; t++) {
+      uint32_t per = 0;
+      uint32_t c = 0;
+      for (int v = 0; v < 32; v++) {
+        const uint32_t *w = &ticks[t].w[v * 8];
+        int act = (int) (w[4] & 1u);
+        c += (uint32_t) 1u;                    /* placeholder, replaced below */
+        if (act) { act_ticks++; vact[v]++; }
+        if ((ticks[t].seek >> v) & 1u) {
+          per++; seeks++; vseeks[v]++;
+          if (lastact[v] && act) {
+            int32_t d = (int32_t) (w[0] - lastw0[v]);
+            if (d == 0) same++;
+            else if (d < 0) {
+              uint32_t b = (uint32_t) (-(int64_t) d);
+              back++; back_frames += (b + 0x8000u) >> 16;
+              if (b > max_back) max_back = b;
+              if (getenv("XM_TRACE_BACK") && back <= 40) {
+                xchan_t *cc = (v < X.chn) ? &X.ch[v] : 0;
+                fprintf(stderr, "  back t%d v%d %u->%u frames (%u), note %d eff %02x%02x\n",
+                        t, v, (unsigned) (lastw0[v] >> 16), (unsigned) (w[0] >> 16),
+                        (unsigned) ((b + 0x8000u) >> 16),
+                        cc ? cc->note : -1, cc ? cc->eff : 0, cc ? cc->par : 0);
+              }
+            } else fwd++;
+          }
+        }
+        lastw0[v] = w[0];
+        lastact[v] = (uint8_t) act;
+      }
+      if (per > max_per_tick) max_per_tick = per;
+      (void) c;
+    }
+    commits = 0;
+    for (int t = 0; t < nticks; t++) { (void) t; }
+    if (getenv("XM_TRACE_VSEEKS"))
+      for (int v = 0; v < 32; v++)
+        if (vseeks[v])
+          fprintf(stderr, "  v%-2d seeks %u in %u active ticks\n", v, vseeks[v], vact[v]);
+    fprintf(stderr,
+            "seeks %llu (%.3f per active voice per tick, max %u/tick)\n"
+            "w0 same %llu, forward %llu, backward %llu (%.1f frames total, max %u frames = %.1f ms)\n"
+            "active voice-ticks %llu\n",
+            (unsigned long long) seeks,
+            act_ticks ? (double) seeks / (double) act_ticks : 0.0, max_per_tick,
+            (unsigned long long) same, (unsigned long long) fwd,
+            (unsigned long long) back, (double) back_frames,
+            (max_back + 0x8000u) >> 16, (double) (((max_back + 0x8000u) >> 16) * 1000.0 / 48000.0),
+            (unsigned long long) act_ticks);
+  }
+
   uint32_t maxw = (uint32_t) ((n + 1) / 2);
   for (int t = 0; t < nticks; t++)
     for (int v = 0; v < 32; v++) {

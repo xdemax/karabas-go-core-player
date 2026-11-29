@@ -442,6 +442,18 @@ def case_pingpong_long():
                             effect="ping-pong loop, long loop (130000 frames)")
 
 
+def case_pingpong_intro():
+    # a loud one-shot intro followed by a quiet ping-pong loop: the intro must
+    # play once, in full, before the loop starts (it used to be skipped after
+    # the first block when loop_start > 0)
+    vals = [90] * 2000 + [10] * 500 + [20] * 500
+    ins = Instrument([Sample(vals, pingpong=True, loop_start=2000, loop_len=1000)])
+    return one_channel_case(rows((0, note(C4, 1))), [ins],
+                            effect="ping-pong loop after a one-shot intro",
+                            segments=[dict(row="intro", start=0, end=int(0.3 * RATE)),
+                                      dict(row="loop", start=int(0.7 * RATE), end=int(2.5 * RATE))])
+
+
 def case_loop_offset():
     vals = sine(128)
     ins = Instrument([Sample(vals, loop_start=32, loop_len=64)])
@@ -1004,6 +1016,7 @@ CASES = {
     "pingpong_offset": case_pingpong_offset,
     "pingpong_odd": case_pingpong_odd,
     "pingpong_long": case_pingpong_long,
+    "pingpong_intro": case_pingpong_intro,
     "venv_sustain": case_venv_sustain,
     "venv_decay": case_venv_decay,
     "venv_release": case_venv_release,

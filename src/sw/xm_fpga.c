@@ -1623,6 +1623,7 @@ static int      xm_hw_tick_open;
 static int      xm_hw_paused;           /* xm_hw_pause() really muted the mixer */
 static int      xm_hw_lost_done;        /* commit_lost already retried (sticky bit) */
 static uint16_t xm_hw_commits;
+static uint16_t xm_hw_late;             /* ticks the sequencer ran behind the engine */
 
 static void xm_hw_stop(void);
 
@@ -1811,52 +1812,63 @@ static void xm_hw_commit(void)
   xm_hw_commits = (uint16_t)(total > 0xFFFF ? 0xFFFF : total);
 }
 
-/* advance the software position by the frames the FPGA just played */
+/* Advance the software position by the frames the FPGA just played.
+ *
+ * The RTL moves in *decimated* frames: word 1 is floor(step / 2^k) and the
+ * forward wrap subtracts whole loop lengths while the position is at or past
+ * the loop end (mixer_tdm_bram.v S_CALC/S_NORM).  The model below drops the
+ * same low bits of the step, so that pos >> k is the RTL's position frame for
+ * frame: a later seek (a new note, 9xx) then sends the exact frame, and the
+ * one-shot end is detected when the RTL ends it, not earlier. */
 static void xm_hw_advance(int frames)
 {
   for (int c = 0; c < X.chn; c++) {
     xchan_t *ch = &X.ch[c];
+    const xsmp_t *hs = 0;
+    uint32_t end, loop_w, llen_w, step, idx;
+    int k = 0;
     uint64_t p;
-    uint32_t idx, end;
+
     if (!ch->active || !ch->hw_data || !ch->len) continue;
-    p = ch->pos + (uint64_t)ch->step * (uint32_t)frames;
-    idx = (uint32_t)(p >> 16);
+    if (ch->smp >= 0 && ch->smp < X.nsmp) {
+      hs = &X.smp[ch->smp];
+      k = hs->hw_shift;
+    }
     end = ch->end ? ch->end : ch->len;
-    {
-      int k = 0;
-      const xsmp_t *hs = 0;
-      uint32_t llen_w = ch->llen, loop_w = ch->loop;
-      if (ch->smp >= 0 && ch->smp < X.nsmp) { hs = &X.smp[ch->smp]; k = hs->hw_shift; }
-      if (hs && hs->hw_bidi && hs->hw_total) {
-        /* the voice loops over the mirrored copy: keep the software position in
-           the same (arena aligned) frame, so a later seek is exact */
-        uint32_t end_eff = hs->hw_total << k;
-        llen_w = hs->hw_llen << k;
-        loop_w = hs->hw_loop << k;
-        end = end_eff;
-      } else if (k && ch->llen) {
-        /* the RTL wraps at the decimated loop start/end; mirror that */
-        uint32_t w = 1u << k;
-        uint32_t ls = ch->loop >> k;
-        uint32_t le = ls + ((ch->llen + w / 2u) >> k);
-        uint32_t end_eff = le << k;
-        if (end_eff > ch->len) end_eff = ch->len;
-        llen_w = (le - ls) << k;
-        loop_w = ls << k;
-        end = end_eff;
-      }
-      if (idx >= end) {
-        if (!llen_w) {
-          ch->active = 0;               /* the FPGA reports done itself */
-        } else {
-          uint32_t over = idx - end;
-          if (over >= llen_w) over %= llen_w;
-          p = ((uint64_t)(loop_w + over) << 16) | (p & 0xFFFFu);
-          ch->pos = p;
-        }
+    loop_w = ch->loop;
+    llen_w = ch->llen;
+    if (hs && hs->hw_bidi && hs->hw_total) {
+      /* the voice loops over the mirrored copy: the RTL wraps at loop+2*llen */
+      end = hs->hw_total << k;
+      loop_w = hs->hw_loop << k;
+      llen_w = hs->hw_llen << k;
+    } else if (k && ch->llen) {
+      /* the RTL wraps at the decimated loop start/end; mirror that */
+      uint32_t w = 1u << k;
+      uint32_t ls = ch->loop >> k;
+      uint32_t le = ls + ((ch->llen + w / 2u) >> k);
+      uint32_t end_eff = le << k;
+      if (end_eff > ch->len) end_eff = ch->len;
+      llen_w = (le - ls) << k;
+      loop_w = ls << k;
+      end = end_eff;
+    }
+    step = ch->step;
+    if (k) step &= ~((1u << k) - 1u);      /* word 1 = floor(step / 2^k) */
+    p = ch->pos + (uint64_t) step * (uint32_t) frames;
+    idx = (uint32_t) (p >> 16);
+    if (idx >= end) {
+      if (!llen_w) {
+        ch->active = 0;                    /* the FPGA reports done itself */
       } else {
-        ch->pos = p;
+        uint32_t over = idx - end;
+        if (over >= llen_w) over %= llen_w;
+        /* keep the fractional part: the RTL subtracts whole loop lengths from
+           the 16.16 position, it does not snap to a frame */
+        ch->pos = ((uint64_t) (loop_w + over) << 16) | (p & 0xFFFFu);
       }
+    } else {
+      ch->pos = p;
     }
   }
 }
@@ -1882,6 +1894,10 @@ static void xm_hw_tick(void)
        stays pending in frames_seen and is consumed by the next ticks. */
     uint32_t delta = MIX_FRAMES - xm_hw_frames_seen;
     uint32_t cap = xm_hw_frames + 2u;
+    /* more than one tick of audio since the last service: the CPU (UI, SD,
+       display) starved the sequencer, so the notes are late even though the
+       mixer keeps playing.  Counted for the device diagnostics. */
+    if (delta > cap && xm_hw_late < 0xFFFFu) xm_hw_late++;
     if (delta > cap) delta = cap;
     xm_hw_frames_seen += delta;
     xm_hw_advance((int)delta);
@@ -2025,6 +2041,7 @@ static void xm_hw_pause(int on)
     xm_hw_tick_open = 0;
     xm_hw_frac16 = 0;
     xm_hw_frac_us = 0;
+    xm_hw_late = 0;
     xm_hw_next_us = R_US;
     MIX_CTRL = 1;
     xm_hw_commit();
@@ -2310,23 +2327,30 @@ static void mix_slow(xchan_t *ch, int n, int add) {
     return;
   }
   if (llen) {
-    /* the last step may leave the position just outside the loop: fold it back
-       now, because ch->pos is an unsigned 16.16 value for the next block */
+    /* The last step may leave the position just outside the loop: fold it back
+       now, because ch->pos is an unsigned 16.16 value for the next block.
+       A position *before* the loop start is the intro of a ping-pong sample: it
+       plays forward (the hardware mirror does the same), so it must not be
+       folded into the loop - that used to skip the intro on the second block. */
     if (!ping) {
       if (pos >= end64) {
         int64_t over = pos - end64;
         pos = lo64 + (len64 ? over % len64 : 0);
       }
+      if (pos < lo64) pos = lo64;
     } else {
-      while (pos < lo64) pos = 2 * lo64 - pos;
-      while (pos >= end64) {
+      int guard = 0;
+      while (pos >= end64 && guard++ < 8) {
         int64_t over = pos - end64;
         if (over < len64) { pos = end64 - over; dir = -dir; }
         else pos = lo64;
-        if (pos < lo64) pos = lo64;
+      }
+      if (pos < 0) { pos = -pos; dir = -dir; }          /* descending past 0 */
+      else if (pos < lo64 && dir < 0) {                 /* past the loop start */
+        pos = 2 * lo64 - pos;
+        dir = -dir;
       }
     }
-    if (pos < lo64) pos = lo64;
     if (pos >= end64) pos = end64 - 1;
   }
   ch->pos = (uint64_t) pos;
@@ -2342,6 +2366,48 @@ static int xm_solo_ch(void) {
   return xm_solo;
 }
 #endif
+
+/* Advance a voice that is not mixed this block: silent (volume 0) or dropped
+ * by the voice limit.  The FPGA and the reference both keep the sample position
+ * running, so a voice that comes back (a volume slide, a fade-in, an envelope
+ * that starts at 0) must be at the frame it would have reached - otherwise it
+ * restarts out of phase with the rest of the song. */
+static void mix_advance(xchan_t *ch, int n)
+{
+  int64_t pos = (int64_t) ch->pos + (int64_t) ch->step * (int64_t) n;
+  uint32_t loop = ch->loop, end = ch->end ? ch->end : ch->len, llen = ch->llen;
+  int64_t lo64 = (int64_t) ((uint64_t) loop << 16);
+  int64_t end64 = (int64_t) ((uint64_t) end << 16);
+  int64_t len64 = end64 - lo64;
+  int dir = ch->dir ? -1 : 1;
+
+  if (!llen) {
+    if (pos >= (int64_t) ((uint64_t) ch->len << 16)) {
+      ch->active = 0;
+      ch->pos = 0;
+      ch->dir = 0;
+      return;
+    }
+  } else if (ch->ltype != 2) {
+    if (pos >= end64) {
+      int64_t over = pos - end64;
+      pos = lo64 + (len64 ? over % len64 : 0);
+    }
+  } else {
+    /* ping-pong: reflect on both ends (a long silent stretch may cross the
+       whole loop several times), but never fold the intro before the loop */
+    int guard = 0;
+    while (guard++ < 64) {
+      if (dir > 0 && pos >= end64) { pos = end64 - (pos - end64); dir = -1; }
+      else if (dir < 0 && pos < lo64) { pos = 2 * lo64 - pos; dir = 1; }
+      else break;
+    }
+    if (pos < 0) { pos = -pos; dir = -dir; }
+    if (pos >= end64) pos = end64 - 1;
+  }
+  ch->pos = (uint64_t) pos;
+  ch->dir = (dir < 0);
+}
 
 static void mix(int n) {
   // Channel-major.  Gains ramp towards the tick's target (FT2 volume ramping,
@@ -2406,7 +2472,12 @@ static void mix(int n) {
       }
       continue;
     }
-    if (!ch->active || (ch->lgain | ch->rgain | ch->cgl | ch->cgr) == 0) continue;
+    if (!ch->active) continue;
+    if ((ch->lgain | ch->rgain | ch->cgl | ch->cgr) == 0) {
+      /* audible nothing, but the sample keeps running */
+      mix_advance(ch, n);
+      continue;
+    }
 #ifdef HOST
     /* host-only channel isolation for diagnostics: the other channels keep
        running (positions, envelopes, effects) but do not reach the output */
@@ -2418,20 +2489,7 @@ static void mix(int n) {
     if (mix_skip[c]) {
       // A voice dropped by the limiter still has to keep its sample position
       // and its ramp state for the next block.
-      uint64_t pos = ch->pos;
-      uint32_t end = ch->end, loop = ch->loop, llen = ch->llen;
-      for (int i = 0; i < n; i++) {
-        uint32_t idx = (uint32_t) (pos >> 16);
-        if (idx >= end) {
-          uint32_t over;
-          if (!llen) { ch->active = 0; break; }
-          over = idx - end;
-          if (over >= llen) over %= llen;
-          pos = ((uint64_t) (loop + over) << 16) | (pos & 0xFFFF);
-        }
-        pos += ch->step;
-      }
-      ch->pos = pos;
+      mix_advance(ch, n);
       ch->cgl = ch->tgain_l;
       ch->cgr = ch->tgain_r;
       ch->rleft = 0;
@@ -2585,6 +2643,7 @@ void fpga_xm_service(void) {
         *q++ = ' '; *q++ = 'h'; q = dbg_u(q, xm_hw_commits);
         *q++ = ' '; *q++ = 'd'; q = dbg_u(q, (st >> 8) & 0xFFFFu);
         if (st & 0x78u) { *q++ = ' '; *q++ = 't'; q = dbg_u(q, (st >> 3) & 0xFu); }
+        if (xm_hw_late) { *q++ = ' '; *q++ = 'l'; q = dbg_u(q, xm_hw_late); }
       } else if (xm_hw_reason) {
         *q++ = ' '; *q++ = 'r'; q = dbg_u(q, xm_hw_reason);
       }

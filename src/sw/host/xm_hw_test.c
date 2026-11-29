@@ -234,6 +234,42 @@ int main(void)
       CHECK((ca->pos >> 16) == 4u, "bidi advance wrap %llu",
             (unsigned long long) (ca->pos >> 16));
     }
+    /* the driver's position model must be the RTL's, frame for frame
+       (mixer_tdm_bram.v: pos += step, then a forward wrap by whole loop
+       lengths while pos >= loop_end, all in decimated 16.16 frames) */
+    {
+      static const uint32_t steps[2] = { 0x1234u, 0x8001u };   /* even/odd */
+      int si;
+      for (si = 0; si < 2; si++) {
+        xchan_t *cm;
+        uint64_t rtl = 0, step;
+        int bad = 0, f;
+        setup_module();
+        X.smp[0].ltype = 2;
+        X.smp[0].loop = 4;
+        X.smp[0].llen = 8;
+        CHECK(compat() == 1, "pos model setup r%u", xm_hw_reason);
+        X.smp[0].hw_shift = (uint8_t) si;           /* k = 0 and k = 1 */
+        cm = &X.ch[0];
+        cm->smp = 0;
+        cm->active = 1;
+        cm->hw_data = X.smp[0].hw_data;
+        cm->len = 16; cm->loop = 4; cm->llen = 8; cm->end = 12;
+        cm->step = steps[si];
+        cm->pos = 0;
+        step = steps[si] >> si;                     /* the RTL's word 1 */
+        for (f = 0; f < 20000; f++) {
+          rtl += step;
+          /* the model is already in decimated 16.16 frames */
+          while (rtl >= (uint64_t) X.smp[0].hw_total << 16)
+            rtl -= (uint64_t) X.smp[0].hw_llen << 16;
+          xm_hw_advance(1);
+          if ((cm->pos >> si) != rtl) bad++;
+        }
+        CHECK(bad == 0, "k=%d: pos != RTL in %d of 20000 frames", si, bad);
+      }
+    }
+
     /* a ping-pong loop whose mirror needs more than the 16-bit length: the
        plan decimates one step more (200000 frames, llen 70000 -> total 140000
        at k=0, 70000 at k=1) */
@@ -313,6 +349,35 @@ int main(void)
     setup_module();
     w16(sdram + 68, 33);
     CHECK(compat() == 0 && xm_hw_reason == 7, "r7 channels=%u", xm_hw_reason);
+  }
+
+  // A silent voice (volume 0) must keep its sample position: the FPGA and the
+  // reference both keep it running, so a voice that comes back from a volume
+  // slide is in phase instead of restarting where it went silent (an32's lead:
+  // a note at volume 0 and then EAx - the whole channel was 28 ms late).
+  {
+    static uint8_t sample[64];
+    memset(sample, 100, sizeof(sample));
+    reset_fake();
+    X.chn = 1;
+    X.interp = 0;
+    ch = &X.ch[0];
+    ch->data = sample;
+    ch->len = 64;
+    ch->end = 64;
+    ch->pos = 0;
+    ch->step = 0x10000u;
+    ch->active = 1;
+    ch->mix_vol = 64;
+    ch->pan = 128;
+    ch->lgain = ch->rgain = 0;          /* audible nothing */
+    ch->cgl = ch->cgr = 0;
+    ch->tgain_l = ch->tgain_r = 0;
+    ch->rleft = 0;
+    mix(16);
+    CHECK(ch->pos == (uint64_t) ch->step * 16u, "a silent voice did not advance: %llu",
+          (unsigned long long) ch->pos);
+    CHECK(mixbuf[0] == 0 && mixbuf[1] == 0, "a silent voice leaked into the mix");
   }
 
   // Short-buffer RMS: one constant 8-bit sample, no ramp, no interpolation.

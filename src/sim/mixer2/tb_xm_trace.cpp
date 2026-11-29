@@ -22,6 +22,11 @@
 static Vmixer_with_cache *d;
 static int fails;
 
+/* engine timing: clocks spent per output frame (the budget is 75 MHz / 48 kHz) */
+static unsigned long long frame_clocks, frame_clocks_min = ~0ull, frame_clocks_max;
+static unsigned long long frames_measured, frames_over_budget;
+#define FRAME_BUDGET 1562u
+
 
 // ---- trace ---------------------------------------------------------------
 struct Tick {
@@ -96,6 +101,13 @@ static void mem_eval() {
   }
 }
 
+static int commit_lost_seen;
+static unsigned rd(int a);
+static void status_poll() {
+  unsigned st = rd(2);
+  if (st & 8u) commit_lost_seen = 1;
+}
+
 static void mem_seq() {
   if (mm.grant) {
     mm.state = 1;
@@ -118,6 +130,7 @@ static void mem_reset() {
 }
 
 static void tick() {
+  frame_clocks++;
   mem_eval();
   d->mem_grant = mm.grant;
   d->mem_valid = mm.valid;
@@ -178,8 +191,16 @@ static void ld_line_real(int voice, uint32_t addr_word) {
 
 // ---- frames -------------------------------------------------------------
 static int frame(int *l, int *r) {
+  unsigned long long c0 = frame_clocks;
   d->tick = 1; tick(); d->tick = 0;
-  for (int i = 0; i < 8000 && !d->out_valid; i++) tick();
+  for (int i = 0; i < 8000 && !d->out_valid; i++) { tick(); }
+  {
+    unsigned long long c = frame_clocks - c0;
+    frames_measured++;
+    if (c < frame_clocks_min) frame_clocks_min = c;
+    if (c > frame_clocks_max) frame_clocks_max = c;
+    if (c > FRAME_BUDGET) frames_over_budget++;
+  }
   if (!d->out_valid) return -1;
   *l = (int) (short) d->out_l;
   *r = (int) (short) d->out_r;
@@ -239,6 +260,13 @@ int main(int argc, char **argv) {
   int active_prev[32] = {0};
   uint64_t played = 0;
   int16_t buf[2];
+  uint32_t exp_pos[32] = {0};
+  uint8_t exp_valid[32] = {0};
+  uint64_t vdrift_sum[32] = {0}, vdrift_n[32] = {0};
+  uint32_t vdrift_max[32] = {0}, vinfo[32][5] = {{0}};
+  uint64_t drift_sum = 0, drift_n = 0;
+  uint32_t drift_max = 0;
+  int dumpv = getenv("TB_DRIFT_DUMP") ? atoi(getenv("TB_DRIFT_DUMP")) : -1, dumps = 0;
 
   for (size_t ti = 0; ti < ticks.size(); ti++) {
     const Tick &t = ticks[ti];
@@ -266,6 +294,7 @@ int main(int argc, char **argv) {
     }
     memcpy(prev, t.w, sizeof prev);
     wait_idle();
+    status_poll();
 
     for (uint32_t f = 0; f < t.frames; f++) {
       int l, r;
@@ -278,12 +307,79 @@ int main(int argc, char **argv) {
       fwrite(buf, 2, 2, o);
       played++;
     }
+
+    /* optional: the RTL's live position against the driver's expectation
+       (previous W0 + frames * step, wrapped in the loop) — TB_DRIFT=1 */
+    if (getenv("TB_DRIFT")) {
+      for (int v = 0; v < 32; v++) {
+        const uint32_t *w = (const uint32_t *) &t.w[v * 8];
+        if (!(w[4] & 1u)) { exp_pos[v] = 0; exp_valid[v] = 0; continue; }
+        uint32_t step = w[1];
+        uint32_t ls = w[3] & 0xFFFFu, le = w[3] >> 16;
+        uint32_t len = w[4] >> 16;
+        /* the driver's model: a seek reloads W0, otherwise the voice advances
+           by frames * step (wrapped in the loop) */
+        uint32_t expect;
+        if (!exp_valid[v] || ((t.seek >> v) & 1u)) expect = w[0];
+        else expect = exp_pos[v];
+        expect += step * t.frames;
+        if (w[4] & 4u) {
+          uint32_t span = (le - ls) << 16;
+          uint32_t rel = expect - (ls << 16);
+          if (span) rel %= span;
+          expect = (ls << 16) + rel;
+        } else if (expect >= (len << 16)) {
+          expect = len << 16;
+        }
+        exp_pos[v] = expect;
+        exp_valid[v] = 1;
+        wr(0, (unsigned) (v * 8));
+        uint32_t live = rd(6);
+        if (dumpv == v && dumps < 40) {
+          fprintf(stderr, "  t%zu v%d seek%d w0 %08x exp %08x live %08x step %u frames %u\n",
+                  ti, v, (int) ((t.seek >> v) & 1u), w[0], expect, live, step, t.frames);
+          dumps++;
+        }
+        int32_t d = (int32_t) (live - expect);
+        if (d < 0) d = -d;
+        drift_sum += (uint64_t) d;
+        drift_n++;
+        if ((uint32_t) d > drift_max) drift_max = (uint32_t) d;
+        vdrift_sum[v] += (uint64_t) d;
+        vdrift_n[v]++;
+        if ((uint32_t) d > vdrift_max[v]) vdrift_max[v] = (uint32_t) d;
+        vinfo[v][0] = ls; vinfo[v][1] = le; vinfo[v][2] = len; vinfo[v][3] = step;
+        vinfo[v][4] = w[2];          /* the gain word, to tell voices apart */
+      }
+    }
   }
   fclose(o);
   printf("played %llu frames, %d fails\n", (unsigned long long) played, fails);
   printf("misses %u, fill_timeout %d, aud_timeout %d, cpu_timeout %d, dropped %u\n",
          (unsigned) d->miss_count, (int) d->fill_timeout, (int) d->aud_timeout,
          (int) d->cpu_timeout, (unsigned) d->dropped);
+  printf("commit_lost %d\n", commit_lost_seen);
+  if (drift_n) {
+    printf("live pos drift: samples %llu, avg %.2f frames, max %.2f frames\n",
+           (unsigned long long) drift_n,
+           (double) drift_sum / 65536.0 / (double) drift_n,
+           (double) drift_max / 65536.0);
+    for (int v = 0; v < 32; v++) {
+      if (!vdrift_n[v]) continue;
+      if (vdrift_max[v] < 0x8000u) continue;      /* under half a frame */
+      printf("  v%-2d n%-4llu avg %8.2f max %8.2f frames | ls %u le %u len %u step %u\n",
+             v, (unsigned long long) vdrift_n[v],
+             (double) vdrift_sum[v] / 65536.0 / (double) vdrift_n[v],
+             (double) vdrift_max[v] / 65536.0,
+             vinfo[v][0], vinfo[v][1], vinfo[v][2], vinfo[v][3]);
+    }
+  }
+  if (frames_measured) {
+    printf("frame clocks: min %llu avg %llu max %llu (budget %u), over budget %llu/%llu (%.3f%%)\n",
+           frame_clocks_min, frame_clocks / frames_measured, frame_clocks_max,
+           FRAME_BUDGET, frames_over_budget, frames_measured,
+           100.0 * (double) frames_over_budget / (double) frames_measured);
+  }
   delete d;
   return fails ? 1 : 0;
 }
