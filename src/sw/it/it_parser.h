@@ -254,6 +254,7 @@ typedef struct {
     uint8_t vib_negate;     /* IT: the delta is negated twice                */
     uint8_t trm_shift;      /* tremolo depth shift                           */
     uint8_t pbr_hold;       /* kITPanbrelloHold: offset held between rows    */
+    uint8_t porta_share;    /* kITPortaMemoryShare: Gxx shares E/F memory    */
     uint8_t porta_clear;    /* kITClearPortaTarget: a note clears the target */
     uint8_t porta_reached;  /* kITPortaTargetReached: reaching clears it     */
     uint8_t pan_restore;    /* kITDoNotOverrideChannelPan                    */

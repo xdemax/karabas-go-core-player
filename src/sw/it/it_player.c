@@ -649,8 +649,12 @@ static void porta_exec(it_player_t *p, it_chn_t *ch, int up, unsigned prm, int t
 
 static unsigned tp_param(it_player_t *p, it_chn_t *ch, unsigned prm)
 {
-    if (prm) { if (p->compatg) ch->m_pu = (uint8_t)prm; else ch->m_pg = (uint8_t)prm; return prm; }
-    return p->compatg ? ch->m_pu : ch->m_pg;
+    /* TonePortamentoSharesEffectMemory() = kITPortaMemoryShare && !ITCOMPATGXX
+       (Snd_fx.cpp:4719): with Compatible Gxx on, or in a reset file, Gxx keeps
+       its own memory instead of sharing it with Exx/Fxx. */
+    int share = BEH(p)->porta_share && !p->compatg;
+    if (prm) { if (share) ch->m_pu = (uint8_t)prm; else ch->m_pg = (uint8_t)prm; return prm; }
+    return share ? ch->m_pu : ch->m_pg;
 }
 
 static void vib_set(it_chn_t *ch, unsigned prm)
@@ -1032,8 +1036,9 @@ static void row_start(it_player_t *p)
             /* SCx: cut at tick x; SC0 cuts at tick 0, i.e. right after the note
                is triggered (Snd_fx.cpp:5383 -> NoteCut, tickCount == 0). */
             if ((ch->param >> 4) == 0xC) {
+                /* SC0 behaves like SC1: NoteCut on tick 1 (Snd_fx.cpp:5560) */
                 unsigned d = ch->param & 15u;
-                if (d) ch->cut_tick = (uint8_t)d; else ch->cut0 = 1;
+                ch->cut_tick = (uint8_t)(d ? d : 1u);
             }
             if ((ch->param >> 4) == 0xD) {
                 unsigned d = (ch->param & 15u) ? (ch->param & 15u) : 1u;

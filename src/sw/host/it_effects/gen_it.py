@@ -988,6 +988,28 @@ def case_mpt_panbrello():
 CASES.update({"mpt_panbrello": case_mpt_panbrello})
 
 
+def _porta_share(compat):
+    m = It(compat_gxx=compat)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    m.cell(0, 4, 0, 0, 0, 0, 5, 0x05)     # E05: portamento down, memory 5
+    m.cell(0, 8, 0, 0, 0, 0, 7, 0x00)     # G00: tone porta, no parameter
+    return m, dict(effect="Gxx memory shares Exx/Fxx only without Compatible Gxx",
+                   segments=[seg(4, 8), seg(8, 14)])
+
+
+def case_porta_share():
+    return _porta_share(False)
+
+
+def case_porta_share_compatg():
+    return _porta_share(True)
+
+
+CASES.update({"porta_share": case_porta_share,
+              "porta_share_compatg": case_porta_share_compatg})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--outdir", default="out")
