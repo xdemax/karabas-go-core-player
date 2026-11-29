@@ -207,6 +207,7 @@ static void np_copy(const fmt_module_t *m, const char *name) {
 }
 
 static uint32_t osd_sw_last;
+static char cur_path[FS_PATH_MAX + FS_NAME_MAX + 2];   /* the file that is playing */
 
 static void np_begin(const fmt_module_t *m, const char *name) {
   np_on = 1; np_start = R_US; np_us = 0; info_begin();
@@ -275,7 +276,7 @@ static int play_selected(void) {
   f_close(&f);
   if (rc == 0) {
     char lp[FS_PATH_MAX];
-    { char *q = str_cpy(lp, full); (void) q; }
+    { char *q = str_cpy(cur_path, full); (void) q; }
     playing = 1; info_loaded(); audio_reset_stats();
     fmt_pause(0);                    /* a new track always starts playing */
     fmt_set_volume(volume_setting);
@@ -390,6 +391,19 @@ static void key(key_ev_t *e) {
     }
     case K_F12: core_reset();
     case K_ENTER: case K_KPENTER:
+      /* There is no dedicated "next track" key: pressing Enter again on the
+         entry that is already playing advances to the next playable file.  On
+         any other entry Enter plays that entry. */
+      if (playing && cur_path[0]) {
+        char sel[FS_PATH_MAX + FS_NAME_MAX + 2];
+        if (browser_selected_path(&br, sel, sizeof(sel)) == 0 && str_eq(sel, cur_path)) {
+          int r = next_track();
+          if (r < 0) status("stopped");
+          else if (!r) status("end of list");
+          draw_view();
+          return;
+        }
+      }
       if (!play_selected()) {
         int r = next_track();
         if (r < 0) status("stopped");

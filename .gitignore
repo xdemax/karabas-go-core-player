@@ -106,3 +106,7 @@ src/sw/host/render_s3m
 src/sw/host/s3m_hw_test
 src/sw/host/xm_hw_test
 src/sw/host/xm_hw_trace
+src/sw/host/xm_hw_trace
+src/sw/host/ref_render
+src/sw/host/ref_render_xm
+src/sw/host/render_stm
