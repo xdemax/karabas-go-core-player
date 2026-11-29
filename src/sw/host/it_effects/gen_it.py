@@ -908,6 +908,27 @@ def case_mpt_pan_restore():
 CASES.update({"pan_restore": case_pan_restore, "mpt_pan_restore": case_mpt_pan_restore})
 
 
+def _vcol_mem(mpt):
+    m = It(mpt=mpt)
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    m.cell(0, 0, 0, note(0), s)
+    m.cell(0, 2, 0, 0, 0, 65 + 5)        # volume column: volume slide up 5
+    m.cell(0, 4, 0, 0, 0, 105 + 0)       # volume column: pitch slide down, no param
+    return m, dict(effect="vol-col memory: a05 then e00 (shared vs per-command)",
+                   segments=[seg(2, 4), seg(4, 8)])
+
+
+def case_vcol_mem():
+    return _vcol_mem(False)
+
+
+def case_mpt_vcol_mem():
+    return _vcol_mem(True)
+
+
+CASES.update({"vcol_mem": case_vcol_mem, "mpt_vcol_mem": case_mpt_vcol_mem})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--outdir", default="out")

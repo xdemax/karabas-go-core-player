@@ -258,6 +258,7 @@ typedef struct {
     uint8_t porta_reached;  /* kITPortaTargetReached: reaching clears it     */
     uint8_t pan_restore;    /* kITDoNotOverrideChannelPan                    */
     uint8_t preamp_original;/* MixLevels::Original (ModPlug-made files)      */
+    uint8_t volcol_mem;     /* kITVolColMemory: per-command vol-col memory   */
 } it_behaviour_t;
 
 /* ---- module ------------------------------------------------------------ */

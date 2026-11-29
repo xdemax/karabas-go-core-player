@@ -741,6 +741,16 @@ static void s_cmd(it_player_t *p, unsigned ci, unsigned prm, int t0)
     }
 }
 
+/* Volume-column parameter memory.  With kITVolColMemory each command reads its
+ * own slot; with the behaviours reset one shared slot (nOldVolParam) is used
+ * for every volume-column command, applied before the command is executed. */
+static unsigned vc_param(it_player_t *p, it_chn_t *ch, unsigned prm, uint8_t *own)
+{
+    if (BEH(p)->volcol_mem) { if (prm) *own = (uint8_t)prm; else prm = *own; }
+    else                    { if (prm) ch->m_vold = (uint8_t)prm; else prm = ch->m_vold; }
+    return prm;
+}
+
 static void volcol(it_player_t *p, unsigned ci, int t0)
 {
     it_chn_t *ch = &p->chn[ci];
@@ -753,7 +763,7 @@ static void volcol(it_player_t *p, unsigned ci, int t0)
         if (v <= 114 && v >= 65) {                                  /* a..d, e */
             prm = (v - 65) % 10;
             if (v <= 104) {
-                if (prm) ch->m_vcvs = (uint8_t)prm; else prm = ch->m_vcvs;
+                prm = vc_param(p, ch, prm, &ch->m_vcvs);
                 switch ((v - 65) / 10) {
                 case 0: if (t0)  ch->vol = (uint8_t)clampi(ch->vol + (int)prm, 0, 64); break;
                 case 1: if (t0)  ch->vol = (uint8_t)clampi(ch->vol - (int)prm, 0, 64); break;
@@ -761,19 +771,20 @@ static void volcol(it_player_t *p, unsigned ci, int t0)
                 default: if (!t0) ch->vol = (uint8_t)clampi(ch->vol - (int)prm, 0, 64); break;
                 }
             } else {                                                  /* e: porta down */
-                if (prm) ch->m_pu = (uint8_t)prm; else prm = ch->m_pu;
-                if (!t0) pitch_slide(ch, p, 0, (int)prm * 4);
+                prm = vc_param(p, ch, prm, &ch->m_pu);
+                /* the value is already <<2 and PortamentoDown applies another
+                   x4 per tick (Snd_fx.cpp:3542) */
+                if (!t0) pitch_slide(ch, p, 0, (int)prm * 16);
             }
         } else if (v >= 115) {                                        /* f: porta up */
-            prm = v - 115;
-            if (prm) ch->m_pu = (uint8_t)prm; else prm = ch->m_pu;
-            if (!t0) pitch_slide(ch, p, 1, (int)prm * 4);
+            prm = vc_param(p, ch, (unsigned)(v - 115), &ch->m_pu);
+            if (!t0) pitch_slide(ch, p, 1, (int)prm * 16);
         }
         return;
     }
     if (v >= 193 && v <= 202) {                                       /* g */
         prm = vcol_g_tab[v - 193];
-        prm = tp_param(p, ch, prm);
+        prm = vc_param(p, ch, prm, &ch->m_pg);
         if (!t0) tone_porta(ch, p, (int)prm * 4);
     } else if (v >= 203 && v <= 212) {                                /* h */
         prm = v - 203;

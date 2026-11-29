@@ -99,9 +99,19 @@ chip_summer 1.254, Keijsig 0.988, 4.09K 1.008, lateq 0.976, Leo 0.997, GRD_Creek
 исключения (чанк `MPTS`, датированные Schism, BeRoTracker) будут менять поля,
 а не добавлять третью таблицу. Поля сейчас: `classic` (таблицы/шаги MOD),
 `vib_shift`/`vib_shift_old`/`vib_negate`, `trm_shift`, `pbr_hold`,
-`porta_clear`, `porta_reached`, `pan_restore`, `preamp_original`.
-Дальше сюда же добавятся `volcol_mem`, `first_tick`, `scx`, `instr_noteoff`,
-`loop`, `nna_reset`, `env_reset`, `arp`, `offset`.
+`porta_clear`, `porta_reached`, `pan_restore`, `preamp_original`, `volcol_mem`.
+Дальше сюда же добавятся `first_tick`, `scx`, `instr_noteoff`, `loop`,
+`nna_reset`, `env_reset`, `arp`, `offset`.
+
+`volcol_mem` (kITVolColMemory) портирован: в IT-ветке каждая команда
+громкостной колонки помнит свой параметр в своём слоте, в reset-ветке —
+один общий `nOldVolParam`, подставляемый до выполнения команды. Пары
+`vcol_mem`/`mpt_vcol_mem` (`a05` затем `e00`): в IT-ветке слайд питча не
+срабатывает (у него своя пустая память), в reset — срабатывает.
+
+Попутно найдена ошибка: слайды питча из громкостной колонки были в 4 раза
+медленнее эталона — значение уже смещено на 2 бита, а `PortamentoDown`
+умножает ещё на 4 (Snd_fx.cpp:3542); теперь `prm * 16`.
 
 ## Открытые расхождения (харнесс красный)
 
