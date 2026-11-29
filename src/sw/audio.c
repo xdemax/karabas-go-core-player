@@ -16,11 +16,9 @@ uint32_t audio_tap_read(void) { return MMIO(0x114); }
    and 0x118 undecoded, so reading them returns stale bus data and the meters
    jump around.  Probe the magic register once and stay silent without it. */
 #define AUDIO_TAP_MAGIC 0x54415001u
-static int tap_ok = -1;
 int audio_tap_present(void)
 {
-  if (tap_ok < 0) tap_ok = (MMIO(0x11c) == AUDIO_TAP_MAGIC);
-  return tap_ok;
+  return MMIO(0x11c) == AUDIO_TAP_MAGIC;
 }
 
 void audio_tap_drain(void)
