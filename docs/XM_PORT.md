@@ -51,30 +51,30 @@
 | B13 | Sndmix.cpp:1380-1400 | fade -= fade*2/тик, тихая точка → stop | есть | = |
 | B14 | Snd_fx.cpp:5304 | E1/E2/E5/E6/E9/EA/EB/EC/ED/EE + E3 glissando | E3 нет | ≈ |
 | B15 | Snd_fx.cpp:4915 | Vibrato: depth*4, memory, waveform | есть | = |
-| B16 | Snd_fx.cpp:5235 + Sndmix.cpp:916 | tremolo depth*4, дельта /32 | /64 (в 2 раза глубже) | ≠ |
-| B17 | Sndmix.cpp:930-950 | kFT2MODTremoloRampWaveform | — | — |
+| B16 | Snd_fx.cpp:5235 + Sndmix.cpp:916 | tremolo depth*4, дельта /32 | `tremolo_tick:791` (/128 в шкале 0..64) | = |
+| B17 | Sndmix.cpp:930-950 | kFT2MODTremoloRampWaveform | `tremolo_tick:791` | = |
 
 ### C. Эффекты (Snd_fx.cpp ProcessEffects/TickEffects)
 
 | № | эталон | что | наш код | статус |
 |---|---|---|---|---|
-| C1 | Sndmix.cpp:1457-1610 | FT2 arpeggio от текущего периода, clamp 108 | от ноты | ≠ |
+| C1 | Sndmix.cpp:1457-1610 | FT2 arpeggio от текущего периода, clamp 108 | `chan_tick:1200`, `note_from_period` | = |
 | C2 | Snd_fx.cpp:4337/4410 | 1xx/2xx память ±4*param | есть | = |
-| C3 | Snd_fx.cpp:4740-4870 | 3xx: dest, kFT2PortaTargetNoReset, portaTargetReached | dest сбрасывается | ≠ |
-| C4 | Snd_fx.cpp:4859 | kFT2PortaResetDirection | — | — |
+| C3 | Snd_fx.cpp:4740-4870 | 3xx: dest, kFT2PortaTargetNoReset, portaTargetReached | `do_note_cell:660`, `tone_porta:700` | = |
+| C4 | Snd_fx.cpp:4859 | kFT2PortaResetDirection | `tone_porta:700` | = |
 | C5 | Snd_fx.cpp:5034 | VolumeSlide: ниббл-приоритет, память | есть | = |
 | C6 | Snd_fx.cpp:5108 | PanningSlide | есть | = |
 | C7 | Snd_fx.cpp:4950 | Panning 0..255, Pan4bit для E8 | есть | = |
 | C8 | Snd_fx.cpp:6575 | GlobalVolSlide ±4*param | есть | = |
 | C9 | Snd_fx.cpp:6379/6333 | KeyOff/NoteCut | ≈ | ≈ |
-| C10 | Snd_fx.cpp:6032-6230 | RetrigNote: счётчик, память нибблов, retrigTable | упрощено | ≠ |
+| C10 | Snd_fx.cpp:6032-6230 | RetrigNote: счётчик, память нибблов, retrigTable | `retrig_xm:762` + память в `run_effect` | = |
 | C11 | Sndmix.cpp:971 | ProcessTremor (0x80/0xC0) | есть | = |
 | C12 | Snd_fx.cpp:5896-5970 | SampleOffset: param<<8, вне длины → nPeriod=0 | ≈ | ≈ |
 | C13 | Snd_fx.cpp:5650-5745 | kFT2OffsetMemoryRequiresNote (vol-col offset) | нет vol-col offset | ≈ |
 | C14 | Snd_fx.cpp:5650-5745 | kFT2ST3OffsetOutOfRange | есть | = |
 | C15 | Snd_fx.cpp:3186-3200 | kFT2PatternLoopWithJumps, E6x по каналу | глобальный loop | ≠ |
 | C16 | Snd_fx.cpp:2911-2945 | kFT2VolColDelay/OutOfRangeDelay/PortaDelay | ≈ | ≈ |
-| C17 | Snd_fx.cpp:3400-3540 | volume column + kFT2VolColMemory | ≈ | ≈ |
+| C17 | Snd_fx.cpp:3400-3540 | volume column + kFT2VolColMemory (D0 с нулём → pan 0) | `apply_volume_column:567` | = |
 | C18 | Snd_fx.cpp:3560-3600 | Cxx set volume | есть | = |
 | C19 | Snd_fx.cpp:3830-3930 | G/H/L/K/X1x/X2x | есть | = |
 | C20 | Snd_fx.cpp:4337-4470 | E1x/E2x/X1x/X2x отдельная память | есть | = |
@@ -108,7 +108,7 @@
 
 ## Как проверять
 
-- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh`
+- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (57 кейсов)
 - Наш рендер: `host/render_xm song.xm out.wav 15` (`XM_SOLO=<n>`, `XM_TRACE_CH=<n>`)
 - Эталон: `host/ref_render song.xm out.wav 15` (libopenmpt API; `REF_IL` — фильтр)
 - Корреляция: `/tmp/opencode/corr ours ref 15 3000`
