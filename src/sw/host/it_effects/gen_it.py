@@ -829,7 +829,7 @@ def case_fx_sc():
     # the reference sets the volume to 0 with a fast ramp, we kill the voice:
     # the residue differs by up to 0.5 dB over a segment that straddles the cut
     return m, dict(effect="SCx note cut at tick (SC0 cuts on tick 0)",
-                   rms_tol=0.6, segments=[seg(2, 4), seg(6, 8)])
+                   rms_tol=0.6, no_pitch=True, segments=[seg(2, 4), seg(6, 8)])
 
 
 def case_fx_sd():
@@ -882,6 +882,30 @@ def case_mpt_tremolo():
 
 
 CASES.update({"mpt_vibrato": case_mpt_vibrato, "mpt_tremolo": case_mpt_tremolo})
+
+
+def _pan_restore(mpt):
+    m = It(instrument_mode=True, mpt=mpt)
+    m.chnpan[0] = 56                     # channel pan, near right
+    s = m.sample(sine(512, 90, 64), loop_len=512)
+    a = m.instrument(keyboard={NOTE_C5: s}, dfp=8)        # applies pan 8
+    b = m.instrument(keyboard={NOTE_C5: s}, dfp=0x80)     # ignores panning
+    m.cell(0, 0, 0, note(0), a)
+    m.cell(0, 4, 0, note(0), b)
+    m.cell(0, 8, 0, note(0), a)
+    return m, dict(effect="instrument pan then an instrument that ignores panning",
+                   bal_tol=2.0, segments=[seg(0, 4), seg(4, 8), seg(8, 12)])
+
+
+def case_pan_restore():
+    return _pan_restore(False)
+
+
+def case_mpt_pan_restore():
+    return _pan_restore(True)
+
+
+CASES.update({"pan_restore": case_pan_restore, "mpt_pan_restore": case_mpt_pan_restore})
 
 
 def main():

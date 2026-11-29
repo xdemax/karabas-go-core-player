@@ -475,7 +475,18 @@ static void apply_defaults(it_player_t *p, it_chn_t *ch, const it_sample_t *s, c
         int sp = s->dfp & 0x7F;
         pan = sp > 64 ? 32 : sp;
     }
-    if (pan >= 0) { ch->pan = (uint8_t)clampi(pan, 0, 64); ch->surround = 0; }
+    if (pan >= 0) {
+        /* kITDoNotOverrideChannelPan (ModChannel::SetInstrumentPan): the
+           instrument/sample pan applies to this note only, the channel pan is
+           restored on the next note.  Files with the behaviours reset simply
+           keep the new pan. */
+        if (!p->modplug && !ch->has_restore) {
+            ch->restore_pan = ch->pan;
+            ch->restore_surround = ch->surround;
+            ch->has_restore = 1;
+        }
+        ch->pan = (uint8_t)clampi(pan, 0, 64); ch->surround = 0;
+    }
     if (ins && ins->rp)
         ch->pan = (uint8_t)clampi((int)ch->pan + (int)(rnd(p) % (2u * ins->rp + 1u)) - (int)ins->rp, 0, 64);
 }
@@ -534,6 +545,13 @@ static void note_on(it_player_t *p, unsigned ci, unsigned n, int set_def)
     if (p->instmode) do_nna(p, ci, ins, smpno, ntr);
     else if (ch->vidx >= 0) vox_kill(p, ch->vidx);
 
+    /* RestorePanAndFilter: the instrument/sample pan of the previous note was
+       temporary (kITDoNotOverrideChannelPan). */
+    if (!p->modplug && ch->has_restore) {
+        ch->pan = ch->restore_pan;
+        ch->surround = ch->restore_surround;
+        ch->has_restore = 0;
+    }
     if (set_def) apply_defaults(p, ch, s, ins);
     ch->pbr_off = 0;
     ch->pitch = note_pitch(p, ntr, s->c5speed);
@@ -704,7 +722,7 @@ static void s_cmd(it_player_t *p, unsigned ci, unsigned prm, int t0)
             }
         }
         break;
-    case 0x8: ch->pan = (uint8_t)clampi((int)(x * 17u + 2u) >> 2, 0, 64); ch->surround = 0;
+    case 0x8: ch->pan = (uint8_t)clampi((int)(x * 17u + 2u) >> 2, 0, 64); ch->surround = 0; ch->has_restore = 0;
               ch->pbr_off = 0; ch->pan_delta = 0; break;
     case 0x9: if (x == 1) ch->surround = 1; break;
     case 0xA: ch->hi_off = (uint8_t)x; break;
@@ -726,7 +744,7 @@ static void volcol(it_player_t *p, unsigned ci, int t0)
     unsigned v = ch->vcol, prm;
     if (!ch->has_vcol) return;
     if (v <= 64) { if (t0) ch->vol = (uint8_t)v; return; }
-    if (v >= 128 && v <= 192) { if (t0) { ch->pan = (uint8_t)(v - 128); ch->surround = 0;
+    if (v >= 128 && v <= 192) { if (t0) { ch->pan = (uint8_t)(v - 128); ch->surround = 0; ch->has_restore = 0;
                                  ch->pbr_off = 0; ch->pan_delta = 0; } return; }
     if (v <= 124) {
         if (v <= 114 && v >= 65) {                                  /* a..d, e */
@@ -815,7 +833,7 @@ static void chn_fx(it_player_t *p, unsigned ci, unsigned tick)
         else if (hi == 0xF)     { if (t0)  pan += (int)lo; }
         else if (lo == 0)       { if (!t0) pan -= (int)hi; }
         else if (hi == 0)       { if (!t0) pan += (int)lo; }
-        ch->pan = (uint8_t)clampi(pan, 0, 64); ch->surround = 0;
+        ch->pan = (uint8_t)clampi(pan, 0, 64); ch->surround = 0; ch->has_restore = 0;
         ch->pbr_off = 0; ch->pan_delta = 0;
         break; }
     case 17: {                                                                    /* Q */
@@ -863,7 +881,7 @@ static void chn_fx(it_player_t *p, unsigned ci, unsigned tick)
     case 22: if (t0 && prm <= 128) p->gv = (uint8_t)prm; break;                   /* V */
     case 23: if (prm) ch->m_gvs = (uint8_t)prm; else prm = ch->m_gvs;             /* W */
              p->gv = (uint8_t)slide_d(p->gv, 128, prm, t0); break;
-    case 24: if (t0) { ch->pan = (uint8_t)clampi((int)(prm + 2u) >> 2, 0, 64); ch->surround = 0;
+    case 24: if (t0) { ch->pan = (uint8_t)clampi((int)(prm + 2u) >> 2, 0, 64); ch->surround = 0; ch->has_restore = 0;
                         ch->pbr_off = 0; ch->pan_delta = 0; } break;                     /* X */
     case 25: {                                                                    /* Y */
         int w;
