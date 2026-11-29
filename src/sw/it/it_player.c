@@ -19,6 +19,9 @@ static const it_pattern_t g_empty_pat = { NULL, 0, 64, 64 };
 static const uint16_t s3m_tab[12] = { 1712,1616,1524,1440,1356,1280,1208,1140,1076,1016,960,907 };
 static const uint8_t  vcol_g_tab[10] = { 0, 1, 4, 8, 16, 32, 64, 96, 128, 255 };
 
+/* the module's playback convention (see it_parser.h) */
+#define BEH(p) (&(p)->m->beh)
+
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 static int absi(int v) { return v < 0 ? -v : v; }
 static uint32_t rnd(it_player_t *p) { p->rng = p->rng * 1664525u + 1013904223u; return p->rng >> 8; }
@@ -122,10 +125,10 @@ static void tone_porta(it_chn_t *ch, const it_player_t *p, int amt)
     if (!ch->target || ch->target == ch->pitch) return;
     if (ch->pitch < ch->target) {
         do_freq_slide(ch, p, amt);
-        if (ch->pitch >= ch->target) { ch->pitch = ch->target; if (!p->modplug) ch->target = 0; }
+        if (ch->pitch >= ch->target) { ch->pitch = ch->target; if (BEH(p)->porta_reached) ch->target = 0; }
     } else {
         do_freq_slide(ch, p, -amt);
-        if (ch->pitch <= ch->target) { ch->pitch = ch->target; if (!p->modplug) ch->target = 0; }
+        if (ch->pitch <= ch->target) { ch->pitch = ch->target; if (BEH(p)->porta_reached) ch->target = 0; }
     }
 }
 
@@ -480,7 +483,7 @@ static void apply_defaults(it_player_t *p, it_chn_t *ch, const it_sample_t *s, c
            instrument/sample pan applies to this note only, the channel pan is
            restored on the next note.  Files with the behaviours reset simply
            keep the new pan. */
-        if (!p->modplug && !ch->has_restore) {
+        if (BEH(p)->pan_restore && !ch->has_restore) {
             ch->restore_pan = ch->pan;
             ch->restore_surround = ch->surround;
             ch->has_restore = 1;
@@ -547,7 +550,7 @@ static void note_on(it_player_t *p, unsigned ci, unsigned n, int set_def)
 
     /* RestorePanAndFilter: the instrument/sample pan of the previous note was
        temporary (kITDoNotOverrideChannelPan). */
-    if (!p->modplug && ch->has_restore) {
+    if (BEH(p)->pan_restore && ch->has_restore) {
         ch->pan = ch->restore_pan;
         ch->surround = ch->restore_surround;
         ch->has_restore = 0;
@@ -557,7 +560,7 @@ static void note_on(it_player_t *p, unsigned ci, unsigned n, int set_def)
     ch->pitch = note_pitch(p, ntr, s->c5speed);
     /* kITClearPortaTarget is off for ModPlug-made files (m_playBehaviour is
      * reset), so there every note also sets the portamento target. */
-    ch->target = p->modplug ? ch->pitch : 0;
+    ch->target = BEH(p)->porta_clear ? 0 : ch->pitch;
     ch->last_note = (uint8_t)n;
 
     if (ch->cmd == 15) {
@@ -660,19 +663,19 @@ static void vib_run(it_player_t *p, it_chn_t *ch, int t0, int fine)
 {
     int w, d, depth = (int)ch->vib_depth * 4;
     if (p->oldeff && t0) return;
-    if (p->modplug) {
-        /* reset mode: classic table, the position advances by the speed and
-           vdepth is 7 for an IT file without old effects, else 6 */
-        w = reset_wave_val(ch->vib_wave, ch->vib_pos);
-        d = -(w * depth) / (p->oldeff ? 64 : 128);
-        ch->vib_pos = (uint8_t)(ch->vib_pos + ch->vib_speed);
-    } else {
-        /* kITVibratoTremoloPanbrello: the position is pre-incremented by
-           4*speed, the delta is negated and vdepth is 6 (5 with old effects) */
-        ch->vib_pos = (uint8_t)(ch->vib_pos + ch->vib_speed * 4u);
-        w = wave_val(p, ch->vib_wave, ch->vib_pos);
-        d = -(w * depth) / (p->oldeff ? 32 : 64);
-        if (!p->oldeff) d = -d;                 /* negated twice */
+    {
+        const it_behaviour_t *b = BEH(p);
+        int shift = p->oldeff ? b->vib_shift_old : b->vib_shift;
+        if (b->classic) {
+            w = reset_wave_val(ch->vib_wave, ch->vib_pos);
+            d = -(w * depth) >> shift;
+            ch->vib_pos = (uint8_t)(ch->vib_pos + ch->vib_speed);
+        } else {
+            ch->vib_pos = (uint8_t)(ch->vib_pos + ch->vib_speed * 4u);
+            w = wave_val(p, ch->vib_wave, ch->vib_pos);
+            d = -(w * depth) >> shift;
+            if (!p->oldeff && b->vib_negate) d = -d;
+        }
     }
     if (fine) d /= 4;
     ch->mod_lf += d;
@@ -858,14 +861,17 @@ static void chn_fx(it_player_t *p, unsigned ci, unsigned tick)
         if (prm & 0xF0u) ch->trm_speed = (uint8_t)(prm >> 4);
         if (prm & 0x0Fu) ch->trm_depth = (uint8_t)(prm & 15u);
         if (p->oldeff && t0) break;
-        if (p->modplug) {
-            w = reset_wave_val(ch->trm_wave, ch->trm_pos);
-            ch->vol_delta = (int16_t)((w * ((int)ch->trm_depth * 4)) / 64);
-            ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed);
-        } else {
-            ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed * 4u);
-            w = wave_val(p, ch->trm_wave, ch->trm_pos);
-            ch->vol_delta = (int16_t)((w * ((int)ch->trm_depth * 4)) / 32);
+        {
+            const it_behaviour_t *b = BEH(p);
+            if (b->classic) {
+                w = reset_wave_val(ch->trm_wave, ch->trm_pos);
+                ch->vol_delta = (int16_t)((w * ((int)ch->trm_depth * 4)) / b->trm_shift);
+                ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed);
+            } else {
+                ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed * 4u);
+                w = wave_val(p, ch->trm_wave, ch->trm_pos);
+                ch->vol_delta = (int16_t)((w * ((int)ch->trm_depth * 4)) / b->trm_shift);
+            }
         }
         break; }
     case 19: s_cmd(p, ci, prm, t0); break;                                        /* S */
@@ -893,7 +899,7 @@ static void chn_fx(it_player_t *p, unsigned ci, unsigned tick)
            (delta*depth+2)/8 in the 0..256 pan scale; the offset is held
            between rows until a note or a panning command (kITPanbrelloHold). */
         ch->pbr_off = (int16_t)(((w * (int)ch->pbr_depth) + 2) / 8);
-        ch->pan_delta = ch->pbr_off;
+        ch->pan_delta = BEH(p)->pbr_hold ? ch->pbr_off : 0;
         ch->pbr_pos = (uint8_t)(ch->pbr_pos + ch->pbr_speed);
         break; }
     default: break;                                                               /* Z: MIDI macros not implemented */

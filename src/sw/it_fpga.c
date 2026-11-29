@@ -648,7 +648,7 @@ int it_fpga_start(const play_src_t *src, uint32_t size, play_progress_t progress
     int mv = it_mod.mv;
     if (mv > 128) mv = 128;
     if (mv < 0) mv = 0;
-    if (it_mod.modplug) {
+    if (it_mod.beh.preamp_original) {
       /* MixLevels::Original (Load_it.cpp:1003), the mode used for files made by
          ModPlug/OpenMPT themselves.  The reference then applies the global
          pre-amp, which is attenuated with the channel count:

@@ -92,6 +92,17 @@ dB, центы, баланс — как у XM/MOD).
 chip_summer 1.254, Keijsig 0.988, 4.09K 1.008, lateq 0.976, Leo 0.997, GRD_Creek 1.046
 (корреляция: GRD_Creek 0.98, Indupres 0.93, En-trance 0.86, Keijsig 0.83).
 
+## Таблица поведений (`it_behaviour_t`)
+
+Как в эталоне: один код, две таблицы констант (`it_beh_it`, `it_beh_mpt`), в
+`it_module_t` лежит **копия** выбранной таблицы (`beh`), поэтому точечные
+исключения (чанк `MPTS`, датированные Schism, BeRoTracker) будут менять поля,
+а не добавлять третью таблицу. Поля сейчас: `classic` (таблицы/шаги MOD),
+`vib_shift`/`vib_shift_old`/`vib_negate`, `trm_shift`, `pbr_hold`,
+`porta_clear`, `porta_reached`, `pan_restore`, `preamp_original`.
+Дальше сюда же добавятся `volcol_mem`, `first_tick`, `scx`, `instr_noteoff`,
+`loop`, `nna_reset`, `env_reset`, `arp`, `offset`.
+
 ## Открытые расхождения (харнесс красный)
 
 | кейс | что | эталон |

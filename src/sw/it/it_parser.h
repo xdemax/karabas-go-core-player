@@ -241,6 +241,25 @@ typedef struct {
 #define IT_CF_VOL  0x04
 #define IT_CF_CMD  0x08
 
+/* ---- playback behaviour (mirrors libopenmpt's m_playBehaviour) ---------- */
+/* The reference emulates two conventions for the same .it container, chosen by
+ * who saved the file (Load_it.cpp tracker detection): Impulse Tracker itself
+ * has its own quirks, files written by ModPlug Tracker / OpenMPT in
+ * compatibility export have every play behaviour reset.  The differences are
+ * data (tables, steps, shifts, memory sharing), not a second engine. */
+typedef struct {
+    uint8_t classic;        /* 1: MOD tables/indexes/steps (reset mode)      */
+    uint8_t vib_shift;      /* depth shift, no old effects                   */
+    uint8_t vib_shift_old;  /* depth shift with IT old effects               */
+    uint8_t vib_negate;     /* IT: the delta is negated twice                */
+    uint8_t trm_shift;      /* tremolo depth shift                           */
+    uint8_t pbr_hold;       /* kITPanbrelloHold: offset held between rows    */
+    uint8_t porta_clear;    /* kITClearPortaTarget: a note clears the target */
+    uint8_t porta_reached;  /* kITPortaTargetReached: reaching clears it     */
+    uint8_t pan_restore;    /* kITDoNotOverrideChannelPan                    */
+    uint8_t preamp_original;/* MixLevels::Original (ModPlug-made files)      */
+} it_behaviour_t;
+
 /* ---- module ------------------------------------------------------------ */
 typedef struct {
     const uint8_t *file;
@@ -267,6 +286,7 @@ typedef struct {
     uint8_t  old_instruments;    /* Cmwt < 0x200                            */
     uint8_t  modplug;            /* made by ModPlug/OpenMPT => MixLevels::Original
                                   * and all play behaviours reset (Load_it.cpp:1000) */
+    it_behaviour_t beh;          /* playback convention (a copy of one of the two tables) */
 } it_module_t;
 
 void it_arena_init(it_arena_t *a, void *mem, size_t size);
@@ -317,3 +337,7 @@ void it_patdec_seek(it_patdec_t *d, const it_pattern_t *pat, unsigned row);
 }
 #endif
 #endif
+
+/* The two playback conventions (defined in it_parser.c). */
+extern const it_behaviour_t it_beh_it;    /* Impulse Tracker quirks         */
+extern const it_behaviour_t it_beh_mpt;   /* ModPlug/OpenMPT reset (compat) */
