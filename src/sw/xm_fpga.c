@@ -28,6 +28,7 @@
 #define XM_CHUNK 64
 #define XM_MIXBUF 128
 #define XM_RAMP 240            /* FT2: 5 ms of volume ramping at 48 kHz */
+#define XM_ADPCM_MAX 4096      /* decoded ADPCM sample limit (scratch buffer) */
 
 typedef struct {
   const uint8_t *data;
@@ -36,6 +37,7 @@ typedef struct {
   uint8_t vol, pan, ltype;    // ltype: 0 none, 1 forward, 2 ping-pong
   uint8_t stereo;             // the XM sample type bit 5: left block then right block
   uint8_t is16;               // 16-bit XM sample: the data is native int16
+  uint8_t adpcm;              // reserved 0xAD: 4-bit ModPlug ADPCM
   uint8_t peak;               // max |int8| of the decoded sample (the VU base)
   uint8_t hw_shift;           // the hardware copy is decimated by 1 << hw_shift
   int8_t ft, rel;
@@ -99,6 +101,9 @@ typedef struct {
   uint32_t size;
   char title[21];
   int chn, song, restart, npat, nins, linear, interp, ramping, ver, empty_orders;
+  int mix_mode;                   // 0 = CompatibleFT2, 1 = Compatible, 2 = Original
+  int ft2;                        // FT2 quirks (playBehaviour) enabled
+  int det_ft2, det_clone, det_newmp, det_pp, det_confirmed, det_cft2;  // tracker detection
   uint8_t orders[256];
   struct { const uint8_t *d, *end; int rows; } pat[XM_PAT];
   xins_t ins[XM_INS];
@@ -310,14 +315,14 @@ static int period_from_n(int n, int ft) {
   if (n < 0) n = 0;
   if (X.linear) {
     int p;
-    ft &= ~7;                                        // kFT2FinetunePrecision
+    if (X.ft2) ft &= ~7;                             // kFT2FinetunePrecision
     p = (131 - n) * 64 - ft / 2;                     // Snd_fx.cpp:6756
     return p < 1 ? 1 : p;
   }
   {
     int rnote, roct, rfine, i, j;
     uint32_t per1, per2;
-    ft &= ~7;                                        // kFT2FinetunePrecision
+    if (X.ft2) ft &= ~7;                             // kFT2FinetunePrecision
     rnote = (n % 12) << 3;
     roct = n / 12;
     rfine = ft / 16;
@@ -410,6 +415,47 @@ static void sample_decode(xsmp_t *s, uint8_t *d, uint32_t bytes, int bits) {
       d[i] = (uint8_t) old;
     }
   }
+}
+
+/* Decoded ADPCM sample (XM reserved 0xAD).  The 4-bit stream is 2x smaller
+   than its output, so it cannot be decoded in place; a static scratch buffer
+   holds it.  Samples longer than XM_ADPCM_MAX are refused (silent). */
+static uint8_t adpcm_buf[XM_ADPCM_MAX];
+
+/* ModPlug 4-bit ADPCM (SampleIO.cpp:142): a 16-entry signed delta table, then
+   low nibble / high nibble pairs that accumulate into 8-bit deltas. */
+static int xm_adpcm_decode(xsmp_t *s, const uint8_t *d, uint32_t bytes) {
+  const uint8_t *tab;
+  const uint8_t *in;
+  uint32_t n = (s->len + 1u) / 2u;
+  uint8_t *out = adpcm_buf;
+  int delta = 0;
+  uint32_t i;
+  if (!s->len || s->len > XM_ADPCM_MAX) return 0;
+  if (bytes < 16u || n > bytes - 16u) n = bytes > 16u ? bytes - 16u : 0;
+  tab = d;
+  in = d + 16;
+  for (i = 0; i < n; i++) {
+    int8_t dl = (int8_t) tab[in[i] & 0x0F];
+    delta = (int8_t) (delta + dl);
+    if ((uint32_t) (i * 2) < s->len) out[i * 2] = (uint8_t) delta;
+    dl = (int8_t) tab[(in[i] >> 4) & 0x0F];
+    delta = (int8_t) (delta + dl);
+    if ((uint32_t) (i * 2 + 1) < s->len) out[i * 2 + 1] = (uint8_t) delta;
+  }
+  s->data = adpcm_buf;
+  return 1;
+}
+
+/* Peak of an 8-bit decoded sample (the VU base). */
+static int xm_sample_peak(const uint8_t *d, uint32_t len) {
+  int pk = 0;
+  for (uint32_t q = 0; q < len; q++) {
+    int v = (int8_t) d[q];
+    if (v < 0) v = -v;
+    if (v > pk) pk = v;
+  }
+  return pk > 255 ? 255 : pk;
 }
 
 static inline int smp_read(const uint8_t *d, uint32_t idx, int is16) {
@@ -525,7 +571,7 @@ static int env_value(const xins_t *ins, int which, int pos, int keyoff) {
   {
     /* kFT2EnvelopeEscape: when the sustain point is the loop end and the note
        was released, the envelope must not loop any more */
-    int esc = (type & 2) && keyoff && le == sus;
+    int esc = X.ft2 && (type & 2) && keyoff && le == sus;
     if ((type & 4) && !esc && ls >= 0 && le > ls && le < n) {
       int a = le16(p + ls * 4), b = le16(p + le * 4);
       if (b > a && pos >= b) pos = a + (pos - a) % (b - a);
@@ -551,7 +597,7 @@ static int env_next(const xins_t *ins, int which, int pos, int keyoff) {
   if (n > 12) n = 12;
   pos++;
   {
-    int esc = (type & 2) && keyoff && le == sus;
+    int esc = X.ft2 && (type & 2) && keyoff && le == sus;
     if ((type & 4) && !esc && ls >= 0 && le > ls && le < n) {
       int a = le16(p + ls * 4), b = le16(p + le * 4);
       if (b > a && pos >= b) pos = a + (pos - a) % (b - a);
@@ -602,7 +648,7 @@ static void apply_volume_column_slides(xchan_t *c) {
   } else if (v >= 0xD0 && v <= 0xDF) {
     /* kFT2VolColMemory: a zero parameter on a non-first tick sets pan to 0 */
     if (v & 15) c->pan_slide = -(v & 15);
-    else c->pan = 0;
+    else if (X.ft2) c->pan = 0;             /* kFT2VolColMemory */
   } else if (v >= 0xE0 && v <= 0xEF) {
     if (v & 15) c->pan_slide = v & 15;
   }
@@ -663,7 +709,9 @@ static void do_note_cell(xchan_t *c, int note, int inst) {
       int ns = ins_sample(ni, note - 1);
       if (ns >= 0) rel = X.smp[ns].rel;
     }
-    if ((note - 1) + rel < -1 || (note - 1) + rel > 118) note = 0;
+    if (X.ft2) {
+      if ((note - 1) + rel < -1 || (note - 1) + rel > 118) note = 0;
+    }
   }
 
   if (note == 97) {
@@ -674,10 +722,11 @@ static void do_note_cell(xchan_t *c, int note, int inst) {
     int has_vol = (c->volcol >= 0x10 && c->volcol <= 0x50) || c->eff == 0x0C;
     c->keyoff = 1;
     if (!ins || !ins->nvol || !(ins->vtype & 1)) {
-      if (!has_inst && !has_vol) {
-        // no volume envelope and a bare key-off: note cut (Snd_fx.cpp:3043)
+      if (!X.ft2 || (!has_inst && !has_vol)) {
+        /* no volume envelope and a bare key-off: note cut (Snd_fx.cpp:3043).
+           The cut only zeroes the volume - the fade-out volume is untouched,
+           so a volume column later in the row revives the note. */
         c->vol = 0;
-        c->fade = 0;
         c->notefade = 1;
         return;
       }
@@ -730,6 +779,7 @@ static void do_note_cell(xchan_t *c, int note, int inst) {
     c->period = note_period(n0, c->rel, c->ft);
     /* kFT2PortaTargetNoReset: a plain note leaves the portamento target
        alone; only a 3xx/5xx note sets it (Snd_fx.cpp:2166) */
+    if (!X.ft2) c->porta_dest = c->period;
     c->pos = 0;
     c->dir = 0;
     c->active = c->len ? 1 : 0;
@@ -760,7 +810,7 @@ static void do_note_cell(xchan_t *c, int note, int inst) {
 
 static void tone_porta(xchan_t *c, int param) {
   int d = param * 4;
-  if (c->period < c->porta_dest || c->porta_reached) {
+  if (c->period < c->porta_dest || (X.ft2 && c->porta_reached)) {
     c->period += d;
     if (c->period > c->porta_dest) c->period = c->porta_dest;
   } else if (c->period > c->porta_dest) {
@@ -769,7 +819,7 @@ static void tone_porta(xchan_t *c, int param) {
       c->period = c->porta_dest;
       /* kFT2PortaResetDirection: reaching the target from below makes the
          next portamentos use the other branch (Snd_fx.cpp:4859) */
-      c->porta_reached = 1;
+      if (X.ft2) c->porta_reached = 1;
     }
   }
 }
@@ -1201,7 +1251,7 @@ static void next_row(void) {
 
   if (nextrow >= rows) { nextrow = 0; neworder = X.order + 1; wrapped = 1; }
 
-  if (X.brk || X.jump >= 0) {
+  if ((X.brk || X.jump >= 0) && (X.ft2 || X.pat_loop_row < 0)) {
     /* kFT2PatternLoopWithJumps: Dxx/Bxx fire even while a loop runs */
     int o = next_valid_order(X.jump >= 0 ? X.jump : X.order + 1);
     int r = X.brk ? X.brow : 0;
@@ -1219,7 +1269,7 @@ static void next_row(void) {
     int o = next_valid_order(neworder);
     if (o < 0) { X.active = 0; X.ended = 1; return; }
     X.order = o;
-    X.row = X.next_pat_start;
+    X.row = X.ft2 ? X.next_pat_start : 0;   /* kFT2LoopE60Restart */
     X.next_pat_start = 0;
   } else {
     X.row = nextrow;
@@ -1264,11 +1314,26 @@ static void chan_update_vol(xchan_t *ch) {
     if (pan > 256) pan = 256;
     {
       /* level: 1.5 * v * panGain (CompatibleFT2's pre-amp and 1.5x headroom);
-         the mixer applies (s * gain) >> 8 */
-      int pl = pan > 0 ? (pan < 256 ? xmpan[256 - pan] : 0) : 65536;
-      int pr = pan < 256 ? xmpan[pan] : 65536;
-      ch->lgain = (3 * v * pl) / 512;
-      ch->rgain = (3 * v * pr) / 512;
+         the mixer applies (s * gain) >> 8.
+
+         Mix levels (Sndmix.cpp:2556-2575):
+           CompatibleFT2 (real FT2, MilkyTracker, new OpenMPT): FT2's square
+             root pan law,
+           Compatible (clones, PlayerPRO, unknown trackers): linear panning,
+           Original (ModPlug 1.0 - 1.16): linear panning at 2/3 of the level. */
+      int pl, pr;
+      if (X.mix_mode == 0) {
+        pl = pan > 0 ? (pan < 256 ? xmpan[256 - pan] : 0) : 65536;
+        pr = pan < 256 ? xmpan[pan] : 65536;
+      } else {
+        pl = pan > 0 ? (pan < 256 ? (256 - pan) * 256 : 0) : 65536;
+        pr = pan < 256 ? pan * 256 : 65536;
+      }
+      {
+        int lv = (X.mix_mode == 2) ? 2 : 3;
+        ch->lgain = (lv * v * pl) / 512;
+        ch->rgain = (lv * v * pr) / 512;
+      }
       {
         int tl = ch->lgain << 16, tr = ch->rgain << 16;
         if (tl != ch->tgain_l || tr != ch->tgain_r) {
@@ -1331,7 +1396,7 @@ static void chan_tick(xchan_t *ch, int tick) {
     if (ap > 16) ap = 2; else if (ap == 16) ap = 0; else ap %= 3;
     if (ap == 1) n = ch->par >> 4;
     else if (ap == 2) n = ch->par & 15;
-    if (ap) {
+    if (ap && X.ft2) {
       int nn = note_from_period(p, ch->ft) + n;
       if (nn < 0) nn = 0;
       p = period_from_n(nn, ch->ft);
@@ -1339,13 +1404,20 @@ static void chan_tick(xchan_t *ch, int tick) {
         int lim = period_from_n(96, 0);
         if (p < lim) p = lim;
       }
+    } else if (ap) {
+      /* without kFT2Arpeggio the offsets are added to the note, not to the
+         slid period */
+      int nn = (ch->note ? ch->note - 1 : 0) + n;
+      if (nn < 0) nn = 0;
+      if (nn > 119) nn = 119;
+      p = period_from_n(nn, ch->ft);
     }
   }
   if (ch->vib_on && ch->vib_depth) {
     int delta;
     int type = ch->vib_type & 3;
     delta = vib_delta(type, ch->vib_pos);
-    if (type == 1) delta = -delta;              // FT2: ramp down is upside down
+    if (type == 1 && X.ft2) delta = -delta;     // FT2: ramp down is upside down
     delta = (-delta * ch->vib_depth) / 64;
     /* ProcessVibrato passes this to DoFreqSlide, which for XM does
        period -= amount (Snd_fx.cpp:6300), so the period moves the other way */
@@ -2490,6 +2562,18 @@ static uint32_t xm_read_patterns(uint32_t p, uint32_t size) {
 /* Delta-decode a sample's data in place and remember its peak. */
 static void xm_finish_sample(xsmp_t *s, const uint8_t *d, uint32_t bytes) {
   int bits = s->is16 ? 16 : 8;
+  if (s->adpcm) {
+    if (xm_adpcm_decode(s, d, bytes)) {
+      s->peak = (uint8_t) xm_sample_peak(s->data, s->len);
+    } else {
+      /* too long for the scratch buffer: keep the song, drop the sample */
+      if (!X.err[0]) set_error("XM: ADPCM too long");
+      s->data = 0;
+      s->len = s->loop = s->llen = 0;
+      s->peak = 0;
+    }
+    return;
+  }
   s->data = d;
   if (s->stereo) {
     /* split stereo: delta-code each half, keep [L][R] */
@@ -2529,7 +2613,6 @@ static int parse_xm(uint32_t size) {
   X.nins = le16(X.mod + 72);
   X.linear = le16(X.mod + 74) & 1;
   X.ver = le16(X.mod + 58);
-  X.ramping = (X.ver >= 0x0104);
   X.speed = le16(X.mod + 76);
   X.bpm = le16(X.mod + 78);
   if (X.song < 1 || X.song > 256) X.song = 1;
@@ -2548,6 +2631,61 @@ static int parse_xm(uint32_t size) {
   for (int i = 0; i < 256; i++) X.orders[i] = X.mod[80 + i];
   /* an empty order list means one order of pattern 0 (Load_xm.cpp:713) */
   if (X.empty_orders) { X.orders[0] = 0; X.song = 1; }
+
+  /* Tracker detection (Load_xm.cpp:611-700).  It selects the mix levels and,
+     for modules confirmed as ModPlug-made, disables every FT2 quirk. */
+  {
+    const uint8_t *tn = X.mod + 38;
+    int ft2_generic = 0, dclone = 0, confirmed = 0, new_mp = 0, pp = 0, cft2 = 0;
+    X.mix_mode = 1;                     /* Compatible while nothing is known */
+    if (hs == 276 && !memcmp(tn, "FastTracker v2.00   ", 20)) {
+      if (X.ver < 0x0104) {
+        ft2_generic = 1;
+      } else {
+        int nul = -1, tail_blank = 1;
+        for (int i = 0; i < 20; i++) if (X.mod[17 + i] == 0) { nul = i; break; }
+        if (nul >= 0) {
+          for (int i = nul + 1; i < 20; i++)
+            if (X.mod[17 + i] != ' ') { tail_blank = 0; break; }
+        }
+        if (nul < 0) {
+          ft2_generic = 1;
+          new_mp = 1;
+          if (!X.restart) pp = 1;
+        } else if (X.restart) {
+          dclone = 1; new_mp = 1;         /* FT2 clone */
+        } else if (nul == 19) {
+          dclone = 1; new_mp = 1; pp = 1; /* FT2 clone (PlayerPRO-ish) */
+        } else if (tail_blank) {
+          confirmed = 1; pp = 1;          /* PlayerPRO */
+        } else {
+          dclone = 1; new_mp = 1;         /* FT2 clone (MPT) */
+        }
+      }
+    } else if (!memcmp(tn, "FastTracker v 2.00  ", 20)) {
+      confirmed = 1; new_mp = 1;          /* MPT 1.0 alpha / beta */
+    } else if (!memcmp(tn, "Fasttracker II clone", 20)) {
+      ft2_generic = 1;
+    } else if (!memcmp(tn, "MilkyTracker ", 12)) {
+      if (memcmp(tn + 12, "        ", 8)) cft2 = 1;
+    } else if (!memcmp(tn, "OpenMPT ", 8)) {
+      /* OpenMPT >= 1.22.07.19 keeps the FT2 pan law */
+      int maj = 0, min = 0, rel = 0;
+      const uint8_t *v = tn + 8;
+      while (*v >= '0' && *v <= '9') maj = maj * 10 + (*v++ - '0');
+      if (*v == '.') v++;
+      while (*v >= '0' && *v <= '9') min = min * 10 + (*v++ - '0');
+      if (*v == '.') v++;
+      while (*v >= '0' && *v <= '9') rel = rel * 10 + (*v++ - '0');
+      if (maj > 1 || (maj == 1 && (min > 22 || (min == 22 && rel >= 7)))) cft2 = 1;
+    }
+    X.det_ft2 = ft2_generic;
+    X.det_clone = dclone;
+    X.det_newmp = new_mp;
+    X.det_pp = pp;
+    X.det_confirmed = confirmed;
+    X.det_cft2 = cft2;
+  }
 
   uint32_t p = 60 + hs;
   int old_xm = (X.ver < 0x0104);
@@ -2612,7 +2750,7 @@ static int parse_xm(uint32_t size) {
           const uint8_t *h;
           uint32_t ln, lps, lpl, samples, ls, ll;
           int16_t ft;
-          uint8_t type, bits;
+          uint8_t type, bits, adpcm;
           xsmp_t *s;
           if (X.nsmp >= XM_SMP) break;
           h = X.mod + sh + (uint32_t) j * shs;
@@ -2622,10 +2760,16 @@ static int parse_xm(uint32_t size) {
           ft = (int8_t) h[13];
           type = h[14];
           bits = (type & 0x10) ? 16 : 8;
+          /* reserved 0xAD + 8-bit mono = ModPlug 4-bit ADPCM (XMTools.cpp:419) */
+          adpcm = (h[17] == 0xAD && !(type & 0x10) && !(type & 0x20));
           samples = bits == 16 ? ln / 2 : ln;
           ls = bits == 16 ? lps / 2 : lps;
           ll = bits == 16 ? lpl / 2 : lpl;
-          if (!old_xm && dpos + ln > size) { set_error("XM: sample data"); return -1; }
+          {
+            /* ADPCM stores a 16-byte table plus half the frames */
+            uint32_t flen = adpcm ? 16u + (ln + 1u) / 2u : ln;
+            if (!old_xm && dpos + flen > size) { set_error("XM: sample data"); return -1; }
+          }
           s = &X.smp[X.nsmp];
           s->data = old_xm ? 0 : X.mod + dpos;
           s->stereo = (uint8_t) ((type & 0x20u) != 0);
@@ -2638,6 +2782,25 @@ static int parse_xm(uint32_t size) {
           s->pan = h[15];                       // 0 is hard left, not centre
           s->ltype = (uint8_t) (type & 3u);
           s->is16 = (uint8_t) (bits == 16);
+          s->adpcm = adpcm;
+          /* Tracker heuristics of the sample header (Load_xm.cpp:860-900) */
+          {
+            int resv = h[17];
+            if (resv != 0 && resv != 0xAD) X.det_newmp = 0;
+            if (s->pan != 128) X.det_pp = 0;
+            if ((ft & 0x0F) && ft != 127) X.det_pp = 0;
+            if ((X.det_ft2 || X.det_clone || X.det_confirmed) &&
+                (X.det_newmp || X.det_pp) && !X.det_confirmed) {
+              int name_bad = 0;
+              if (resv > 22) name_bad = 1;
+              else {
+                for (int k = resv; k < 22; k++)
+                  if (h[18 + k] != ' ') { name_bad = 1; break; }
+              }
+              if (name_bad) { X.det_confirmed = 1; X.det_ft2 = 0; }
+            }
+          }
+          if (adpcm) { s->stereo = 0; s->is16 = 0; }
           s->hw_data = 0;
           s->ft = ft;
           s->rel = (int8_t) h[16];
@@ -2648,7 +2811,7 @@ static int parse_xm(uint32_t size) {
           if (!old_xm) xm_finish_sample(s, X.mod + dpos, ln);
           X.nsmp++;
           ins->nsmp++;
-          if (!old_xm) dpos += ln;
+          if (!old_xm) dpos += adpcm ? 16u + (ln + 1u) / 2u : ln;
         }
         p = old_xm || ins->nsmp == 0 ? sh + (uint32_t) ns * shs : dpos;
       }
@@ -2657,13 +2820,30 @@ static int parse_xm(uint32_t size) {
     }
   }
 
+  /* Mix levels (Load_xm.cpp:1040-1075) */
+  if (X.det_confirmed && X.det_newmp) {
+    /* ModPlug 1.0 - 1.16 (and ModPlug's ADPCM packing): Original levels and
+       every FT2 quirk switched off.  A PlayerPRO-only match keeps the default
+       Compatible levels (Load_xm.cpp:1020-1050). */
+    X.mix_mode = (X.det_ft2 || X.det_cft2) ? 0 : 2;
+    X.ft2 = 0;
+  } else if (X.det_ft2 || X.det_cft2) {
+    X.mix_mode = 0;                     /* CompatibleFT2: FT2 pan law */
+    X.ft2 = 1;
+  } else {
+    X.mix_mode = 1;                     /* Compatible: linear panning */
+    X.ft2 = 1;
+  }
+  X.ramping = (X.ver >= 0x0104) && X.ft2;
+
   if (old_xm) {
     /* patterns, then the sample data (Load_xm.cpp:935) */
     p = xm_read_patterns(p, size);
     if (!p) return -1;
     for (int i = 0; i < X.nsmp; i++) {
       xsmp_t *s = &X.smp[i];
-      uint32_t bytes = s->len * (s->is16 ? 2u : 1u) * (s->stereo ? 2u : 1u);
+      uint32_t bytes = s->adpcm ? 16u + (s->len + 1u) / 2u
+                                : s->len * (s->is16 ? 2u : 1u) * (s->stereo ? 2u : 1u);
       if (p + bytes > size) { set_error("XM: sample data"); return -1; }
       xm_finish_sample(s, X.mod + p, bytes);
       p += bytes;

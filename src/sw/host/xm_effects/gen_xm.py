@@ -64,7 +64,7 @@ def delta16(vals):
 class Sample:
     def __init__(self, vals=None, loop=True, pingpong=False, bits=8,
                  vol=64, pan=128, finetune=0, relnote=0, stereo=None,
-                 loop_start=None, loop_len=None):
+                 loop_start=None, loop_len=None, adpcm=None, reserved=0):
         self.vals = vals if vals is not None else sine()
         self.loop = loop
         self.pingpong = pingpong
@@ -76,8 +76,31 @@ class Sample:
         self.stereo = stereo          # (left vals, right vals) for a split sample
         self.loop_start = loop_start
         self.loop_len = loop_len
+        self.adpcm = adpcm            # (delta table, nibbles) for reserved 0xAD
+        self.reserved = reserved
 
     def header_and_data(self):
+        if self.adpcm:
+            # 4-bit ModPlug ADPCM: 16-byte signed delta table + nibble pairs,
+            # low nibble first; the header length is the decoded frame count.
+            table, nibbles = self.adpcm
+            packed = bytearray()
+            for i in range(0, len(nibbles), 2):
+                lo = nibbles[i] & 0x0F
+                hi = (nibbles[i + 1] & 0x0F) if i + 1 < len(nibbles) else 0
+                packed.append(lo | (hi << 4))
+            data = bytes([t & 0xFF for t in table]) + bytes(packed)
+            hdr = bytearray(40)
+            struct.pack_into("<III", hdr, 0, len(nibbles),
+                             self.loop_start or 0, self.loop_len or len(nibbles))
+            hdr[12] = self.vol & 0x7F
+            hdr[13] = self.finetune & 0xFF
+            hdr[14] = 0x01 if self.loop else 0
+            hdr[15] = self.pan & 0xFF
+            hdr[16] = self.relnote & 0xFF
+            hdr[17] = 0xAD
+            hdr[18:40] = b" " * 22
+            return bytes(hdr) + data, len(nibbles)
         if self.stereo:
             l, r = self.stereo
             n = len(l)
@@ -107,7 +130,7 @@ class Sample:
         hdr[14] = flags
         hdr[15] = self.pan & 0xFF
         hdr[16] = self.relnote & 0xFF
-        hdr[17] = 0
+        hdr[17] = self.reserved & 0xFF
         hdr[18:40] = b" " * 22          # FT2 pads sample names with spaces
         return bytes(hdr) + data, length
 
@@ -832,6 +855,63 @@ def case_xm_ver102():
                     segments=[seg(0, 2), seg(100, 102)])
 
 
+def _tracker_case(name, ins, effect, name_bytes=None, segments=None):
+    xm, info = one_channel_case(rows((0, note(C4 + 12, 1)), (2, note(C4 + 16, 1))),
+                                [ins], effect=effect, segments=segments)
+    if name_bytes:
+        b = bytearray(xm)
+        b[38:58] = (name_bytes.encode()[:20] + b" " * 20)[:20]
+        xm = bytes(b)
+    return xm, info
+
+
+def case_mix_clone():
+    # reserved > 22 in a sample header makes libopenmpt call the file a clone:
+    # the mix levels drop to Compatible (linear panning) but the quirks stay on
+    return _tracker_case("clone", Instrument([Sample(reserved=0x21)]),
+                         "XM clone detection: Compatible mix levels (linear pan)")
+
+
+def case_mix_clone_pan():
+    return _tracker_case("clone_pan", Instrument([Sample(reserved=0x21, pan=64)]),
+                         "Compatible mix levels: linear panning at pan 64")
+
+
+def case_mix_original():
+    # ModPlug's tracker string: Original mix levels (2/3) and no FT2 quirks
+    return _tracker_case("orig", Instrument([Sample()]),
+                         "ModPlug tracker string: Original mix levels",
+                         name_bytes="FastTracker v 2.00  ")
+
+
+def case_mix_unknown():
+    return _tracker_case("unk", Instrument([Sample()]),
+                         "unknown tracker: Compatible mix levels",
+                         name_bytes="SomeOther Tracker   ")
+
+
+def case_mix_original_keyoff():
+    # Original mix levels also clear every FT2 playBehaviour, so a key-off next
+    # to a volume column is a plain note cut here (kFT2KeyOff is off)
+    r = rows((0, note(C4, 1, 0x40)),
+             (1, note(KEYOFF, None, 0x20)),
+             (3, note(None, None, 0x30)))
+    xm, info = one_channel_case(r, effect="Original: key-off + volume column cuts")
+    b = bytearray(xm)
+    b[38:58] = b"FastTracker v 2.00  "
+    return bytes(b), info
+
+
+def case_adpcm():
+    # +64 once, hold, -64 once, hold: a square wave with a 32-frame period
+    table = [64, 0, 0, 0, 0, 0, 0, 0, -64, 0, 0, 0, 0, 0, 0, 0]
+    nibbles = [0] + [2] * 15 + [8] + [2] * 15 + [0] + [2] * 15 + [8] + [2] * 15
+    ins = Instrument([Sample(adpcm=(table, nibbles))])
+    return one_channel_case(rows((0, note(C4, 1))), [ins],
+                            effect="ModPlug 4-bit ADPCM sample (reserved 0xAD)",
+                            segments=[seg(0, 1), seg(1, 3), seg(4, 6)])
+
+
 def case_order_restart():
     r0 = rows((0, note(C4, 1, 0x40)))
     r1 = rows((0, note(C4 + 12, 1, 0x40)))
@@ -946,6 +1026,12 @@ CASES = {
     "retrig_mem": case_retrig_mem,
     "volcol_d0": case_volcol_d0,
     "order_restart": case_order_restart,
+    "adpcm": case_adpcm,
+    "mix_clone": case_mix_clone,
+    "mix_clone_pan": case_mix_clone_pan,
+    "mix_original": case_mix_original,
+    "mix_unknown": case_mix_unknown,
+    "mix_orig_keyoff": case_mix_original_keyoff,
     "xm_ver103": case_xm_ver103,
     "xm_ver102": case_xm_ver102,
     "sample_end_ofs": case_sample_end_ofs,

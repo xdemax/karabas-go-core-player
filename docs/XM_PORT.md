@@ -16,14 +16,14 @@
 
 | № | эталон | что | наш код | статус |
 |---|---|---|---|---|
-| A1 | Load_xm.cpp:611-700 | детект трекера (verFT2Clone/verNewModPlug/verPlayerPRO/verConfirmed) | — | ≠ |
-| A2 | Load_xm.cpp:1045-1056 | MixLevels: CompatibleFT2 для FT2, Original для остальных | всегда CompatibleFT2 | ≠ |
+| A1 | Load_xm.cpp:611-700 | детект трекера (verFT2Clone/verNewModPlug/verPlayerPRO/verConfirmed) | `X.det_*` в `parse_xm` (имя + размер заголовка + null в названии + reserved/pan/finetune сэмплов) | = |
+| A2 | Load_xm.cpp:1045-1056 + Sndmix.cpp:2556 | MixLevels: sqrt-пан FT2, линейный пан для Compatible, Original = линейный ×2/3; при Original все FT2-квирки выключены | `X.mix_mode`/`X.ft2` в `chan_update_vol` + гейты квирков | = |
 | A3 | Load_xm.cpp:713-716 | пустой список ордеров → ордер 0 | `X.empty_orders` в `parse_xm` | = |
 | A4 | Load_xm.cpp:240-330 | rows clamp 1024, packedSize=0 → пустой, усечённые ячейки = 0 | rows clamp + `read_cell` | = |
 | A5 | Load_xm.cpp:900-940 | XM < 0x0104: паттерны после инструментов, rows = байт+1 (1.02) | `xm_read_patterns`, `old_xm` в `parse_xm`, `xm_finish_sample` | = |
 | A6 | Load_xm.cpp:1045-1100 | extended properties влияют на детект | не читаем | ≠ (через A1/A2) |
 | A7 | XMTools.cpp:370-415 | 16-bit/8-bit, stereo split, loop/ping-pong, pan, finetune, relnote | есть | = |
-| A8 | XMTools.cpp:419-432 | ADPCM (0xAD) | играем как PCM | — |
+| A8 | XMTools.cpp:419-432 + SampleIO.cpp:142 | ADPCM (0xAD): 16-байтная таблица + нибблы, 4 бита | `xm_adpcm_decode` (скретч 4 КБ; длиннее — сэмпл отбрасывается) | = |
 | A9 | XMTools.cpp:126-175 | огибающие: 12 точек, флаги, sustain/loop | есть | = |
 | A10 | Sndmix.cpp:1280-1310 | kFT2EnvelopeEscape | `env_value/env_next` (esc) | = |
 | A11 | Sndmix.cpp:1290 | kFT2PanSustainRelease | sustain clamp в `env_value/env_next` | = |
@@ -108,7 +108,7 @@
 
 ## Как проверять
 
-- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (69 кейсов)
+- Харнесс: `sh src/sw/host/xm_effects/run_effects.sh` (75 кейсов)
 - Наш рендер: `host/render_xm song.xm out.wav 15` (`XM_SOLO=<n>`, `XM_TRACE_CH=<n>`)
 - Эталон: `host/ref_render song.xm out.wav 15` (libopenmpt API; `REF_IL` — фильтр)
 - Корреляция: `/tmp/opencode/corr ours ref 15 3000`
