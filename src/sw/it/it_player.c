@@ -505,6 +505,7 @@ static void note_on(it_player_t *p, unsigned ci, unsigned n, int set_def)
     else if (ch->vidx >= 0) vox_kill(p, ch->vidx);
 
     if (set_def) apply_defaults(p, ch, s, ins);
+    ch->pbr_off = 0;
     ch->pitch = note_pitch(p, ntr, s->c5speed);
     /* kITClearPortaTarget is off for ModPlug-made files (m_playBehaviour is
      * reset), so there every note also sets the portamento target. */
@@ -637,7 +638,7 @@ static void s_cmd(it_player_t *p, unsigned ci, unsigned prm, int t0)
     it_chn_t *ch = &p->chn[ci];
     unsigned x = prm & 15u;
     int i;
-    if (!t0) return;                        /* all handled at tick 0 (SCx/SDx scheduled at row start) */
+    if (!t0) return;                        /* the Sxx sub-commands are tick-0 except tremor/fine delay */
     switch (prm >> 4) {
     case 0x3: ch->vib_wave = (uint8_t)x; break;
     case 0x4: ch->trm_wave = (uint8_t)x; break;
@@ -662,7 +663,8 @@ static void s_cmd(it_player_t *p, unsigned ci, unsigned prm, int t0)
             }
         }
         break;
-    case 0x8: ch->pan = (uint8_t)clampi((int)(x * 17u + 2u) >> 2, 0, 64); ch->surround = 0; break;
+    case 0x8: ch->pan = (uint8_t)clampi((int)(x * 17u + 2u) >> 2, 0, 64); ch->surround = 0;
+              ch->pbr_off = 0; ch->pan_delta = 0; break;
     case 0x9: if (x == 1) ch->surround = 1; break;
     case 0xA: ch->hi_off = (uint8_t)x; break;
     case 0xB:
@@ -683,7 +685,8 @@ static void volcol(it_player_t *p, unsigned ci, int t0)
     unsigned v = ch->vcol, prm;
     if (!ch->has_vcol) return;
     if (v <= 64) { if (t0) ch->vol = (uint8_t)v; return; }
-    if (v >= 128 && v <= 192) { if (t0) { ch->pan = (uint8_t)(v - 128); ch->surround = 0; } return; }
+    if (v >= 128 && v <= 192) { if (t0) { ch->pan = (uint8_t)(v - 128); ch->surround = 0;
+                                 ch->pbr_off = 0; ch->pan_delta = 0; } return; }
     if (v <= 124) {
         if (v <= 114 && v >= 65) {                                  /* a..d, e */
             prm = (v - 65) % 10;
@@ -772,17 +775,23 @@ static void chn_fx(it_player_t *p, unsigned ci, unsigned tick)
         else if (lo == 0)       { if (!t0) pan -= (int)hi; }
         else if (hi == 0)       { if (!t0) pan += (int)lo; }
         ch->pan = (uint8_t)clampi(pan, 0, 64); ch->surround = 0;
+        ch->pbr_off = 0; ch->pan_delta = 0;
         break; }
     case 17: {                                                                    /* Q */
+        /* kITRetrigger (Snd_fx.cpp:6043): at tick 0 of a row with a note the
+           counter is only (re)loaded; otherwise it counts down and retriggers
+           when it reaches zero - so a Qxx row without a note retriggers on
+           tick 0 if the counter from the previous row hit zero.  The counter
+           is not reset between rows. */
+        unsigned speed;
         if (prm) ch->m_rtg = (uint8_t)prm; else prm = ch->m_rtg;
-        lo = prm & 15u; hi = prm >> 4;
-        if (!t0 && lo) {
-            ch->rtg_cnt++;
-            if (ch->rtg_cnt >= lo) {
-                ch->rtg_cnt = 0;
-                retrig_vol(ch, hi);
-                if (ch->vidx >= 0) { fm_voice_t *f = &p->fm[ch->vidx]; f->pos = 0; f->frac = 0; f->dir = 0; }
-            }
+        speed = prm & 15u;
+        if (t0 && ch->row_note) {
+            ch->rtg_cnt = (uint8_t)speed;
+        } else if (!ch->rtg_cnt || !--ch->rtg_cnt) {
+            ch->rtg_cnt = (uint8_t)speed;
+            retrig_vol(ch, prm >> 4);
+            if (ch->vidx >= 0) { fm_voice_t *f = &p->fm[ch->vidx]; f->pos = 0; f->frac = 0; f->dir = 0; }
         }
         break; }
     case 18: {                                                                    /* R */
@@ -807,14 +816,20 @@ static void chn_fx(it_player_t *p, unsigned ci, unsigned tick)
     case 22: if (t0 && prm <= 128) p->gv = (uint8_t)prm; break;                   /* V */
     case 23: if (prm) ch->m_gvs = (uint8_t)prm; else prm = ch->m_gvs;             /* W */
              p->gv = (uint8_t)slide_d(p->gv, 128, prm, t0); break;
-    case 24: if (t0) { ch->pan = (uint8_t)clampi((int)(prm + 2u) >> 2, 0, 64); ch->surround = 0; } break; /* X */
+    case 24: if (t0) { ch->pan = (uint8_t)clampi((int)(prm + 2u) >> 2, 0, 64); ch->surround = 0;
+                        ch->pbr_off = 0; ch->pan_delta = 0; } break;                     /* X */
     case 25: {                                                                    /* Y */
         int w;
         if (prm & 0xF0u) ch->pbr_speed = (uint8_t)(prm >> 4);
         if (prm & 0x0Fu) ch->pbr_depth = (uint8_t)(prm & 15u);
         w = wave_val(p, ch->pbr_wave, ch->pbr_pos);
-        ch->pan_delta = (int16_t)((w * (int)ch->pbr_depth) / 8);
-        ch->pbr_pos = (uint8_t)(ch->pbr_pos + ch->pbr_speed * 4u);
+        /* kITVibratoTremoloPanbrello: the panbrello position advances by the
+           speed (no x4 like vibrato/tremolo) and the delta is
+           (delta*depth+2)/8 in the 0..256 pan scale; the offset is held
+           between rows until a note or a panning command (kITPanbrelloHold). */
+        ch->pbr_off = (int16_t)(((w * (int)ch->pbr_depth) + 2) / 8);
+        ch->pan_delta = ch->pbr_off;
+        ch->pbr_pos = (uint8_t)(ch->pbr_pos + ch->pbr_speed);
         break; }
     default: break;                                                               /* Z: MIDI macros not implemented */
     }
@@ -906,9 +921,10 @@ static void row_start(it_player_t *p)
         int has = (p->present[ci >> 5] >> (ci & 31u)) & 1u;
         const it_cell_t *c = &p->cells[ci];
         ch->cmd = 0; ch->param = 0; ch->has_vcol = 0; ch->cut_tick = 0; ch->nd_pending = 0;
-        ch->cut0 = 0;
-        ch->rtg_cnt = 0;                       /* Qxy counts from the row start */
+        ch->cut0 = 0; ch->row_note = 0;
+        /* Qxy keeps its counter across rows (kITRetrigger) */
         if (!has) continue;
+        if ((c->flags & IT_CF_NOTE) && c->note < 0x80) ch->row_note = 1;
         if (c->flags & IT_CF_CMD) { ch->cmd = c->cmd; ch->param = c->param; }
         if (c->flags & IT_CF_VOL) { ch->vcol = c->vol; ch->has_vcol = 1; }
         if (ch->cmd == 19) {
@@ -934,7 +950,7 @@ static void tick_channels(it_player_t *p, unsigned tick)
     unsigned ci;
     for (ci = 0; ci < p->nch; ci++) {
         it_chn_t *ch = &p->chn[ci];
-        ch->mod_lf = 0; ch->vol_delta = 0; ch->pan_delta = 0; ch->tremor_mute = 0;
+        ch->mod_lf = 0; ch->vol_delta = 0; ch->pan_delta = ch->pbr_off; ch->tremor_mute = 0;
         if (tick == 0) {
             if ((p->present[ci >> 5] >> (ci & 31u)) & 1u) {
                 if (!ch->nd_pending) {

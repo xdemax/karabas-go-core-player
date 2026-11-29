@@ -61,7 +61,7 @@ typedef struct {
     it_cell_t nd_cell;
     uint8_t  cut_tick;                   /* SCx, 0 = none */
     /* note state */
-    uint8_t  inst, last_note, vol, cvol, pan, surround, muted, cut0;
+    uint8_t  inst, last_note, vol, cvol, pan, surround, muted, cut0, row_note;
     int32_t  pitch, target;
     int32_t  mod_lf;
     /* memories */
@@ -76,6 +76,7 @@ typedef struct {
     uint8_t  loop_cnt;
     int8_t   vidx;                       /* index into voices, -1 = none */
     int16_t  vol_delta, pan_delta;       /* tremolo / panbrello of this tick */
+    int16_t  pbr_off;                    /* panbrello offset held between rows */
     uint8_t  tremor_mute;
 } it_chn_t;
 

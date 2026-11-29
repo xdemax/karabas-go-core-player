@@ -96,9 +96,14 @@ chip_summer 1.254, Keijsig 0.988, 4.09K 1.008, lateq 0.976, Leo 0.997, GRD_Creek
 
 | кейс | что | эталон |
 |---|---|---|
-| `fx_retrig` | `Qxy`: расхождение 1.3 дБ и момент ретриггера (±10 центов) | Snd_fx.cpp `RetrigNote` |
-| `fx_panbrello` | `Yxy`: баланс расходится на 3.6 дБ (глубина/скорость панорамы) | Snd_fx.cpp `Panbrello`, `kITPanbrelloHold`/`kITSampleAndHoldPanbrello` |
-| `fx_sc` | после `SC0` у нас тишина, у эталона -58 дБ (остаток рампы); порог сравнения | — |
+| `fx_sc` | у нас нота гасится сразу (vox_kill), у эталона nVolume=0 с быстрой рампой: остаток до 0.5 дБ на сегменте, пересекающем рез | Snd_fx.cpp `NoteCut` |
+| `fx_tremor` | фаза включения/выключения тремора сдвинута на тик (энергия сходится в 0.09 дБ, но окно глушения другое) | Sndmix.cpp `ProcessTremor` (`kITTremor`) |
+
+Исправлено после первого прогона эффектов: `Qxy` (kITRetrigger: счётчик не
+сбрасывается между строками, на тике 0 строки с нотой только
+перезагружается), `Yxy` (позиция панорамы растёт на speed без x4, дельта
+`(delta*depth+2)/8`, смещение держится между строками — kITPanbrelloHold — и
+сбрасывается панорамной командой/нотой).
 
 Дальше по чек-листу: остальные флаги `m_playBehaviour` для reset-файлов
 (`kITFirstTickHandling`, `kITVolColMemory`, `kITDoNotOverrideChannelPan`,

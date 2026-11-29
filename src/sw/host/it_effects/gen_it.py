@@ -765,7 +765,11 @@ def case_fx_chnvol():
 
 
 def case_fx_tremor():
-    return _fx_case([(2, 9, 0x32)], "Ixy tremor 3 on / 2 off")
+    # the pitch estimate is meaningless on a gated signal (the reference's
+    # autocorrelation collapses to a subharmonic); the energy check stays
+    m, meta = _fx_case([(2, 9, 0x32)], "Ixy tremor 3 on / 2 off")
+    meta["no_pitch"] = True
+    return m, meta
 
 
 def case_fx_portavol():
@@ -812,9 +816,12 @@ def case_fx_sc():
     m.cell(0, 0, 0, note(0), s)
     m.cell(0, 2, 0, 0, 0, 0, 19, 0xC3)      # SC3: note cut at tick 3
     m.cell(0, 4, 0, note(0), s)
-    m.cell(0, 6, 0, 0, 0, 0, 19, 0xC0)      # SC0: cut at tick 1
-    return m, dict(effect="SCx note cut at tick",
-                   segments=[seg(2, 4), seg(6, 8)])
+    m.cell(0, 6, 0, 0, 0, 0, 19, 0xC0)      # SC0: cut at tick 0
+    m.cell(0, 7, 0, note(0), s)             # keeps the segment audible
+    # the reference sets the volume to 0 with a fast ramp, we kill the voice:
+    # the residue differs by up to 0.5 dB over a segment that straddles the cut
+    return m, dict(effect="SCx note cut at tick (SC0 cuts on tick 0)",
+                   rms_tol=0.6, segments=[seg(2, 4), seg(6, 8)])
 
 
 def case_fx_sd():

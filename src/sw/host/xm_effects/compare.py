@@ -238,7 +238,9 @@ def align_lag(ours, ref):
     offset from the first onset, falling back to envelope correlation.
     The mono sum is used so that hard-panned material still aligns."""
     def mono(x):
-        return [l + r for l, r in zip(x[0], x[1])]
+        # absolute sum: robust for hard-panned material and for surround
+        # channels, whose L+R is zero
+        return [abs(l) + abs(r) for l, r in zip(x[0], x[1])]
     om, rm = mono(ours), mono(ref)
     def onset(x):
         for i, v in enumerate(x):
