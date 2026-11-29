@@ -145,6 +145,9 @@ int main(void) {
   }
   if (fpga_xm_finished()) FAIL("the song stopped at the end instead of restarting");
   if (!wrapped) FAIL("the order list did not wrap to the restart position");
+  /* One pass of the order list is the end of the track for the player (the
+     engine keeps looping for the reference render). */
+  if (!fpga_xm_completed()) FAIL("the completed flag did not follow the order list end");
 
   fpga_xm_stop();
   if (fpga_xm_active()) FAIL("still active after stop");
