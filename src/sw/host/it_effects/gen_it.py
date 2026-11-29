@@ -1010,6 +1010,25 @@ CASES.update({"porta_share": case_porta_share,
               "porta_share_compatg": case_porta_share_compatg})
 
 
+def _oldeff_vib(mpt):
+    m, meta = _fx_case([(2, 8, 0x84), (6, 18, 0x84)],
+                       "old effects: vibrato/tremolo on the first tick", mpt=mpt,
+                       old_fx=True)
+    meta["spread_tol"] = 0.25
+    return m, meta
+
+
+def case_oldeff_vib():
+    return _oldeff_vib(False)
+
+
+def case_mpt_oldeff_vib():
+    return _oldeff_vib(True)
+
+
+CASES.update({"oldeff_vib": case_oldeff_vib, "mpt_oldeff_vib": case_mpt_oldeff_vib})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--outdir", default="out")

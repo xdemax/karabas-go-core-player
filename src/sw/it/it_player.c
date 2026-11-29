@@ -666,16 +666,18 @@ static void vib_set(it_chn_t *ch, unsigned prm)
 static void vib_run(it_player_t *p, it_chn_t *ch, int t0, int fine)
 {
     int w, d, depth = (int)ch->vib_depth * 4;
-    if (p->oldeff && t0) return;
+    /* old effects: the first tick still applies the delta at the current
+       position, only the advance is skipped (Sndmix.cpp:1664, :1677) */
+    int adv = !(p->oldeff && t0);
     {
         const it_behaviour_t *b = BEH(p);
         int shift = p->oldeff ? b->vib_shift_old : b->vib_shift;
         if (b->classic) {
             w = reset_wave_val(ch->vib_wave, ch->vib_pos);
             d = -(w * depth) >> shift;
-            ch->vib_pos = (uint8_t)(ch->vib_pos + ch->vib_speed);
+            if (adv) ch->vib_pos = (uint8_t)(ch->vib_pos + ch->vib_speed);
         } else {
-            ch->vib_pos = (uint8_t)(ch->vib_pos + ch->vib_speed * 4u);
+            if (adv) ch->vib_pos = (uint8_t)(ch->vib_pos + ch->vib_speed * 4u);
             w = wave_val(p, ch->vib_wave, ch->vib_pos);
             d = -(w * depth) >> shift;
             if (!p->oldeff && b->vib_negate) d = -d;
@@ -875,19 +877,19 @@ static void chn_fx(it_player_t *p, unsigned ci, unsigned tick)
         int w;
         if (prm & 0xF0u) ch->trm_speed = (uint8_t)(prm >> 4);
         if (prm & 0x0Fu) ch->trm_depth = (uint8_t)(prm & 15u);
-        if (p->oldeff && t0) break;
         {
+            int adv = !(p->oldeff && t0);
             const it_behaviour_t *b = BEH(p);
             if (b->classic) {
                 w = reset_wave_val(ch->trm_wave, ch->trm_pos);
                 ch->vol_delta = (int16_t)((w * ((int)ch->trm_depth * 4)) / b->trm_shift);
-                ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed);
+                if (adv) ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed);
             } else {
                 /* the IT delta is computed at the current position and the
                    position advances afterwards (Sndmix.cpp:933, :959) */
                 w = wave_val(p, ch->trm_wave, ch->trm_pos);
                 ch->vol_delta = (int16_t)((w * ((int)ch->trm_depth * 4)) / b->trm_shift);
-                ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed * 4u);
+                if (adv) ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed * 4u);
             }
         }
         break; }
