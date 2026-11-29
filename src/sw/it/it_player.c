@@ -132,6 +132,36 @@ static void tone_porta(it_chn_t *ch, const it_player_t *p, int amt)
 /* ======================================================================= */
 /* waveforms / envelopes                                                   */
 /* ======================================================================= */
+/* ModSinusTable / ModRandomTable of the reference (Tables.cpp), +-127: used
+ * when the file is ModPlug-made, because m_playBehaviour.reset() also turns
+ * off kITVibratoTremoloPanbrello and the classic tables are used instead. */
+static const int8_t mod_sin[64] = {
+  0,12,25,37,49,60,71,81,90,98,106,112,117,122,125,126,
+  127,126,125,122,117,112,106,98,90,81,71,60,49,37,25,12,
+  0,-12,-25,-37,-49,-60,-71,-81,-90,-98,-106,-112,-117,-122,-125,-126,
+  -127,-126,-125,-122,-117,-112,-106,-98,-90,-81,-71,-60,-49,-37,-25,-12
+};
+static const int8_t mod_rand[64] = {
+  98,-127,-43,88,102,41,-65,-94,125,20,-71,-86,-70,-32,-16,-96,
+  17,72,107,-5,116,-69,-62,-40,10,-61,65,109,-18,-38,-13,-76,
+  -23,88,21,-94,8,106,21,-112,6,109,20,-88,-30,9,-127,118,
+  42,-34,89,-4,-51,-72,21,-29,112,123,84,-101,-92,98,-54,-95
+};
+
+/* GetVibratoDelta (Sndmix.cpp:834) with the classic tables.  Vibrato and
+ * tremolo index the 64-entry table directly (position & 0x3F); the
+ * (pos + 0x10) >> 2 mapping belongs to the non-IT panbrello path only. */
+static int reset_wave_val(unsigned type, unsigned pos)
+{
+    pos &= 63u;
+    switch (type & 3u) {
+    case 1:  return (pos < 32u ? 0 : 255) - (int)pos * 4;      /* ramp down */
+    case 2:  return pos < 32u ? 127 : -127;                    /* square   */
+    case 3:  return mod_rand[pos];                             /* random   */
+    default: return mod_sin[pos];                              /* sine     */
+    }
+}
+
 static int wave_val(it_player_t *p, unsigned type, unsigned pos)
 {
     pos &= 255u;
@@ -610,13 +640,24 @@ static void vib_set(it_chn_t *ch, unsigned prm)
 
 static void vib_run(it_player_t *p, it_chn_t *ch, int t0, int fine)
 {
-    int w, d;
+    int w, d, depth = (int)ch->vib_depth * 4;
     if (p->oldeff && t0) return;
-    w = wave_val(p, ch->vib_wave, ch->vib_pos);
-    d = w * ((int)ch->vib_depth * 4) / (p->oldeff ? 64 : 128);
+    if (p->modplug) {
+        /* reset mode: classic table, the position advances by the speed and
+           vdepth is 7 for an IT file without old effects, else 6 */
+        w = reset_wave_val(ch->vib_wave, ch->vib_pos);
+        d = -(w * depth) / (p->oldeff ? 64 : 128);
+        ch->vib_pos = (uint8_t)(ch->vib_pos + ch->vib_speed);
+    } else {
+        /* kITVibratoTremoloPanbrello: the position is pre-incremented by
+           4*speed, the delta is negated and vdepth is 6 (5 with old effects) */
+        ch->vib_pos = (uint8_t)(ch->vib_pos + ch->vib_speed * 4u);
+        w = wave_val(p, ch->vib_wave, ch->vib_pos);
+        d = -(w * depth) / (p->oldeff ? 32 : 64);
+        if (!p->oldeff) d = -d;                 /* negated twice */
+    }
     if (fine) d /= 4;
     ch->mod_lf += d;
-    ch->vib_pos = (uint8_t)(ch->vib_pos + ch->vib_speed * 4u);
 }
 
 static void retrig_vol(it_chn_t *ch, unsigned x)
@@ -799,9 +840,15 @@ static void chn_fx(it_player_t *p, unsigned ci, unsigned tick)
         if (prm & 0xF0u) ch->trm_speed = (uint8_t)(prm >> 4);
         if (prm & 0x0Fu) ch->trm_depth = (uint8_t)(prm & 15u);
         if (p->oldeff && t0) break;
-        w = wave_val(p, ch->trm_wave, ch->trm_pos);
-        ch->vol_delta = (int16_t)(w * ((int)ch->trm_depth * 4) / 32);
-        ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed * 4u);
+        if (p->modplug) {
+            w = reset_wave_val(ch->trm_wave, ch->trm_pos);
+            ch->vol_delta = (int16_t)((w * ((int)ch->trm_depth * 4)) / 64);
+            ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed);
+        } else {
+            ch->trm_pos = (uint8_t)(ch->trm_pos + ch->trm_speed * 4u);
+            w = wave_val(p, ch->trm_wave, ch->trm_pos);
+            ch->vol_delta = (int16_t)((w * ((int)ch->trm_depth * 4)) / 32);
+        }
         break; }
     case 19: s_cmd(p, ci, prm, t0); break;                                        /* S */
     case 20:                                                                      /* T */

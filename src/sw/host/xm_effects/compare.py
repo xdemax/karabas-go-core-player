@@ -323,9 +323,9 @@ def main():
             bal_tol = float(info["bal_tol"])
 
     out = []
-    out.append("  %-10s %8s %8s %7s %8s %8s %7s %8s  %s" %
+    out.append("  %-10s %8s %8s %7s %8s %8s %7s %8s %7s  %s" %
                ("segment", "ourRMS", "refRMS", "dRMS", "ourHz", "refHz",
-                "cents", "balDif", "verdict"))
+                "cents", "balDif", "spread", "verdict"))
     nfail = 0
     worst_db = 0.0
     worst_cents = 0.0
@@ -351,6 +351,11 @@ def main():
         ob = balance(so_l, so_r)
         rb = balance(sr_l, sr_r)
         bd = ob - rb if abs(ob) < 59.9 and abs(rb) < 59.9 else 0.0
+        # pitch contour spread: catches a wrong vibrato/tremolo depth or rate,
+        # which the median pitch cannot see.  Enforced only when the case asks
+        # for it (spread_tol in the json), so the other harnesses are unaffected.
+        ospread = (omax - omin) / op if op > 0 else 0.0
+        rspread = (rmax - rmin) / rp if rp > 0 else 0.0
         osil = om < 32.8
         rsil = rm < 32.8
         oclip = max(max(map(abs, so_l)), max(map(abs, so_r))) >= 32700
@@ -368,6 +373,11 @@ def main():
                 bad.append("pitch")
             if abs(bd) > bal_tol:
                 bad.append("bal")
+            if info is not None and info.get("spread_tol") is not None and not osil and not rsil:
+                tol = float(info["spread_tol"])
+                if ospread > tol or rspread > tol:
+                    if abs(ospread - rspread) > tol:
+                        bad.append("spread")
             if oclip != rclip:
                 bad.append("clip")
             verdict = "FAIL(" + ",".join(bad) + ")" if bad else "PASS"
@@ -377,8 +387,8 @@ def main():
             worst_db = max(worst_db, abs(ddb))
             worst_cents = max(worst_cents, abs(cents))
         name = str(s.get("row", "?"))
-        out.append("  %-10s %8.1f %8.1f %+7.1f %8.1f %8.1f %+7.1f %+8.1f  %s" %
-                   (name, odb, rdb, ddb, op, rp, cents, bd, verdict))
+        out.append("  %-10s %8.1f %8.1f %+7.1f %8.1f %8.1f %+7.1f %+8.1f %7.3f  %s" %
+                   (name, odb, rdb, ddb, op, rp, cents, bd, ospread, verdict))
         if a.csv:
             with open(a.csv, "a") as f:
                 f.write("%s,%s,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%s\n" %

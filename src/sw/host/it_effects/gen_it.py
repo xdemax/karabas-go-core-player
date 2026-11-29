@@ -711,16 +711,22 @@ def _fx_case(cells, desc, segs=None, **kw):
 
 
 def case_fx_arp():
-    return _fx_case([(4, 10, 0x47), (8, 10, 0x00)], "Jxy arpeggio 4/7 semitones")
+    m, meta = _fx_case([(4, 10, 0x47), (8, 10, 0x00)], "Jxy arpeggio 4/7 semitones")
+    meta["spread_tol"] = 0.25
+    return m, meta
 
 
 def case_fx_vibrato():
-    return _fx_case([(2, 8, 0x84), (6, 8, 0x00), (10, 21, 0x48)],
-                    "Hxy vibrato + Uxy fine vibrato")
+    m, meta = _fx_case([(2, 8, 0x84), (6, 8, 0x00), (10, 21, 0x48)],
+                       "Hxy vibrato + Uxy fine vibrato")
+    meta["spread_tol"] = 0.25
+    return m, meta
 
 
 def case_fx_tremolo():
-    return _fx_case([(2, 18, 0x84), (6, 19, 0x03)], "Rxy tremolo + S3x waveform")
+    m, meta = _fx_case([(2, 18, 0x84), (6, 19, 0x03)], "Rxy tremolo + S3x waveform")
+    meta["spread_tol"] = 0.25
+    return m, meta
 
 
 def case_fx_retrig():
@@ -751,7 +757,9 @@ def case_fx_panslide():
 
 
 def case_fx_panbrello():
-    return _fx_case([(2, 25, 0x84), (6, 19, 0x05)], "Yxy panbrello + S5x waveform")
+    m, meta = _fx_case([(2, 25, 0x84), (6, 19, 0x05)], "Yxy panbrello + S5x waveform")
+    meta["spread_tol"] = 0.25
+    return m, meta
 
 
 def case_fx_gvol():
@@ -857,6 +865,23 @@ CASES.update({
     "fx_sc": case_fx_sc, "fx_sd": case_fx_sd, "fx_se": case_fx_se,
     "fx_sf": case_fx_sf,
 })
+
+
+def case_mpt_vibrato():
+    m, meta = _fx_case([(2, 8, 0x84), (6, 8, 0x00), (10, 21, 0x48)],
+                       "MPT-made: Hxy vib + Uxy fine vib (classic tables)", mpt=True)
+    meta["spread_tol"] = 0.25
+    return m, meta
+
+
+def case_mpt_tremolo():
+    m, meta = _fx_case([(2, 18, 0x84), (6, 19, 0x03)],
+                       "MPT-made: Rxy tremolo (classic tables)", mpt=True)
+    meta["spread_tol"] = 0.25
+    return m, meta
+
+
+CASES.update({"mpt_vibrato": case_mpt_vibrato, "mpt_tremolo": case_mpt_tremolo})
 
 
 def main():
