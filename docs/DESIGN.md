@@ -44,9 +44,25 @@ CMD17 / CMD18 for reads (CMD12 ends a multi-block read). FatFs R0.15 (`src/sw/fa
 one volume) with `src/sw/diskio.c`: drive 0 is SD2. The player is read only. `GET_SECTOR_COUNT` is
 not implemented (the card's capacity is not read; nothing needs it).
 
-## SD1: the stock file loader (`FL` item)
+`FF_LBA64` is **1**: GPT-partitioned cards mount (FatFs R0.15 reads the GPT and the protective MBR);
+MBR cards are read as before. exFAT is on (`FF_FS_EXFAT` 1). The card is addressed by 32 bits
+(`diskio.c` refuses a sector above 0xFFFFFFFF).
+CRCs are not checked on the card (`CMD59` is not sent; a read ignores the two CRC bytes), so a card
+that refuses the CRC mode still works.
 
-`src/core.json` has one OSD item:
+The start (`src/sw/sd.c`, the tolerant one of the firmware's `kg_sd.c`, karabas-go-core-ft2 PR #10):
+`CMD0` up to 10 times, each retry after 64 bytes of clocks with CS high (a card still sending a
+block of a previous core ends it); `ACMD41` until the card leaves idle, up to 2 s; then the transfers
+go at 12.5 MHz. A block that fails 3 times is read again at a lower clock (12.5 -> 9.4 MHz, kept
+until the next init). The data token waits 100 ms, the `CMD12` busy up to 500 ms.
+
+## SD1: the stock file loader (`FL` item) — off in 1.2
+
+The item is not in `src/core.json` in 1.2: there is no `FL` entry, SD1 music is disabled. The
+code below (`sd1.c`, `menu_soc` 0x60..0x6c) is still in the tree and in the RTL, ready for the
+item to come back.
+
+`src/core.json` had one OSD item:
 
 ```json
 {"type": "FL", "name": "SD1 MUSIC", "slot": 1, "extensions": ".mod,.xm,.s3m",
@@ -68,14 +84,17 @@ The SoC (`menu_soc`):
 - `0x60` R: bit 0 ready, bit 1 too big, bits 3..2 the kind; `0x64` R: the size; `0x6c` R: the
   extension (`"mod"`, `"xm"`, `"s3m"` as ASCII); `0x68` W: acknowledge.
 
-The program (`player.c`, `check_sd1`) polls 0x60, takes the format from the extension (or the
-signature if there is none), and streams the file from `0x080000` to the ESP32 (`esp_play_mem`).
+The program would poll 0x60, take the format from the extension (or the signature if there is no
+extension) and stream the file from `0x080000`. In 1.2 `player.c` does not do this: `sd1.c` has
+the bare register access and nothing calls it.
 The file name is not sent by the loader: the firmware's browser shows it, the core shows the size.
 
-## ESP32-S3 protocol
+## ESP32-S3 streaming — removed in 1.2
 
-The module is an SPI slave (ESP-IDF `spi_slave_hd`, mode 0, 8-bit command / address / dummy), the
-shared registers at 0..63 and the DMA channels. The commands used:
+The early design streamed `.mod` / `.xm` / `.s3m` to an ESP32-S3 module (SPI slave, `WRBUF` /
+`WRDMA` / `WR_DONE`, `MOD_STREAM_LOAD` 0xAC, `TRACK_PLAY` 0xA1 ...). It is gone: every format now
+plays on the VexRiscv and the FPGA. The ESP32 CS (`SPI_CS_ESP`, bit 3 of the SPI master) is still
+wired on the Mini G top but the core never asserts it. The old command list, for reference:
 
 | Command | Code | Use |
 |---|---|---|
@@ -102,18 +121,18 @@ Stream load of a 4 KB chunk (the firmware's `tracker_stream_*`):
 3. `STATUS = READY` means the next chunk; after the last one `OBJ_HANDLE` has the tracker context.
 4. `TRACK_PLAY` with the handle starts it; `STATUS = READY` when the player is running.
 
-The module has no volume / pause / position commands in this firmware (`+++` in its `cmd` list), so
-the core has only load / play / stop / delete. The previous module is stopped and deleted before a
-new one is streamed (the PSRAM is limited).
+The module had no volume / pause / position commands in that firmware (`+++` in its `cmd` list), so
+the core had only load / play / stop / delete. This whole path is dead code in 1.2 and is kept only
+as a reference for a future hardware module.
 
 ## Limits
 
-- Go, Mini and Mini G are built in 1.1b; the Mini bitstream is not hardware-tested yet. The Go has no LED matrix
+- Go, Mini and Mini G are built; the Mini bitstream is not hardware-tested yet. The Go has no LED matrix
   and no ESP32-S3 shield. STM, S3M and IT are played by native FPGA engines; SID runs a 6502 in
-  the firmware and an 8580 in the FPGA. All sample data lives in the SDRAM.
-- SD2 is read by the core; SD1 only through the stock `FL` file loader (the firmware's browser),
-  one file at a time, up to 2.5 MB (the SRAM file buffer), no file name in the core.
-- Read only, `.mod` / `.xm` / `.s3m` only, no subdirectory shortcuts or settings.
-- The module streams at ~12.5 Mbit/s: a 1 MB module takes about a second plus the card read and the
-  module's parse (the last chunk can take a few seconds on a big module).
+  the core program and an 8580 in the FPGA. All sample data lives in the 32 MB SDRAM.
+- SD2 is read by the core. SD1 is **off** in 1.2 (no `FL` item); when back, it is one file at a
+  time through the stock loader, up to 2.5 MB at 0x080000, no file name in the core.
+- Read only, tracker / AY / SID / MP3 files, no subdirectory shortcuts or settings.
+- The card start is the tolerant one of the firmware (CMD0 x10, ACMD41 2 s, the read clock stepping
+  down to 9.4 MHz); MBR and GPT cards both mount (`FF_LBA64` 1).
 - The progress bar is drawn between chunks; Esc is not read during the transfer (a future BREAK).

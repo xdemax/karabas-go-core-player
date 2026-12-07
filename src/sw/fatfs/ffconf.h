@@ -37,7 +37,7 @@
 
 #define FF_MIN_SS		512
 #define FF_MAX_SS		512
-#define FF_LBA64		0
+#define FF_LBA64		1
 #define FF_MIN_GPT		0x10000000
 #define FF_USE_TRIM		0
 

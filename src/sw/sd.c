@@ -4,11 +4,23 @@
 #include "spi.h"
 #include "sd.h"
 
+#ifdef HOST
+// the time of the host card model (host/sd_test.c): advanced by its spi_xfer()
+extern uint32_t sd_test_us;
+#define SD_US() sd_test_us
+#else
+#include "mmio.h"
+#define SD_US() (R_US)
+#endif
+
 #define SD_CS spi_cs(0xF & ~(1 << SPI_CS_SD2))
 #define SD_RELEASE() do { spi_cs(0xF); spi_xfer(0xFF); } while (0)
+#define TRIES 3                  // read retries of one block before the clock steps down
 
 static int hc = 0;               // block addressing (SDHC / SDXC)
 static uint32_t nsec = 0;
+static int sck_div = 2;          // 12.5 MHz; read_slower() steps it down to 9.4 MHz
+#define DIV_MAX 3                // 75 MHz / (2 * (3 + 1)) = 9.4 MHz
 
 static uint8_t crc7(const uint8_t *d, int n) {
   uint8_t crc = 0;
@@ -38,10 +50,11 @@ static uint8_t cmd(uint8_t c, uint32_t arg) {
   return r1();
 }
 
-// a data token, then 512 bytes and their CRC (not checked: read only, the CRC mode is off)
+// a data token, then 512 bytes and their CRC (not checked: read only, the CRC mode is off);
+// no token for 100 ms is a failure of the read
 static int block_read(uint8_t *buf) {
-  int tries = 200000;
-  while (tries-- > 0) {
+  uint32_t t0 = SD_US();
+  for (;;) {
     uint8_t v = spi_xfer(0xFF);
     if (v == 0xFE) {
       spi_recv(buf, 512);
@@ -49,22 +62,28 @@ static int block_read(uint8_t *buf) {
       return 0;
     }
     if (v != 0xFF) return 2;
+    if (SD_US() - t0 > 100000u) return 3;
   }
-  return 3;
 }
 
 int sd_is_hc(void) { return hc; }
 uint32_t sd_sectors(void) { return nsec; }
 
+// The start made tolerant after a report of 2026-12-07 (Lexar SDXC 64 GB, MBR, FAT32: the player
+// listed nothing; the firmware's kg_sd.c of karabas-go-core-ft2 got the same change): CMD0 up to
+// 10 times, each after more clocks with CS high (a card still sending a block of a previous core
+// ends it); ACMD41 up to 2 s; a block that keeps failing is read at a lower clock.
 int sd_init(void) {
   hc = 0;
   nsec = 0;
+  sck_div = 2;
   spi_div(93);                    // ~400 kHz
   spi_cs(0xF);
   spi_fill(0xFF, 10);
 
   uint8_t r = 0xFF;
-  for (int i = 0; i < 3 && r != 0x01; i++) {
+  for (int i = 0; i < 10 && r != 0x01; i++) {
+    if (i) spi_fill(0xFF, 64);    // CS high: clocks to finish what the card may still be sending
     SD_CS;
     r = cmd(0, 0);                // GO_IDLE_STATE, CRC 0x95
     SD_RELEASE();
@@ -82,16 +101,17 @@ int sd_init(void) {
   SD_RELEASE();
   if (!v2) v2 = 0;                // v1 or a card that does not answer CMD8
 
-  // ACMD41 until the card is out of idle
-  for (int i = 0; i < 100; i++) {
+  // ACMD41 until the card is out of idle (up to 2 s: a slow card is given the time of the spec)
+  uint32_t t0 = SD_US();
+  for (;;) {
     SD_CS;
     r = cmd(55, 0);
     if (r <= 0x01) r = cmd(41, v2 ? 0x40000000UL : 0);
     SD_RELEASE();
     if (r == 0x00) break;
     if (r > 0x01) return 2;
+    if (SD_US() - t0 > 2000000u) return 3;
   }
-  if (r != 0x00) return 3;
 
   SD_CS;
   r = cmd(58, 0);                 // READ_OCR: CCS bit 30 = block addressing
@@ -110,7 +130,7 @@ int sd_init(void) {
     if (r != 0x00) return 5;
   }
 
-  spi_div(2);                     // 12.5 MHz
+  spi_div(sck_div);               // 12.5 MHz
   spi_cs(0xF);
   spi_fill(0xFF, 2);
   return 0;
@@ -144,32 +164,65 @@ int sd_write(uint32_t lba, const uint8_t *buf, uint32_t count) {
   return 0;
 }
 
-int sd_read(uint32_t lba, uint8_t *buf, uint32_t count) {
-  if (!count) return 0;
-  uint32_t addr = hc ? lba : lba * 512;
+// CMD12 (CS low): ends a CMD18; the stuff byte is still data, not the response
+static void stop_tran(void) {
+  uint8_t b[6] = { 0x40 | 12, 0, 0, 0, 0, 0 };
+  b[5] = crc7(b, 5);
+  spi_send(b, 6);
+  spi_xfer(0xFF);                 // the stuff byte
+  r1();
+  uint32_t t0 = SD_US();
+  while (spi_xfer(0xFF) != 0xFF && SD_US() - t0 < 500000u) ;
+}
 
+// count blocks from addr by CMD18 (one block: CMD17): 0 done, else the failure;
+// *done = the blocks read good
+static int read_run(uint32_t addr, uint8_t *buf, uint32_t count, uint32_t *done) {
+  *done = 0;
   SD_CS;
   if (count == 1) {
     uint8_t r = cmd(17, addr);
-    if (r != 0x00) { SD_RELEASE(); return 10; }
-    int rc = block_read(buf);
+    int rc = r ? 10 : block_read(buf);
     SD_RELEASE();
+    if (!rc) *done = 1;
     return rc;
   }
-
   uint8_t r = cmd(18, addr);      // READ_MULTIPLE_BLOCK
-  if (r != 0x00) { SD_RELEASE(); return 11; }
+  if (r) { SD_RELEASE(); return 11; }
+  int rc = 0;
   for (uint32_t i = 0; i < count; i++) {
-    int rc = block_read(buf + i * 512);
-    if (rc) {
-      cmd(12, 0);                 // STOP_TRANSMISSION, then the busy byte
-      spi_xfer(0xFF);
-      SD_RELEASE();
-      return rc;
+    rc = block_read(buf + i * 512);
+    if (rc) break;
+    *done = i + 1;
+  }
+  stop_tran();
+  SD_RELEASE();
+  return rc;
+}
+
+// a block that fails TRIES times is read at a lower clock (down to 9.4 MHz, kept until the next init)
+static int read_slower(void) {
+  if (sck_div >= DIV_MAX) return 0;
+  spi_div(++sck_div);
+  return 1;
+}
+
+int sd_read(uint32_t lba, uint8_t *buf, uint32_t count) {
+  if (!count) return 0;
+  uint32_t addr = hc ? lba : lba * 512;
+  int tries = 0;
+  while (count) {
+    uint32_t done;
+    int rc = read_run(addr, buf, count, &done);
+    addr += hc ? done : done * 512;
+    buf += done * 512;
+    count -= done;
+    if (!rc) continue;
+    if (done) tries = 0;            // progress: the retries count for the block that failed
+    if (++tries > TRIES) {
+      if (!read_slower()) return rc;
+      tries = 0;
     }
   }
-  cmd(12, 0);
-  for (int i = 0; i < 8; i++) if (!(spi_xfer(0xFF) & 0x80)) break;
-  SD_RELEASE();
   return 0;
 }

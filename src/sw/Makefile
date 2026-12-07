@@ -7,8 +7,8 @@ CROSS  := $(XPACK)/riscv-none-elf-
 # same id: the whole point is to tell flashed builds apart.
 BUILD_BASE := $(shell sed -n 's/.*"build"[^"]*"\([^"]*\)".*/\1/p' ../core.json)
 GITREV     := $(shell git -C .. rev-parse --short=6 HEAD 2>/dev/null || echo nogit)
-# Voice/CPU diagnostics in the footer (on by default; `make DIAG=0` builds without them).
-DIAG       ?= 1
+# Voice/CPU diagnostics in the footer: OFF on the release branch (a debug build: `make DIAG=1`).
+DIAG       ?= 0
 ifeq ($(DIAG),1)
 FM_DIAG_TAG := p
 else
@@ -65,7 +65,7 @@ $(B)/ay/ay_engine.o: ay/ay_engine.cpp $(wildcard ay/players/*.h) | $(B)
 
 $(B)/%.o: %.S | $(B)
 	$(CROSS)gcc $(CFLAGS) -c $< -o $@
-SRCS   := main.c player.c player_info.c ui_skin.c skin_graphic.c skin_text.c ui.c fonts.c gfx.c fpga.c xm_fpga.c ay_fpga.c analysis.c sound.c rpc.c settings.c spi.c sd.c diskio.c fs.c browser.c playlist.c syscalls.c \
+SRCS   := main.c player.c player_info.c ui_skin.c skin_graphic.c ui.c fonts.c gfx.c fpga.c xm_fpga.c ay_fpga.c analysis.c sound.c rpc.c settings.c spi.c sd.c diskio.c fs.c browser.c playlist.c syscalls.c \
           it/it_parser.c it/it_player.c src.c fmt.c audio.c mixer.c fastmix.c mod_fpga.c plog.c it_fpga.c s3m_fpga.c stm_fpga.c sid_fpga.c sid_cpu.c mp3_fpga.c resample.c formats/mod.c formats/xm.c formats/s3m.c formats/stm.c formats/it.c formats/pt3.c formats/pt2.c formats/stc.c formats/ay_more.c formats/mp3.c formats/sid.c \
           fatfs/ff.c fatfs/ffunicode.c
 HELIX_SRCS := helix/mp3dec.c helix/mp3tabs.c helix/bitstream.c helix/buffers.c helix/dequant.c \
