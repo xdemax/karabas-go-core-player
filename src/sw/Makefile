@@ -22,10 +22,10 @@ else
 FM_ALU_TAG := N
 FM_ALU_CFLAGS :=
 endif
-# Hardware voice mixer for the IT player (docs/HW_MIXER_RESEARCH.md 5h):
-# needs a bitstream built with HW_MIXER=1 in menu_soc. OFF by default: the
-# default build is the fastmix path (A/B). `make HW_MIX=1` switches it on.
-HW_MIX     ?= 0
+# Hardware voice mixer for the IT player: needs a bitstream built with HW_MIXER=1
+# in menu_soc, which is what the release bitstreams are. ON by default on the
+# release branch (tag H); `make HW_MIX=0` builds the fastmix A/B path.
+HW_MIX     ?= 1
 ifeq ($(HW_MIX),1)
 FM_HW_TAG := H
 FM_HW_CFLAGS := -DIT_HW_MIX=1
