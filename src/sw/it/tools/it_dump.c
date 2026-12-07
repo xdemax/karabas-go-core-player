@@ -121,6 +121,9 @@ int main(int argc, char **argv)
            m.flags & IT_F_LINEAR ? "linear " : "amiga ", m.flags & IT_F_OLDEFF ? "oldeff " : "",
            m.flags & IT_F_COMPATGXX ? "compatG" : "", m.special);
     printf("GV/MV/IS/IT: %u/%u/%u/%u sep=%u pwd=%u\n", m.gv, m.mv, m.speed, m.tempo, m.sep, m.pwd);
+    printf("beh        : classic=%d preamp_orig=%d porta_clear=%d volcol_mem=%d scx=%d first_tick=%d\n",
+           m.beh.classic, m.beh.preamp_original, m.beh.porta_clear, m.beh.volcol_mem,
+           m.beh.scx_stop, m.beh.first_tick_delay);
     printf("orders     : %u (song_len %u):", m.ordnum, m.song_len);
     for (i = 0; i < m.ordnum; i++) printf(" %u", m.orders[i]);
     printf("\ncounts     : ins=%u smp=%u pat=%u used_channels=%u midi_cfg=%s\n",

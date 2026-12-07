@@ -25,7 +25,11 @@ file loader прошивки (`FL`-пункт, как в C64/NES/Sega). Прош
 
 ![Экран (host preview)](docs/screenshot.png)
 
-## Статус (release 1.1b)
+## Статус (release 1.3b, поверх 1.2)
+
+Release 1.2 добавил переписанные движки MOD/XM/STM/S3M/IT на общем фиксированном микшере
+`fastmix.c`, новый RTL-микшер голосов с tap в `menu_soc` и связку audio/analysis; UI, скины,
+настройки и SID — как в 1.1b. Сборка 1.2 — с `DIAG=0`, без диагностики в футере.
 
 - **SID** — SID 8580 (ядро MiSTer) в FPGA, CE 1 МГц, фильтр и гейн в RTL.
   6502 (PSID v1–v4) работает в прошивке; RSID — частично (свой IRQ-вектор `$0314`).
@@ -112,7 +116,10 @@ boot menu. Прошивка загрузит `roms/player.bin` в SRAM.
 | `src/sw/ay_fpga.c`, `ay_players.cpp` | AY-форматы, YM2149 |
 | `src/sw/mp3_fpga.c`, `src/sw/helix` | Helix: экспериментальный MP3 |
 | `src/sw/fpga.c`, `fmt.c` | общий движок и реестр форматов |
-| `src/sw/audio.c`, `mixer.c` | FIFO 48 кГц stereo и общий микшер |
+| `src/sw/audio.c`, `mixer.c`, `analysis.c` | FIFO 48 кГц stereo, общий микшер и анализатор |
+| `src/sw/fastmix.c` | фиксированный микшер голосов S3M/STM/IT |
+| `src/sw/playlist.c` | плейлисты `.ayl` / `.m3u` в списке файлов |
+| `src/sw/rpc.c` | вызовы прошивки по link v2 RPC |
 | `src/core.json` | `Volume` (SD1 item отключён) |
 | `src/make_core.py` | сборка `.kg` |
 

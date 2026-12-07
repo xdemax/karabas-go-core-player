@@ -28,6 +28,10 @@ static browser_t br;
 static char msg[64] = "ready";
 static int playing = 0;
 static int playing_sd1 = 0;
+static char cur_path[FS_PATH_MAX + FS_NAME_MAX + 2];   /* the file that is playing */
+/* Set when the selector was moved onto the entry that is playing: Enter then
+   restarts it instead of skipping to the next file (see the Enter case). */
+static int restart_armed;
 enum { PLAY_CTX_DIR = 0, PLAY_CTX_PLAYLIST = 1 };
 static int play_ctx;
 
@@ -255,8 +259,7 @@ static int play_selected(void) {
   int rc = m->play(&src, file_size, progress);
   f_close(&f);
   if (rc == 0) {
-    char lp[FS_PATH_MAX];
-    { char *q = str_cpy(lp, full); (void) q; }
+    { char *q = str_cpy(cur_path, full); (void) q; }
     playing = 1; audio_reset_stats();
     fmt_pause(0);                    /* a new track always starts playing */
     fmt_set_volume(volume_setting);
@@ -363,6 +366,26 @@ static void key(key_ev_t *e) {
     }
     case K_F12: core_reset();
     case K_ENTER: case K_KPENTER:
+      /* There is no dedicated "next track" key: pressing Enter again on the
+         entry that is already playing advances to the next playable file.  On
+         any other entry Enter plays that entry. */
+      if (playing && cur_path[0]) {
+        char sel[FS_PATH_MAX + FS_NAME_MAX + 2];
+        if (browser_selected_path(&br, sel, sizeof(sel)) == 0 && str_eq(sel, cur_path)) {
+          if (restart_armed) {
+            /* the selector was moved away and back onto this track: Enter
+               starts it over instead of skipping it */
+            restart_armed = 0;
+            if (!play_selected()) status("can't play");
+            return;
+          }
+          int r = next_track();
+          if (r < 0) status("stopped");
+          else if (!r) status("end of list");
+          draw_view();
+          return;
+        }
+      }
       if (!play_selected()) {
         int r = next_track();
         if (r < 0) status("stopped");
@@ -383,7 +406,16 @@ static void key(key_ev_t *e) {
   }
   if (br.sel < br.top) br.top = br.sel;
   if (br.sel >= br.top + ROWS) br.top = br.sel - ROWS + 1;
-  if (nav) { nav_t = R_US; update_list_view(); } else draw_view();
+  if (nav) {
+    /* Moving the selector onto the playing entry arms "Enter = restart"; any
+       other position disarms it. */
+    char sel[FS_PATH_MAX + FS_NAME_MAX + 2];
+    restart_armed = playing && cur_path[0] &&
+                    browser_selected_path(&br, sel, sizeof(sel)) == 0 &&
+                    str_eq(sel, cur_path);
+    nav_t = R_US;
+    update_list_view();
+  } else draw_view();
 }
 
 /* The session log is opt-in at boot: hold L while the core starts. */

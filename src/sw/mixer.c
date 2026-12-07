@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include "mixer.h"
 #include "audio.h"
-#include "analysis.h"
+#include "player_info.h"
 
 // Two-pole low-pass, 12 kHz at 48 kHz, Q=0.707 (RBJ, Q15 coefficients).
 static int32_t x1l, x2l, y1l, y2l;
@@ -26,17 +26,18 @@ void mixer_reset(void) {
 void mixer_write(int16_t l, int16_t r) {
   int16_t fl = lp(l, &x1l, &x2l, &y1l, &y2l);
   int16_t fr = lp(r, &x1r, &x2r, &y1r, &y2r);
-  analysis_push(fl, fr);
+  info_audio(fl, fr);
   audio_write(fl, fr);
 }
 
 void mixer_write_noana(int16_t l, int16_t r) {
   int16_t fl = lp(l, &x1l, &x2l, &y1l, &y2l);
   int16_t fr = lp(r, &x1r, &x2r, &y1r, &y2r);
+  info_level(fl, fr);
   audio_write(fl, fr);
 }
 
 void mixer_write_it(int16_t l, int16_t r) {
-  analysis_push(l, r);
+  info_audio(l, r);
   audio_write(l, r);
 }

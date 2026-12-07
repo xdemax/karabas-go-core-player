@@ -8,7 +8,7 @@
 typedef void (*play_progress_t)(uint32_t done, uint32_t total);
 
 #define FMT_BANDS 32
-#define FMT_CHANNELS 32
+#define FMT_CHANNELS 64
 
 typedef struct {
   int channels;
@@ -55,6 +55,7 @@ typedef struct {
   int (*set_volume)(int v);
   int (*pause)(int on);              // -1 toggle; returns the paused state
   const char *(*warning)(void);      // a compatibility note for the player panel, or NULL
+  int (*seek)(int32_t delta_s);      // relative seek, 0 ok; -1 unsupported
 } play_engine_t;
 
 extern const fmt_module_t fmt_mod;
@@ -78,6 +79,7 @@ void fmt_init(void);
 void fmt_service(void);
 int fmt_active(void);
 int fmt_finished(void);
+int fmt_completed(void);   // the current song played through once
 void fmt_stop(void);
 const char *fmt_error(void);
 const char *fmt_engine_name(void);
@@ -90,3 +92,4 @@ void fmt_set_analysis(int on);
 int fmt_volume(void);
 int fmt_set_volume(int v);
 int fmt_pause(int on);
+int fmt_seek(int32_t delta_s);

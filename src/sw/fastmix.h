@@ -61,6 +61,13 @@ void fm_voice_init(fm_voice_t *v);
 void fm_voice_set_gain(fm_voice_t *v, int32_t volume, int32_t pan,
                        uint16_t ramp_frames);
 
+/* Advance a voice by `n` output frames without mixing it (a silent/overflow
+ * voice, or the hardware-mixer driver that keeps positions in software while
+ * the FPGA mixes). Applies the same loop/end rules as fm_mix().
+ * Returns 1 while the voice is still active, 0 when it ran past the end of a
+ * one-shot sample (FM_ACTIVE is cleared then). */
+int fm_voice_advance(fm_voice_t *v, int n);
+
 /* Mix `frames` output frames into dst (interleaved stereo int16). */
 void fm_mix(int16_t *dst, int frames, fm_voice_t *voices, int nvoices);
 

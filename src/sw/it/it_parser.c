@@ -227,6 +227,30 @@ static int it_decompress(const uint8_t *src, size_t srclen, void *dst,
 }
 
 /* ======================================================================= */
+/* playback conventions                                                    */
+/* ======================================================================= */
+/* Impulse Tracker behaviour: IT tables, pre-increment 4*speed, depth >> 6
+ * (>> 5 with old effects, delta negated twice), panbrello offset held,
+ * portamento target cleared by notes and when reached, instrument panning is
+ * temporary, MixLevels::Compatible. */
+const it_behaviour_t it_beh_it = {
+    .classic = 0, .vib_shift = 6, .vib_shift_old = 5, .vib_negate = 1,
+    .trm_shift = 32, .pbr_hold = 1, .porta_share = 1,
+    .porta_clear = 1, .porta_reached = 1, .pan_restore = 1,
+    .preamp_original = 0, .volcol_mem = 1, .scx_stop = 1, .first_tick_delay = 1
+};
+/* Everything reset (ModPlug Tracker / OpenMPT compatibility export):
+ * classic tables and steps, depth >> 7 (>> 6 with old effects), panbrello
+ * offset dropped at the end of the row, portamento target kept, instrument
+ * panning sticks, MixLevels::Original. */
+const it_behaviour_t it_beh_mpt = {
+    .classic = 1, .vib_shift = 7, .vib_shift_old = 6, .vib_negate = 0,
+    .trm_shift = 64, .pbr_hold = 0, .porta_share = 0,
+    .porta_clear = 0, .porta_reached = 0, .pan_restore = 0,
+    .preamp_original = 1, .volcol_mem = 0, .scx_stop = 0, .first_tick_delay = 0
+};
+
+/* ======================================================================= */
 /* envelopes                                                               */
 /* ======================================================================= */
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -295,6 +319,7 @@ static int load_instrument(ctx_t *c, unsigned n /*0-based*/, uint32_t off)
         in->kb_note[i] = note > 119 ? (uint8_t)i : note;
         in->kb_smp[i]  = smp;
     }
+    for (; i < IT_KEY_NOTES; i++) { in->kb_note[i] = (uint8_t)i; in->kb_smp[i] = 0; }
 
     if (!c->m->old_instruments) {
         in->nna = p[0x11]; in->dct = p[0x12]; in->dca = p[0x13];
@@ -708,6 +733,70 @@ int it_load(const uint8_t *f, size_t size, it_arena_t *meta, it_arena_t *pcm,
     offs += 4u * m->smpnum;
     for (i = 0; i < m->patnum; i++)
         if ((rc = load_pattern(&c, i, U32(offs + 4u * i), chan_or))) return rc;
+
+    /* Tracker detection (Load_it.cpp:455-530, 700-745, 1214-1241).  Files made
+     * by ModPlug Tracker or by OpenMPT in compatibility mode are played with
+     * MixLevels::Original and with every IT play behaviour reset, which changes
+     * both the pre-amp and several playback quirks.  Only the detections that
+     * the reference performs BEFORE the reset (Load_it.cpp:455-530 and the
+     * tracker switch at :724) can trigger it: the branches for the old
+     * 0x0202/0x0200 and 0x0214/0x0200 headers sit at :1236-1263, i.e. after
+     * the reset, so those files keep the IT behaviours.  The BeRoTracker test
+     * needs the plugin chunk scan and is the one part not implemented yet. */
+    {
+        const uint8_t *res = f + 0x3C;
+        uint32_t r32 = U32(res);
+        int mpt = 0;
+        /* BeRoTracker check (Load_it.cpp:2209-2260): scan the plugin chunk area
+           (from the end of the parapointer table to the first parapointer) for a
+           "MODU" chunk.  Such files are not ModPlug-made, so they keep the IT
+           convention and MixLevels::Compatible even with a 0x0217/0x0200 header.
+           Measured on CoS.it: without this the pre-amp is 7.4 dB too hot. */
+        int berotracker = 0;
+        {
+            uint32_t np = (uint32_t)m->insnum + m->smpnum + m->patnum, k;
+            uint32_t minptr = 0xFFFFFFFFu;
+            for (k = 0; k < np; k++) {
+                uint32_t v = U32(f + tab + 4u * k);
+                if (v > 0 && v < minptr) minptr = v;
+            }
+            if (minptr > tabend && minptr <= size) {
+                size_t pp = tabend;
+                /* the reference reads the pattern and channel names first, so
+                   the plugin area starts after them */
+                if (pp + 8 <= minptr && !memcmp(f + pp, "PNAM", 4)) pp += 8 + U32(f + pp + 4);
+                if (pp + 8 <= minptr && !memcmp(f + pp, "CNAM", 4)) pp += 8 + U32(f + pp + 4);
+                if (pp > minptr) pp = minptr;
+                while (pp + 9 <= minptr) {
+                    const uint8_t *code = f + pp;
+                    uint32_t csz = U32(code + 4);
+                    if (!memcmp(code, "IMPI", 4) || !memcmp(code, "IMPS", 4) ||
+                        !memcmp(code, "XTPM", 4) || !memcmp(code, "STPM", 4) ||
+                        csz > minptr - pp - 8) break;
+                    if (!memcmp(code, "MODU", 4)) { berotracker = 1; break; }
+                    pp += 8 + csz;
+                }
+            }
+        }
+        if ((m->cwt & 0xF000u) == 0x5000u) {
+            mpt = memcmp(res, "OMPT", 4) == 0;
+        } else if (m->cmwt == 0x888 || m->cwt == 0x888) {
+            mpt = 1;
+        } else if (m->cwt == 0x0214 && m->cmwt == 0x0202 && r32 == 0) {
+            mpt = 1;
+        } else if (m->cwt == 0x0300 && m->cmwt == 0x0300 && r32 == 0 &&
+                   m->ordnum == 256 && m->sep == 128 && m->pwd == 0) {
+            mpt = 1;
+        } else if (m->cwt == 0x0217 && m->cmwt == 0x0200 && r32 == 0) {
+            mpt = 1;
+        }
+        if (berotracker) mpt = 0;
+        m->modplug = (uint8_t)mpt;
+        /* Two conventions for the same container.  Fields are copied, not
+           pointed to, so that per-file exceptions (MPTS chunks, dated Schism
+           builds, BeRoTracker) can tweak single items later. */
+        m->beh = mpt ? it_beh_mpt : it_beh_it;
+    }
 
     for (i = 0; i < m->ordnum; i++) {
         uint8_t o = m->orders[i];

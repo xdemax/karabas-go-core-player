@@ -21,6 +21,9 @@ DSTATUS disk_initialize(BYTE pdrv) {
 
 DRESULT disk_read(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count) {
   if (pdrv != 0) return RES_PARERR;
+#if FF_LBA64
+  if (sector > 0xFFFFFFFFu) return RES_PARERR;   // the card is addressed by 32 bits here
+#endif
   return sd2_ok && sd_read((uint32_t) sector, buff, count) == 0 ? RES_OK : RES_ERROR;
 }
 

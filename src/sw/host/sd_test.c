@@ -10,6 +10,7 @@
 
 static FILE *img;
 static int failures;
+uint32_t sd_test_us;              // the time of the driver (sd.c SD_US()): 20 us a byte at ~400 kHz
 #define FAIL(...) do { printf("FAIL: " __VA_ARGS__); printf("\n"); failures++; } while (0)
 
 // ---- the card model ----
@@ -72,6 +73,7 @@ void spi_cs(uint8_t mask) {
 }
 
 uint8_t spi_xfer(uint8_t b) {
+  sd_test_us += 20;               // time for the driver's timeouts (acmd41, the data token)
   if (!cs_low) return 0xFF;
   if (resp_pos < resp_len) return resp[resp_pos++];
   if (cmd_n < 6) {

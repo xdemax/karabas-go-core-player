@@ -1,10 +1,48 @@
 #include "audio.h"
+#include "analysis.h"
 #include "mmio.h"
 
 int audio_free(void) { return (int) (MMIO(0x74) & 0xFFFF); }
 uint16_t audio_drop(void) { return (uint16_t) (MMIO(0x78) & 0xFFFF); }
+/* The hardware mixer's tap (menu_soc 0x114/0x118): the frames it puts into the
+   DAC FIFO, readable by the CPU for the analyzer. */
+int audio_tap_count(void) { return (int) (MMIO(0x118) & 0xFFu); }
+uint32_t audio_tap_read(void) { return MMIO(0x114); }
+
+/* One analyzer for every format: drain the output tap into the analysis ring.
+ * The tap holds everything that goes into the DAC FIFO - the hardware mixer,
+ * SID, AY or the CPU - so no player has to push its own samples. */
+/* The tap exists only in bitstreams that carry it; an older one leaves 0x114
+   and 0x118 undecoded, so reading them returns stale bus data and the meters
+   jump around.  Probe the magic register once and stay silent without it. */
+#define AUDIO_TAP_MAGIC 0x54415001u
+int audio_tap_present(void)
+{
+  return MMIO(0x11c) == AUDIO_TAP_MAGIC;
+}
+
+void audio_tap_drain(void)
+{
+  int n;
+  if (!analysis_enabled() || !audio_tap_present()) return;
+  n = audio_tap_count();
+  if (n > 240) n = 240;                 /* the ring wrapped: take the newest */
+  while (n-- > 0) {
+    uint32_t v = audio_tap_read();
+    analysis_push((int16_t) (v >> 16), (int16_t) v);
+  }
+}
 uint16_t audio_under(void) { return (uint16_t) (MMIO(0x7c) & 0xFFFF); }
 void audio_reset_stats(void) { MMIO(0x78) = 1; }
+
+/* Reset the hardware voice mixer before any format starts: a mute alone can
+   leave its FSM in S_OUT, and the next song then cannot commit state. The
+   write is ignored when the bitstream has HW_MIXER=0. */
+void audio_hw_mixer_reset(void) {
+  MIX_CTRL = 2;                          /* bit 1: core + cache + arbiter */
+  { uint32_t t0 = R_US; while ((uint32_t) (R_US - t0) < 1000u) { } }
+  MIX_CTRL = 0;
+}
 
 static uint32_t nwritten;
 static int aud_hz = 48000;
