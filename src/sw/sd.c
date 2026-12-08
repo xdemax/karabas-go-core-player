@@ -1,5 +1,5 @@
 // SD (SPI mode) on the SPI master of the core: rtl/spi/spi_master.v, CS bit SPI_CS_SD2.
-// The init is at 399 kHz, the transfers at 12.5 MHz. Only the reads the file system needs.
+// The init is at 200 kHz, the transfers at 12.5 MHz. Only the reads the file system needs.
 #include <stdint.h>
 #include "spi.h"
 #include "sd.h"
@@ -21,6 +21,17 @@ static int hc = 0;               // block addressing (SDHC / SDXC)
 static uint32_t nsec = 0;
 static int sck_div = 2;          // 12.5 MHz; read_slower() steps it down to 9.4 MHz
 #define DIV_MAX 3                // 75 MHz / (2 * (3 + 1)) = 9.4 MHz
+
+/* CRC16-CCITT (x^16 + x^12 + x^5 + 1, initial 0): the data blocks a card sends
+ * carry it; a block that does not match is read again (and the clock steps down). */
+static uint16_t crc16_tab[256];
+static void crc16_init(void) {
+  for (int i = 0; i < 256; i++) {
+    uint16_t c = (uint16_t) (i << 8);
+    for (int b = 0; b < 8; b++) c = (c & 0x8000) ? (uint16_t) ((c << 1) ^ 0x1021) : (uint16_t) (c << 1);
+    crc16_tab[i] = c;
+  }
+}
 
 static uint8_t crc7(const uint8_t *d, int n) {
   uint8_t crc = 0;
@@ -46,24 +57,30 @@ static uint8_t cmd(uint8_t c, uint32_t arg) {
   b[0] = 0x40 | c;
   b[1] = arg >> 24; b[2] = arg >> 16; b[3] = arg >> 8; b[4] = arg;
   b[5] = c == 0 ? 0x95 : c == 8 ? 0x87 : crc7(b, 5);
+  spi_xfer(0xFF);                 // N_CR >= 8 clocks before the command (SD spec 7.5)
   spi_send(b, 6);
   return r1();
 }
 
-// a data token, then 512 bytes and their CRC (not checked: read only, the CRC mode is off);
-// no token for 100 ms is a failure of the read
+// a data token, then 512 bytes and their CRC16 (checked: a damaged block is read
+// again); no token for 100 ms is a failure of the read
 static int block_read(uint8_t *buf) {
   uint32_t t0 = SD_US();
   for (;;) {
     uint8_t v = spi_xfer(0xFF);
-    if (v == 0xFE) {
-      spi_recv(buf, 512);
-      spi_xfer(0xFF); spi_xfer(0xFF);
-      return 0;
-    }
+    if (v == 0xFE) break;
     if (v != 0xFF) return 2;
     if (SD_US() - t0 > 100000u) return 3;
   }
+  uint16_t c = 0;
+  for (int i = 0; i < 512; i++) {
+    uint8_t b = spi_xfer(0xFF);
+    buf[i] = b;
+    c = (uint16_t) ((c << 8) ^ crc16_tab[(c >> 8) ^ b]);
+  }
+  uint16_t got = (uint16_t) (spi_xfer(0xFF) << 8);
+  got |= spi_xfer(0xFF);
+  return got == c ? 0 : 4;
 }
 
 int sd_is_hc(void) { return hc; }
@@ -77,9 +94,10 @@ int sd_init(void) {
   hc = 0;
   nsec = 0;
   sck_div = 2;
-  spi_div(93);                    // ~400 kHz
+  if (!crc16_tab[1]) crc16_init();
+  spi_div(187);                   // ~200 kHz (the spec allows 100..400 kHz at the init)
   spi_cs(0xF);
-  spi_fill(0xFF, 10);
+  spi_fill(0xFF, 16);
 
   uint8_t r = 0xFF;
   for (int i = 0; i < 10 && r != 0x01; i++) {
@@ -101,15 +119,24 @@ int sd_init(void) {
   SD_RELEASE();
   if (!v2) v2 = 0;                // v1 or a card that does not answer CMD8
 
-  // ACMD41 until the card is out of idle (up to 2 s: a slow card is given the time of the spec)
+  // ACMD41 until the card is out of idle (up to 2 s: a slow card is given the time of the spec).
+  // CMD55 and CMD41 are separate commands (CS released between them), and an R1 error
+  // from either is retried: a card straight out of another core answers 0x05 / 0x04 first.
   uint32_t t0 = SD_US();
+  int bad = 0;
   for (;;) {
     SD_CS;
     r = cmd(55, 0);
-    if (r <= 0x01) r = cmd(41, v2 ? 0x40000000UL : 0);
     SD_RELEASE();
-    if (r == 0x00) break;
-    if (r > 0x01) return 2;
+    if (r <= 0x01) {
+      SD_CS;
+      r = cmd(41, v2 ? 0x40000000UL : 0);
+      SD_RELEASE();
+      if (r == 0x00) break;
+      if (r > 0x01 && ++bad > 20) return 2;
+    } else {
+      if (++bad > 20) return 2;
+    }
     if (SD_US() - t0 > 2000000u) return 3;
   }
 

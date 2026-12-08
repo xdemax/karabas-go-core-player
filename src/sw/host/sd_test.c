@@ -23,12 +23,22 @@ static int resp_pos, resp_len;
 static int acmd41_polls;
 static int multi_plan;            // the blocks of the next CMD18 (the test tells the model)
 
+static uint16_t crc16(const uint8_t *d, int n) {
+  uint16_t c = 0;
+  for (int i = 0; i < n; i++) {
+    c ^= (uint16_t) d[i] << 8;
+    for (int b = 0; b < 8; b++) c = (c & 0x8000) ? (uint16_t) ((c << 1) ^ 0x1021) : (uint16_t) (c << 1);
+  }
+  return c;
+}
+
 static void append_block(uint32_t l) {
   resp[resp_len++] = 0xFE;
   if (fseek(img, (long) l * 512, SEEK_SET) != 0 || fread(resp + resp_len, 512, 1, img) != 1) { FAIL("image lba %u", l); memset(resp + resp_len, 0, 512); }
+  uint16_t c = crc16(resp + resp_len, 512);
   resp_len += 512;
-  resp[resp_len++] = 0;
-  resp[resp_len++] = 0;
+  resp[resp_len++] = (uint8_t) (c >> 8);
+  resp[resp_len++] = (uint8_t) c;
 }
 
 static void execute(void) {
@@ -76,6 +86,7 @@ uint8_t spi_xfer(uint8_t b) {
   sd_test_us += 20;               // time for the driver's timeouts (acmd41, the data token)
   if (!cs_low) return 0xFF;
   if (resp_pos < resp_len) return resp[resp_pos++];
+  if (cmd_n == 0 && b == 0xFF) return 0xFF;   /* idle clocks before a command (N_CR) */
   if (cmd_n < 6) {
     cmd[cmd_n++] = b;
     if (cmd_n == 6) { cmd_n = 0; execute(); return 0xFF; }

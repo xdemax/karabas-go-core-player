@@ -175,15 +175,16 @@ static int keep(const char *name, int dir) {
   return dir || fmt_supported(name) || playlist_supported(name);
 }
 
-static void list(void) {
+static int list(void) {
   int n = browser_reload(&br, keep, playing ? fmt_service : NULL);
   { char b[32], *q = str_cpy(b, "SD2: "); q = u2s(q, (uint32_t) (n < 0 ? 0 : n), 0);
     q = str_cpy(q, " entries"); status(b); }
   if (n < 0) {
     status(n == -3 ? "SD2: too many files (RAM)" : "SD2: no card or no FAT");
-    return;
+    return n;
   }
   if (br.sel >= br.top + ROWS) br.top = br.sel - ROWS + 1;
+  return 0;
 }
 
 static void np_copy(const fmt_module_t *m, const char *name) {
@@ -444,9 +445,8 @@ void player_run(void) {
   browser_init(&br);
   fs_mount();
   detect_log_key();
-  list();
+  int listed = list();
   draw_view();
-  spi_div(2);
   fmt_init();
   int raw = (int) (R_SW & 0xFF);
   if (raw < 16) { osd_raw = raw; volume_setting = osd_vol[raw]; }
@@ -460,6 +460,8 @@ void player_run(void) {
     if (ar > 0) u2s(q, (uint32_t) ar, 0); else str_cpy(q, "?");
     status(b);
   } else status("FPGA: not ready");
+  /* the engine line must not hide why the list is empty (no card / no FAT) */
+  if (listed < 0) status(listed == -3 ? "SD2: too many files (RAM)" : "SD2: no card or no FAT");
   draw_view();
 #ifdef HOST
   // a demo of the now-playing panel for the host screenshot (never in the firmware)

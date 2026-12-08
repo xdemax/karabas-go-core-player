@@ -50,11 +50,17 @@ MBR cards are read as before. exFAT is on (`FF_FS_EXFAT` 1). The card is address
 CRCs are not checked on the card (`CMD59` is not sent; a read ignores the two CRC bytes), so a card
 that refuses the CRC mode still works.
 
-The start (`src/sw/sd.c`, the tolerant one of the firmware's `kg_sd.c`, karabas-go-core-ft2 PR #10):
+The start (`src/sw/sd.c`, the tolerant one of the firmware's `kg_sd.c`, karabas-go-core-ft2 PR #10,
+and the fixes of a 2026-12-08 board report): the init runs at 200 kHz (the spec allows 100..400 kHz;
+399 kHz was the edge), every command is preceded by an idle byte (N_CR >= 8 clocks, SD spec 7.5);
 `CMD0` up to 10 times, each retry after 64 bytes of clocks with CS high (a card still sending a
-block of a previous core ends it); `ACMD41` until the card leaves idle, up to 2 s; then the transfers
-go at 12.5 MHz. A block that fails 3 times is read again at a lower clock (12.5 -> 9.4 MHz, kept
-until the next init). The data token waits 100 ms, the `CMD12` busy up to 500 ms.
+block of a previous core ends it); `CMD55` and `CMD41` are separate commands (CS released between
+them) and an R1 error from either is retried up to 20 times - a card straight out of another core
+answers 0x05 / 0x04 first; `ACMD41` until the card leaves idle, up to 2 s; then the transfers go at
+12.5 MHz. Every read block is checked against its CRC16, and a block that fails 3 times is read
+again at a lower clock (12.5 -> 9.4 MHz, kept until the next init). The data token waits 100 ms,
+the `CMD12` busy up to 500 ms. The player does not reset the divider after the first list, and an
+unmounted card keeps its message in the status line (the engine version no longer overwrites it).
 
 ## SD1: the stock file loader (`FL` item) — off in 1.2
 
