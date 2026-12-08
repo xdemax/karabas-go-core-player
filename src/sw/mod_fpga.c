@@ -863,11 +863,34 @@ static void scan_patterns(int npat) {
   if (M.pan7 == 0 && leftpan && !extpan && maxpan >= 0x30) M.pan7 = 1;
 }
 
+/* The classic 15-instrument Ultimate Soundtracker: the 600-byte header, no
+ * "M.K." at 1080 (the sample headers end at 470, the order table at 600). */
+static int is_old15(const uint8_t *p, uint32_t size) {
+  if (size < 600 + 1024) return 0;
+  int song_len = p[470];
+  if (song_len < 1 || song_len > 128) return 0;
+  for (int i = 0; i < 15; i++) if (p[20 + i * 30 + 25] > 64) return 0;
+  for (int i = 0; i < song_len; i++) if (p[472 + i] >= 64) return 0;
+  return 1;
+}
+
 static int parse_mod(uint32_t size) {
-  if (size < 1084) { set_error("MOD: too short"); return -1; }
   const uint8_t *p = M.mod;
+  int pat_fit = 0;              // the physical patterns that fit the file
   mod_magic_t mg;
-  if (!check_magic(p + 1080, &mg)) { set_error("MOD: unknown signature"); return -1; }
+  int old15 = 0;
+  if (size >= 1084 && check_magic(p + 1080, &mg)) {
+    /* a known signature */
+  } else if (is_old15(p, size)) {
+    old15 = 1;
+    memset(&mg, 0, sizeof(mg));
+    mg.channels = 4;
+    mg.pattern_off = 600;
+    mg.vblank = 1;
+  } else {
+    set_error(size < 1084 ? "MOD: too short" : "MOD: unknown signature");
+    return -1;
+  }
   memcpy(M.title, p, 20);
   M.title[20] = 0;
   for (int i = 19; i >= 0 && M.title[i] == ' '; i--) M.title[i] = 0;
@@ -875,12 +898,15 @@ static int parse_mod(uint32_t size) {
   M.flt8 = mg.flt8;
   M.vblank = mg.vblank;
   M.delta = mg.delta;
-  M.n_inst = 31;
+  M.n_inst = old15 ? 15 : 31;
 
   /* Sample headers (MODTools.cpp:180-240, MODSampleHeader::ConvertToMPT). */
-  M.song_len = p[950];
-  M.restart = p[951];
-  for (int i = 0; i < 128; i++) M.orders[i] = p[952 + i];
+  {
+    const uint8_t *ord = p + (old15 ? 472 : 952);
+    M.song_len = p[old15 ? 470 : 950];
+    M.restart = old15 ? 0 : p[951];
+    for (int i = 0; i < 128; i++) M.orders[i] = ord[i];
+  }
   memset(M.smp, 0, sizeof(M.smp));
   {
     uint32_t off = (uint32_t) mg.pattern_off;
@@ -889,21 +915,34 @@ static int parse_mod(uint32_t size) {
     for (int i = 0; i < 128; i++) if (M.orders[i] < 128 && M.orders[i] + 1 > npat) npat = M.orders[i] + 1;
     if (npat < 1) npat = 1;
     if (mg.flt8) npat *= 2;                          /* two physical patterns per order item */
+    uint32_t pbytes = 64u * (uint32_t) (mg.flt8 ? 4 : M.chn) * 4u;
+    if (off + (uint32_t) npat * pbytes > size) {
+      /* old modules often keep junk in the unused tail of the order table:
+         count the patterns of the real order list only */
+      int n2 = 0;
+      int sl = M.song_len ? M.song_len : 128;
+      for (int i = 0; i < sl; i++) if (M.orders[i] < 128 && M.orders[i] + 1 > n2) n2 = M.orders[i] + 1;
+      if (n2 < 1) n2 = 1;
+      if (mg.flt8) n2 *= 2;
+      if (off + (uint32_t) n2 * pbytes <= size) npat = n2;
+    }
     M.pat = p + mg.pattern_off;
-    off += (uint32_t) npat * 64u * (uint32_t) (mg.flt8 ? 4 : M.chn) * 4u;
+    off += (uint32_t) npat * pbytes;
     if (off > size) { set_error("MOD: bad patterns"); return -1; }
-    /* sample header lengths use 31 slots for every signature (Load_mod.cpp:360) */
-    for (int i = 0; i < 31; i++) {
+    pat_fit = mg.flt8 ? npat / 2 : npat;
+    /* sample header lengths use 31 slots for every signature (Load_mod.cpp:360);
+       the 15-instrument format has 15 and its loop start is stored in bytes */
+    for (int i = 0; i < M.n_inst; i++) {
       const uint8_t *h = p + 20 + i * 30;
       uint32_t len, ls, ll;
       uint8_t vol = h[25], ft = h[24] & 0x0F;
       len = (uint32_t) be16(h + 22) * 2;             /* header counts words */
-      ls = (uint32_t) be16(h + 26) * 2;
+      ls = (uint32_t) be16(h + 26) * (old15 ? 1u : 2u);
       ll = (uint32_t) be16(h + 28) * 2;
       if (len == 2) len = 0;                         /* ConvertToMPT: a 2-byte sample is empty */
       if (vol > 64) vol = 64;
       M.smp[i].vol = vol > 64 ? 64 : vol;   /* our channel volume scale is 0..64 */
-      M.smp[i].finetune = (int8_t) ((ft >= 8) ? (int) ft - 16 : (int) ft);
+      M.smp[i].finetune = old15 ? 0 : (int8_t) ((ft >= 8) ? (int) ft - 16 : (int) ft);
       /* loop start stored as words but meant as bytes (Soundtracker modules) */
       if (ll > 2 && ls + ll > len && ls / 2 + ll <= len) ls /= 2;
       if (len) {
@@ -926,7 +965,7 @@ static int parse_mod(uint32_t size) {
     }
     if (M.delta) {
       /* Inconexia: the sample data is delta coded in place */
-      for (int i = 0; i < 31; i++) {
+      for (int i = 0; i < M.n_inst; i++) {
         int8_t *d = (int8_t *) M.smp[i].data;
         for (uint32_t k = 1; k < M.smp[i].len; k++) d[k] = (int8_t) (d[k] + d[k - 1]);
       }
@@ -943,13 +982,16 @@ static int parse_mod(uint32_t size) {
   M.num_pat = 1;
   for (int i = 0; i < 128; i++)
     if (M.orders[i] < 128 && M.orders[i] + 1 > M.num_pat) M.num_pat = M.orders[i] + 1;
+  /* the unused tail of the order table may hold junk: never scan or select a
+     pattern the file does not contain */
+  if (pat_fit > 0 && M.num_pat > pat_fit) M.num_pat = pat_fit;
   M.size = size;
 
   /* Load_mod.cpp:440-660: the pattern scan and the flags it sets. */
   {
     int has_rep_len0 = 0, has_empty_vol = 0, has_long = 0;
-    const uint8_t *sig = p + 1080;
-    for (int i = 0; i < 31; i++) {
+    const uint8_t *sig = old15 ? 0 : p + 1080;
+    for (int i = 0; i < M.n_inst; i++) {
       const uint8_t *h = p + 20 + i * 30;
       uint32_t ln = (uint32_t) be16(h + 22) * 2, ll = (uint32_t) be16(h + 28) * 2;
       if (ln && !ll) has_rep_len0 = 1;
@@ -958,7 +1000,7 @@ static int parse_mod(uint32_t size) {
     }
     (void) has_empty_vol; (void) has_long;
     scan_patterns(M.num_pat);
-    if (M.amiga && !has_rep_len0 &&
+    if (sig && M.amiga && !has_rep_len0 &&
         (!memcmp(sig, "M.K.", 4) || !memcmp(sig, "M!K!", 4) || !memcmp(sig, "PATT", 4))) {
       M.sample_swap = 1;
       M.tempo2 = 1;
@@ -972,7 +1014,7 @@ static int parse_mod(uint32_t size) {
     }
     if (M.delta) M.ignore_pan = 1;
     /* kFT2MODTremoloRampWaveform: generic multi-channel, M.K. and M!K! */
-    if (M.chn > 4 || !memcmp(sig, "M.K.", 4) || !memcmp(sig, "M!K!", 4)) M.trem_ramp = 1;
+    if (M.chn > 4 || (sig && (!memcmp(sig, "M.K.", 4) || !memcmp(sig, "M!K!", 4)))) M.trem_ramp = 1;
   }
 
   memset(M.ch, 0, sizeof(M.ch));
